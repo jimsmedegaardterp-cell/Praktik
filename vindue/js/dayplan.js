@@ -83,7 +83,7 @@ export function bestDayOrder(visits, routes, addrOf, start) {
 export function localOptimal(visits, addrOf, start) {
   const pts = visits.map((v) => addrOf(v)); const depot = start?.lat != null ? pts.length : null; const all = depot != null ? [...pts, start] : pts;
   const cost = (i, j) => { const k = km(all[i], all[j]); return k == null ? 50 : k; };
-  return optimize(pts.length, cost, depot).map((i) => visits[i].id);
+  return improveTour(optimize(pts.length, cost, depot), cost, depot).map((i) => visits[i].id); // + or-opt (samme motor som dagens rækkefølge)
 }
 /** Saml benene for en rækkefølge (luftlinje). */
 export function estimateLegs(stopsInOrder, start) {
