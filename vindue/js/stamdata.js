@@ -348,6 +348,8 @@ export function materializeRoutes(db, plan, { uid, today, employeeId, batchId })
     if (g.routeRef !== undefined) g.routeId = resolve(g.routeRef);
     if (!g.anchorDate) { const r = db.routes.find((x) => x.id === g.routeId); g.anchorDate = (r && D.nextRouteDate(r, r.anchorDate > today ? r.anchorDate : today)) || today; }
   }
+  // SkvizBiz' datoer er rigtige datoer; ruternes rytme gemmes uden helligdagsflytning (aftalernes ankre omregnes i applyImportPlan)
+  for (const rid of [...Object.values(ids), ...(plan.resetRoutes || []).map((x) => x.ref)]) { const r = db.routes.find((x) => x.id === rid); if (r?.anchorDate) r.anchorDate = D.rhythmFor(r.anchorDate, db.closedDays || []); }
   return ids;
 }
 
