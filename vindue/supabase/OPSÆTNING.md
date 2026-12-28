@@ -100,3 +100,13 @@ Når `schema.sql` ændres (står i ændringsbeskrivelsen), så kør hele filen i
 - Adgang styres i databasen (Row Level Security): kun brugere i firmaet ser data. Medarbejdere ser kun kunder, aftaler og besøg på **egne ruter** (plus rutenavne og fælles indstillinger) og kan kun ændre besøg, kladder, SMS-log og egne logposter. Flyttes en rute til en anden medarbejder, forsvinder kunderne fra den gamles telefon næste gang appen åbnes.
 - Data på enheden ligger i browserens IndexedDB, adskilt pr. bruger.
 - Test af reglerne: `vindue/supabase/test/run.sh` (kræver lokal PostgreSQL).
+
+## Push-påmindelse om SMS (valgfrit)
+Besked på telefonen kl. 16 hver arbejdsdag, hvis der mangler SMS til kunderne på næste arbejdsdag (fredag → mandag) – også når appen er lukket. Ingen hemmeligheder i appen eller SQL'en; den private nøgle ligger kun i Supabase.
+
+1. **SQL Editor** → kør hele `supabase/push.sql` (kan køres igen uden skade). Klager den over `pg_cron`/`pg_net`: **Database → Extensions** → slå begge til og kør igen.
+2. **Edge Functions → Deploy a new function → Via Editor** → navn `push` (præcis) → indsæt hele `supabase/functions/push/index.ts` → **Deploy**. Åbn funktionen → indstillinger → slå **Verify JWT** (Enforce JWT verification) **fra** → gem. (Databasen kalder funktionen uden login; adgang styres af et engangs-id.)
+3. I appen: **Admin → Push-påmindelse → 🔑 Lav push-nøgler**. Kopiér de tre værdier til **Edge Functions → Secrets**: `VAPID_PUBLIC`, `VAPID_PRIVATE`, `VAPID_SUBJECT` (mailto:din e-mail).
+4. På **Android-telefonen** (appen installeret fra Chrome på hjemmeskærmen): **Admin → 🔔 Slå push til på denne enhed** → Tillad → **Send test**. Klokkeslæt kan ændres samme sted.
+
+Fejlfinding: Edge Functions → `push` → **Logs**. I SQL Editor: `select * from cron.job_run_details order by start_time desc limit 5;` og `select status_code, content from net._http_response order by created desc limit 5;`.

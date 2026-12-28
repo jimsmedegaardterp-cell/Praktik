@@ -9,13 +9,14 @@ import * as SD from './stamdata.js';
 import * as RS from './rutesedel.js';
 import * as DP from './dayplan.js';
 import * as SY from './sync.js';
+import * as PU from './push.js';
 import { SupabaseCloud, MemoryCloud } from './cloud.js';
 import { SUPABASE } from './config.js';
 import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-28 #98';
+export const VERSION = '2026-12-28 #99';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -1830,6 +1831,7 @@ function admin() {
   </div>
   ${!db.settings.printInvoices ? '' : `<div class="card"><h2>Firma (bruges på A4-fakturaer)</h2><div class="grid">${[['name', 'Firmanavn', 'Sindal Vinduespolering'], ['address', 'Adresse', 'Vej 1, 9870 Sindal'], ['cvr', 'CVR', ''], ['phone', 'Telefon', ''], ['email', 'E-mail', ''], ['bank', 'Bank reg. og konto', '1234 1234567'], ['mobilepay', 'MobilePay-nr.', '']].map(([k, l, ph]) => `<label><span>${l}</span><input data-firm="${k}" value="${esc(db.settings.firm?.[k] || '')}" placeholder="${ph}"></label>`).join('')}</div></div>`}
   <div class="card" id="cloudCard"></div>
+  <div class="card" id="pushCard"></div>
   <div class="card" id="ecoCard"></div>
   <div class="card"><h2>Kørsel og Google Maps</h2>
     <div class="grid"><label><span>Firmaets startadresse (her starter og slutter dagen)</span><input id="stAddr" value="${esc(db.settings.start?.address || '')}" placeholder="Vej 1, 9870 Sindal"></label>
@@ -1860,7 +1862,7 @@ function admin() {
   document.getElementById('comMonth').onchange = (e) => { ui.comMonth = e.target.value; render(); };
   document.getElementById('comVat').onchange = (e) => { db.settings.commissionInclVat = e.target.checked; S.audit(db, ui.user.id, 'commission.vat', '-', { inclVat: e.target.checked }); render(); };
   $view.querySelectorAll('[data-rate]').forEach((i) => (i.onchange = () => { const v = Number(i.value); if (!(v >= 0 && v <= 100)) return toast('Ugyldig sats'); const e = emp(i.dataset.rate); e.commissionRate = v / 100; S.audit(db, ui.user.id, 'commission.rate', e.id, { rate: v }); render(); }));
-  cloudCard(); ecoCard();
+  cloudCard(); ecoCard(); pushCard();
   $view.querySelectorAll('[data-firm]').forEach((x) => (x.onchange = () => { db.settings.firm ||= {}; db.settings.firm[x.dataset.firm] = x.value.trim(); save(); toast('Gemt'); }));
   const saveStart = () => { const ll = (document.getElementById('stLL').value.match(/(-?\d+(?:[.,]\d+)?)\s*[,; ]\s*(-?\d+(?:[.,]\d+)?)/) || []);
     db.settings.start = { address: document.getElementById('stAddr').value.trim(), lat: ll[1] ? +ll[1].replace(',', '.') : null, lng: ll[2] ? +ll[2].replace(',', '.') : null }; save(); toast('Startadresse gemt'); };
@@ -2171,9 +2173,11 @@ document.addEventListener('click', async (e) => {
         const pre = DP.localOptimal(vs, (v) => addr(v.addressId) || {}, st); b.disabled = true; b.textContent = 'Optimerer …';
         googleFor(gKey(day + 'opt', pre, true), pre, { start: st, optimize: true, onDone: (res) => { (ui._google ||= {})[gKey(day + 'cur', res.order)] = { ...res, t: Date.now() }; persistGoogle(); setDayOrder(day, res.order, { legs: res.legs, polylines: res.polylines, legsFor: res.order.join(',') }); toast('Dagen er optimeret – træk evt. kunder på plads'); } }); return; }
       case 'printRoute': document.getElementById('dlg').open && document.getElementById('dlg').close(); ui.tab = 'ruter'; ui.route = b.dataset.r; ui.day = b.dataset.d; ui._routeDayFor = ui.route + ui.day; ui.routeMode = 'sheet'; render(); setTimeout(() => window.print(), 300); return;
-      case 'smsTomorrow': { const nd = D.nextWorkday(D.addDays(todayIso(), 1), db.closedDays);
-        const mine = db.visits.filter((v) => v.plannedDate === nd && v.status === 'planlagt' && (isAdmin() || route(v.routeId)?.employeeId === ui.user.employeeId));
-        return smsListDialog(mine, null, `SMS til ruten ${fmt(nd)} (${mine.length})`, db.templates.varsel); }
+      case 'smsTomorrow': return smsTomorrowDialog();
+      case 'pushKeys': return pushKeysDialog();
+      case 'pushOn': { const r = await PU.subscribe(cloud.c, member.orgId, db.settings.vapidPublic, Number(db.settings.pushHour) || 16); db.settings.pushOn = true; S.audit(db, ui.user.id, 'push.on', '-'); save(); uploadPushPlan(); toast('Push er slået til på denne telefon'); pushCard(); return r; }
+      case 'pushOff': await PU.unsubscribe(cloud.c); toast('Push er slået fra på denne telefon'); return pushCard();
+      case 'pushTest': { const n = await PU.test(cloud.c); toast(n ? 'Testbesked sendt – den kommer om få sekunder' : 'Denne telefon er ikke tilmeldt'); return; }
       case 'kview': ui.kView = b.dataset.v; ui.customer = null; break;
       case 'fmSet': for (const v of ui._stops) if (ui.sel.has(v.id) && (v.status === 'planlagt' || v.status === 'udsat')) vdraft()[v.id] = { ...(vdraft()[v.id] || {}), result: b.dataset.r }; break;
       case 'fmSplit': return splitDialog(ui._stops.filter((v) => ui.sel.has(v.id) && v.status === 'planlagt'));
@@ -2329,8 +2333,14 @@ async function afterLogin(joined = false, created = false) {
   }
   if (dbKey !== uk) { dbKey = uk; await persist(); if (!own) KV.del(KEY); }
   gate = null; ui.user = users()[0]; ui.tab = member.role === 'admin' ? (ui.tab || 'kalender') : 'mobil'; ui._mobDayFor = null;
-  render(); await doSync(true);
+  render(); await doSync(true); deepLink();
 }
+/** Åbnet fra en push-besked (?do=smsTomorrow) eller besked fra service workeren, mens appen er åben. */
+function deepLink(act = new URLSearchParams(location.search).get('do')) {
+  if (!act || gate) return; if (location.search.includes('do=')) history.replaceState(null, '', location.pathname + location.hash);
+  if (act === 'smsTomorrow') { ui.tab = 'kalender'; render(); smsTomorrowDialog(); }
+}
+navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.do) deepLink(e.data.do); });
 function scheduleSync() { clearTimeout(syncTimer); syncTimer = setTimeout(() => doSync(), 2500); }
 async function doSync(force) {
   if (!syncer || gate || syncInfo.status === 'syncing') return;
@@ -2339,8 +2349,49 @@ async function doSync(force) {
   try { stampAudit(); const r = await syncer.sync(db); syncInfo.status = 'ok'; syncInfo.at = Date.now(); syncInfo.error = null;
     await persist(); await KV.set(syncer._key, syncer.s);
     if (r.pulled) { S.planAhead(db, D.addDays(todayIso(), 120)); softRender(); } else renderNet();
-    autoEconomic(); notifyFlags();
+    autoEconomic(); notifyFlags(); uploadPushPlan();
   } catch (e) { syncInfo.status = 'error'; syncInfo.error = e.message; renderNet(); if (force) toast('Synkronisering fejlede: ' + e.message); }
+}
+/** SMS til kunderne på næste arbejdsdag (fra advarselsbjælken eller push-beskeden). */
+function smsTomorrowDialog() {
+  const nd = D.nextWorkday(D.addDays(todayIso(), 1), db.closedDays);
+  const mine = db.visits.filter((v) => v.plannedDate === nd && v.status === 'planlagt' && (isAdmin() || route(v.routeId)?.employeeId === ui.user.employeeId));
+  return smsListDialog(mine, null, `SMS til ruten ${fmt(nd)} (${mine.length})`, db.templates.varsel);
+}
+/** Push: læg planen op (hvilke besøg der skal have SMS hvilken dag) – kun admin, kun når push er slået til. */
+function uploadPushPlan() {
+  if (!cloud?.c || !member || member.role !== 'admin' || !db.settings.pushOn || !isAdmin()) return;
+  const rows = PU.buildPlan(db, todayIso(), (v) => !!D.normalizePhone(cust(v.customerId)?.phone));
+  PU.uploadPlan(cloud.c, member.orgId, rows).catch(() => {});
+}
+const REPO_SB = 'https://github.com/jimsmedegaardterp-cell/Praktik/blob/main/vindue/supabase';
+function pushKeysDialog() {
+  const again = !!db.settings.vapidPublic;
+  if (again && !confirm('Der er allerede lavet push-nøgler. Nye nøgler betyder, at du skal lægge dem ind i Supabase igen og slå push til på telefonen igen. Fortsæt?')) return;
+  PU.makeVapid().then((k) => {
+    db.settings.vapidPublic = k.publicKey; S.audit(db, ui.user.id, 'push.keys', '-'); save();
+    const subj = 'mailto:' + (db.settings.firm?.email || 'info@ditdomæne.dk');
+    const row = (name, val) => `<div style="margin:6px 0"><b>${name}</b><div class="row"><input readonly value="${esc(val)}" style="flex:1;font-family:monospace;font-size:12px"><button type="button" class="small" data-copy="${esc(val)}">Kopiér</button></div></div>`;
+    openDlg(`<h2>🔑 Push-nøgler</h2><p class="small">Læg de tre værdier ind i <b>Supabase → Edge Functions → Secrets</b> (navnene skal stå præcis sådan). Den private nøgle vises <b>kun nu</b> og gemmes ikke i appen – del den aldrig med nogen.</p>
+      ${row('VAPID_PUBLIC', k.publicKey)}${row('VAPID_PRIVATE', k.privateKey)}${row('VAPID_SUBJECT', subj)}
+      <p class="small mute">Ret evt. e-mailen i VAPID_SUBJECT til din egen (info@…).</p>`, null, 'Færdig');
+    document.querySelectorAll('#dlgBody [data-copy]').forEach((b) => (b.onclick = () => navigator.clipboard?.writeText(b.dataset.copy).then(() => { b.textContent = '✓ Kopieret'; }).catch(() => toast('Markér og kopiér teksten'))));
+    pushCard();
+  }).catch((e) => toast('Kunne ikke lave nøgler: ' + e.message));
+}
+async function pushCard() {
+  const el = document.getElementById('pushCard'); if (!el) return;
+  const head = '<h2>📱 Push-påmindelse om SMS</h2><p class="small">Besked på telefonen kl. ' + (Number(db.settings.pushHour) || 16) + ' hver arbejdsdag, hvis der mangler SMS til kunderne på næste arbejdsdag (fredag → mandag) – også når appen er lukket. Tryk på beskeden åbner SMS-listen. Kommer ikke, hvis alle har fået SMS.</p>';
+  if (!cloud?.c || !member || member.role !== 'admin') { el.innerHTML = head + '<p class="small mute">Kræver login med den fælles database (Supabase).</p>'; return; }
+  if (!PU.supported()) { el.innerHTML = head + '<p class="small mute">Denne browser kan ikke modtage push. Brug Chrome på din Android-telefon (appen installeret på hjemmeskærmen).</p>'; return; }
+  const sub = await PU.currentSub().catch(() => null); const row = sub ? await PU.myRow(cloud.c).catch(() => null) : null; const on = !!(sub && row);
+  const hours = [12, 13, 14, 15, 16, 17, 18, 19, 20].map((h) => `<option value="${h}" ${h === (row?.hour ?? (Number(db.settings.pushHour) || 16)) ? 'selected' : ''}>kl. ${h}</option>`).join('');
+  el.innerHTML = head + `<ol class="small" style="padding-left:18px;margin:6px 0">
+      <li>Engang i Supabase: <b>SQL Editor</b> → kør <a href="${REPO_SB}/push.sql" target="_blank" rel="noopener">push.sql</a>. <b>Edge Functions</b> → ny funktion <code>push</code> → indsæt <a href="${REPO_SB}/functions/push/index.ts" target="_blank" rel="noopener">index.ts</a> → slå <b>Verify JWT</b> fra → Deploy.</li>
+      <li>${db.settings.vapidPublic ? '✓ Nøgler lavet' : 'Lav nøgler og læg dem i Supabase → Edge Functions → Secrets'} <button class="small" data-act="pushKeys">${db.settings.vapidPublic ? 'Lav nye nøgler …' : '🔑 Lav push-nøgler'}</button></li>
+      <li>Slå til på telefonen (åbn Admin på telefonen): ${on ? `<span class="pill ok">Til på denne enhed</span> <select id="pushHour">${hours}</select> <button class="small" data-act="pushTest">Send test</button> <button class="small" data-act="pushOff">Slå fra</button>` : `<button class="small pri" data-act="pushOn" ${db.settings.vapidPublic ? '' : 'disabled'}>🔔 Slå push til på denne enhed</button>`}</li></ol>
+    <p class="small mute">Sikkerhed: ingen hemmeligheder i appen eller i SQL'en – den private nøgle ligger kun i Supabase. Kun admin kan tilmelde sig.</p>`;
+  const hs = document.getElementById('pushHour'); if (hs) hs.onchange = async () => { try { await PU.setHour(cloud.c, +hs.value); db.settings.pushHour = +hs.value; save(); toast(`Påmindelse kl. ${hs.value}`); pushCard(); } catch (e) { toast(e.message); } };
 }
 /** Automatik (kun admin, kun når e-conomic er slået til): fakturér færdigmeldte besøg og hent betalingsstatus. */
 let autoBusy = false;
@@ -2475,4 +2526,4 @@ window.addEventListener('offline', () => { ui.offline = true; render(); });
 // planlæg løbende 120 dage frem
 S.planAhead(db, D.addDays(todayIso(), 120));
 render();
-bootCloud();
+bootCloud().then(() => { if (!cloud) deepLink(); });
