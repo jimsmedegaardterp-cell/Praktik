@@ -70,3 +70,20 @@ test('flere ruter samme dag: bedste rækkefølge mellem ruterne (nabo-ruter efte
   const o = DP.routeOrderBest(vs, routes, (v) => Pt[v.addressId], start);
   assert.equal(Math.abs(o.indexOf('a1') - o.indexOf('c1')), 1, 'A og C efter hinanden: ' + o.join());
 });
+
+test('dagens bedste rækkefølge: blander ruter, samme adresse samlet, aldrig længere end rutens rækkefølge', async () => {
+  const DP = await import('../js/dayplan.js');
+  const start = { lat: 57.47, lng: 10.2 }; let seed = 3; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  const addrs = new Map(); const vs = [];
+  for (let i = 0; i < 30; i++) { const id = 'a' + i; addrs.set(id, { lat: 57.4 + rnd() * 0.15, lng: 10.0 + rnd() * 0.4 }); vs.push({ id: 'v' + i, addressId: id, routeId: i % 2 ? 'R1' : 'R2' }); }
+  vs.push({ id: 'v30', addressId: 'a3', routeId: 'R1' }); vs.push({ id: 'vx', addressId: 'nopos', routeId: 'R2' });
+  const routes = [{ id: 'R1', order: [...addrs.keys()].filter((_, i) => i % 2) }, { id: 'R2', order: [...addrs.keys()].filter((_, i) => !(i % 2)) }];
+  const A = (v) => addrs.get(v.addressId) || {};
+  const len = (ids) => { const pts = ids.map((id) => A(vs.find((v) => v.id === id))).filter((a) => a.lat != null); let s = DP.km(start, pts[0]) + DP.km(pts.at(-1), start); for (let i = 1; i < pts.length; i++) s += DP.km(pts[i - 1], pts[i]); return s; };
+  const best = DP.bestDayOrder(vs, routes, A, start); const base = DP.routeOrderBest(vs, routes, A, start);
+  assert.equal(best.length, vs.length); assert.equal(new Set(best).size, vs.length);
+  assert.equal(best.at(-1), 'vx', 'uden koordinater: til sidst');
+  assert.equal(Math.abs(best.indexOf('v3') - best.indexOf('v30')), 1, 'samme adresse køres samlet');
+  assert.ok(len(best) <= len(base) + 1e-9); assert.ok(len(best) < len(base) * 0.8, `markant kortere: ${len(best).toFixed(1)} vs ${len(base).toFixed(1)} km`);
+  assert.deepEqual(DP.bestDayOrder(vs, routes, A, start), best, 'stabil');
+});

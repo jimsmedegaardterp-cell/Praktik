@@ -46,6 +46,39 @@ export function optimize(n, cost, depot = null) {
       if (len(t2) + 1e-9 < len(tour)) { tour.splice(0, tour.length, ...t2); improved = true; } } }
   return tour;
 }
+/** Forbedr en tur: 2-opt (vend et stykke) + or-opt (flyt 1–3 stop et andet sted hen), til intet hjælper. depot = start/slut (null = åben tur). */
+export function improveTour(tour, cost, depot = null) {
+  const t = [...tour]; const n = t.length; if (n < 3) return t;
+  const c = (a, b) => (a == null || b == null ? 0 : cost(a, b));
+  const at = (i) => (i < 0 || i >= t.length ? depot : t[i]);
+  for (let round = 0, better = true; better && round < 60; round++) { better = false;
+    for (let i = 0; i < n - 1; i++) for (let k = i + 1; k < n; k++) { // 2-opt
+      const d = c(at(i - 1), t[k]) + c(t[i], at(k + 1)) - c(at(i - 1), t[i]) - c(t[k], at(k + 1));
+      if (d < -1e-9) { for (let a = i, b = k; a < b; a++, b--) [t[a], t[b]] = [t[b], t[a]]; better = true; } }
+    for (let L = 1; L <= 3; L++) for (let i = 0; i + L <= n; i++) { // or-opt
+      const seg = t.slice(i, i + L); const p = at(i - 1), q = at(i + L);
+      const gain = c(p, seg[0]) + c(seg[L - 1], q) - c(p, q); let best = -1e-9, bj = -1, rev = false;
+      const rest = [...t.slice(0, i), ...t.slice(i + L)];
+      for (let j = 0; j <= rest.length; j++) { if (j === i) continue; const a = j ? rest[j - 1] : depot, b = j < rest.length ? rest[j] : depot;
+        const add = c(a, seg[0]) + c(seg[L - 1], b) - c(a, b), addR = c(a, seg[L - 1]) + c(seg[0], b) - c(a, b);
+        if (add - gain < best) { best = add - gain; bj = j; rev = false; } if (L > 1 && addR - gain < best) { best = addR - gain; bj = j; rev = true; } }
+      if (bj >= 0) { const s2 = rev ? [...seg].reverse() : seg; t.splice(0, n, ...rest.slice(0, bj), ...s2, ...rest.slice(bj)); better = true; } }
+  }
+  return t;
+}
+/** Dagens bedste rækkefølge (luftlinje): besøg på samme adresse køres samlet; bedste af rutens rækkefølge forbedret og en frisk tur. Uden koordinater: til sidst. */
+export function bestDayOrder(visits, routes, addrOf, start) {
+  const base = routeOrderBest(visits, routes, addrOf, start); const byId = new Map(visits.map((v) => [v.id, v]));
+  const stops = []; const at = new Map(); const noPos = [];
+  for (const id of base) { const v = byId.get(id); const a = addrOf(v); if (a?.lat == null) { noPos.push(id); continue; }
+    const k = v.addressId || id; if (!at.has(k)) { at.set(k, stops.length); stops.push({ a, ids: [] }); } stops[at.get(k)].ids.push(id); }
+  if (stops.length < 3) return [...stops.flatMap((s) => s.ids), ...noPos];
+  const depot = start?.lat != null ? stops.length : null; const P = [...stops.map((s) => s.a), ...(depot != null ? [start] : [])];
+  const cost = (i, j) => km(P[i], P[j]) ?? 50;
+  const len = (t) => { let s = depot != null ? cost(depot, t[0]) + cost(t[t.length - 1], depot) : 0; for (let i = 1; i < t.length; i++) s += cost(t[i - 1], t[i]); return s; };
+  const a = improveTour([...Array(stops.length).keys()], cost, depot); const b = improveTour(optimize(stops.length, cost, depot), cost, depot);
+  return [...(len(b) < len(a) - 1e-9 ? b : a).flatMap((i) => stops[i].ids), ...noPos];
+}
 /** Optimal rækkefølge med luftlinje (bruges uden Google, og som udgangspunkt for Google ved > 25 stop). */
 export function localOptimal(visits, addrOf, start) {
   const pts = visits.map((v) => addrOf(v)); const depot = start?.lat != null ? pts.length : null; const all = depot != null ? [...pts, start] : pts;
