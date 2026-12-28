@@ -16,6 +16,7 @@ a{color:var(--pri)}
 h2{margin:0 0 10px;font-size:19px;font-weight:650;letter-spacing:-.01em}h3{margin:12px 0 6px;font-size:15px;font-weight:650}
 .mute{color:var(--mute)}.small{font-size:13px}.center{text-align:center}.sp{flex:1;min-width:0}
 .warn-t{color:var(--warn)}
+.ok-t{color:var(--ok, #2e7d32)}
 
 /* Topbjælke + faner */
 .top{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 20px;background:var(--card);border-bottom:1px solid var(--line);flex-wrap:wrap}
