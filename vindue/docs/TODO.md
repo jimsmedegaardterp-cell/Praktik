@@ -24,6 +24,11 @@
 - [ ] Konfliktvisning når to enheder ændrer samme post
 - [ ] Backup/gendannelse fra Supabase testet
 
+## Skiftedag fra SkvizBiz (kalender og kunder)
+- [ ] Import → "Hent kunderne igen fra SkvizBiz": 1) backup 2) ryd kundedata (opsætning, medarbejdere, e-conomic og noter/OBS bevares) 3) stamdata-PDF + ruteoversigter + GDPR-zip + evt. rutesedler som første gang
+- [ ] Gøres samme dag, som kalenderen flyttes – derefter registreres besøg kun i appen
+- [ ] Bagefter: dobbelte aftaler, "Find og fjern tekst", medarbejder på ruter, ruteoptimering + byg ruter
+
 ## Skift til rigtigt e-conomic-regnskab (når ruterne er på plads)
 - [ ] Kundenumre: appens kundenr. (fra SkvizBiz) bruges i det nye regnskab, når det er et tal og ledigt (kunde med samme navn kobles på). Hvis kunderne allerede er importeret i e-conomic med andre numre, skal det tjekkes først
 - [ ] Skæringsdato: SkvizBiz fakturerer i sit eget program – fra datoen fakturerer appen, ikke SkvizBiz

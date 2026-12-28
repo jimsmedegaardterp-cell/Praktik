@@ -343,3 +343,39 @@ test('træk kunde til anden rute: kun denne gang eller fremover', () => {
   assert.ok(later.every((x) => x.routeId === 'r2')); assert.equal(later[0].plannedDate, D.addDays(w.plannedDate, 1));
   assert.ok(db.routes.find((r) => r.id === 'r2').order.includes(ag.addressId));
 });
+
+test('hent kunderne igen: kundedata ryddes, opsætning bevares, noter og OBS kobles på igen via kundenr./navn', () => {
+  const db = seedDb('2026-12-28');
+  db.settings.googleKey = 'k'; db.settings.economic = { enabled: true, agreementNumber: 2475221 }; db.settings.defaultEmployeeId = db.employees[0].id;
+  const [c1, c2] = db.customers; c1.customerNo = '00000042'; c2.customerNo = null;
+  const a1 = db.addresses.find((a) => a.customerId === c1.id); a1.obs = 'Hunden bider'; c2.rememberNext = 'Ring først';
+  db.customerNotes = [{ id: 'n1', customerId: c1.id, addressId: a1.id, text: 'Nøgle under måtten' }, { id: 'n2', customerId: c2.id, addressId: null, text: 'Ny kode 1234' }];
+  const emps = db.employees.length; const tpl = Object.keys(db.templates).length;
+  const n = S.clearCustomerData(db, admin);
+  assert.ok(n.customers > 0 && n.notes === 2 && n.obs === 2);
+  for (const k of ['customers', 'addresses', 'agreements', 'routes', 'visits', 'invoiceLinks', 'smsMessages']) assert.equal(db[k].length, 0, k);
+  assert.deepEqual(db.dayPlans, {});
+  assert.equal(db.employees.length, emps); assert.equal(Object.keys(db.templates).length, tpl);
+  assert.equal(db.settings.googleKey, 'k'); assert.equal(db.settings.economic.agreementNumber, 2475221); assert.ok(db.settings.realData);
+  assert.equal(db.customerNotes.length, 2); assert.ok(db.customerNotes.every((x) => x.customerId === null));
+  assert.throws(() => S.clearCustomerData(db, mads));
+  // ny import: c1 med samme kundenr. men nyt navn, c2 uden nr. med samme navn
+  db.customers.push({ id: 'k1', name: 'Helt andet navn', customerNo: '00000042' }, { id: 'k2', name: c2.name, customerNo: '00000099' });
+  db.addresses.push({ id: 'x1', customerId: 'k1', street: a1.street }, { id: 'x2', customerId: 'k2', street: 'Vej 1, 9870 Sindal' });
+  assert.equal(S.relinkCarriedNotes(db), 4);
+  assert.equal(db.customerNotes.find((x) => x.id === 'n1').customerId, 'k1'); assert.equal(db.customerNotes.find((x) => x.id === 'n1').addressId, 'x1');
+  assert.equal(db.customerNotes.find((x) => x.id === 'n2').customerId, 'k2'); assert.ok(!('carryName' in db.customerNotes[0]));
+  assert.equal(db.addresses.find((a) => a.id === 'x1').obs, 'Hunden bider'); assert.equal(db.customers.find((c) => c.id === 'k2').rememberNext, 'Ring først');
+  assert.equal(db.settings.carryObs, undefined);
+  assert.equal(S.relinkCarriedNotes(db), 0); // to gange giver ikke dobbelt
+  assert.equal(db.addresses.find((a) => a.id === 'x1').obs, 'Hunden bider');
+});
+
+test('hent kunderne igen: noter for kunder der er stoppet venter (og ryddes ikke ved endnu en rydning)', () => {
+  const db = seedDb('2026-12-28'); const c = db.customers[0]; c.customerNo = '7';
+  db.customerNotes = [{ id: 'n1', customerId: c.id, text: 'x' }];
+  S.clearCustomerData(db, admin); S.clearCustomerData(db, admin);
+  assert.equal(db.customerNotes.length, 1); assert.equal(db.customerNotes[0].carryName, c.name);
+  db.customers.push({ id: 'z', name: 'Anden kunde', customerNo: '8' });
+  assert.equal(S.relinkCarriedNotes(db), 0); assert.equal(db.customerNotes[0].customerId, null);
+});
