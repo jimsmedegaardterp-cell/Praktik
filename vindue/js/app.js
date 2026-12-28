@@ -15,7 +15,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-11-25 #92';
+export const VERSION = '2026-12-28 #93';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -1616,7 +1616,19 @@ async function readFile(f) {
 function importView() {
   const st = ui.imp;
   const batches = (db.imports || []).slice().reverse();
-  let html = `${db.settings.realData ? '' : '<div class="warnbox">Appen indeholder <b>testdata</b>. Før du importerer dine rigtige kunder: Admin → <b>Start tomt (til rigtige data)</b>. <button data-act="wipe">Start tomt nu</button></div>'}<div class="card"><h2>Import fra SkvizBiz</h2>
+  const bkAge = db.settings.lastBackupAt ? (Date.now() - Date.parse(db.settings.lastBackupAt)) / 60000 : Infinity;
+  const nNotes = (db.customerNotes || []).length + db.addresses.filter((a) => a.obs).length + db.customers.filter((c) => c.rememberNext).length;
+  const waitList = [...(db.customerNotes || []).filter((x) => !x.customerId && x.carryName).map((x) => ({ name: x.carryName, text: x.text })), ...(db.settings.carryObs || []).map((x) => ({ name: x.name, text: x.obs || x.rememberNext }))];
+  const waiting = waitList.length;
+  const reload = db.customers.length && db.settings.realData && !st ? `<div class="card"><h2>Hent kunderne igen fra SkvizBiz</h2>
+    <p class="small">Til når du skifter: alle kunder, aftaler og ruter hentes på ny, så du har de nyeste datoer, nye kunder og uden dem, der er stoppet.</p>
+    <p class="small"><b>Bevares:</b> medarbejdere og logins, e-conomic-opsætning, Google-nøgle, startadresse, ekstra tid pr. adresse, standard-medarbejder, SMS-skabeloner, lukkedage${nNotes ? `, og de ${nNotes} noter/OBS skrevet i appen (kobles på kunderne igen via kundenr.)` : ''}.<br>
+    <b>Slettes</b> (kommer igen fra SkvizBiz): kunder, adresser, aftaler, ruter (og medarbejder på ruterne), besøg (også dem færdigmeldt i demoen), beskrivelser rettet i appen, SMS-log, testfakturaer, dagsplaner. "Fortryd optimering" kan ikke bruges bagefter – backup-filen er vejen tilbage.</p>
+    <div class="row"><button data-act="backup">1. Download backup</button><button class="bad" data-act="clearCust" ${bkAge < 60 ? '' : 'disabled'}>2. Ryd kundedata</button>${bkAge < 60 ? '<span class="pill ok">✓ Backup taget</span>' : '<span class="small mute">Tag backup først (inden for den sidste time)</span>'}</div>
+    <p class="small mute">Bagefter vælger du filerne fra SkvizBiz herunder, ligesom første gang.</p></div>` : '';
+  const waitBox = waiting ? `<div class="warnbox">${waiting} noter/OBS fra før venter på at blive koblet på kunderne igen${db.customers.length ? ' – kunderne findes ikke (længere) i SkvizBiz, eller navnet er ændret' : ' – det sker, når du importerer'}.
+      ${db.customers.length ? `<details><summary>Vis dem</summary><table>${waitList.slice(0, 200).map((x) => `<tr class="small"><td>${esc(x.name)}</td><td>${esc(x.text)}</td></tr>`).join('')}</table></details><button data-act="carryForget">Glem dem</button>` : ''}</div>` : '';
+  let html = waitBox + reload + `${db.settings.realData ? '' : '<div class="warnbox">Appen indeholder <b>testdata</b>. Før du importerer dine rigtige kunder: Admin → <b>Start tomt (til rigtige data)</b>. <button data-act="wipe">Start tomt nu</button></div>'}<div class="card"><h2>Import fra SkvizBiz</h2>
     <p class="small"><b>Fra SkvizBiz:</b> 1) Kunder → vælg alle → <b>Stamdata for valgte kunder</b> (én PDF). 2) Faste ruter → <b>ruteoversigt</b> for hver rute (én PDF pr. rute – giver rute og rækkefølge). Vælg alle PDF'erne her på én gang. Tilføj gerne <b>GDPR-udtrækket (zip)</b> – så kommer fakturatype, EAN, SMS-indstillinger og kort-koordinater med. Andre formater: 1) Gem kundekartoteket som PDF (eller Excel/CSV). 2) Vælg filen. 3) Tjek at kolonnerne passer. 4) Se forhåndsvisningen. 5) Importér. Intet gemmes før trin 5, og importen kan fortrydes. Filen læses kun i din browser – den sendes ingen steder hen.</p>
     <div class="row"><label class="btn pri">📄 Stamdata- og rute-PDF'er<input type="file" id="impStam" accept=".pdf" multiple hidden></label><label class="btn pri">📦 GDPR-udtræk (zip)<input type="file" id="impZip" accept=".zip" hidden></label><label class="btn">📁 Udpakket GDPR-mappe<input type="file" id="impDir" webkitdirectory multiple hidden></label><span class="small mute">eller PDF/Excel/CSV:</span><input type="file" id="impFile" accept=".pdf,.csv,.txt,.xlsx,.xls"><a class="btn" href="docs/eksempel-import.csv" download>Hent eksempelfil</a></div></div>`;
   if (st?.skviz && st.sheets?.length) {
@@ -1923,7 +1935,7 @@ document.addEventListener('click', async (e) => {
         const backup = st.updates.map((u) => ({ id: u.customerId, before: Object.fromEntries(Object.keys(u.set).map((k) => [k, db.customers.find((c) => c.id === u.customerId)[k]])) }));
         const n = G.applyGdprUpdates(db, st.updates); let made = 0;
         if (st.includeNew) { const batchId = S.uid('imp'); made = I.applyImportPlan(db, { ...st.plan, customers: st.plan.customers.filter((c) => !c.dupeOf) }, { batchId, uid: S.uid, horizon: D.addDays(todayIso(), 120), today: todayIso() }).customers; }
-        S.audit(db, ui.user.id, 'import.gdprUpdate', '-', { updated: n, created: made, backup: backup.length }); (db.gdprBackups ||= []).push({ at: new Date().toISOString(), backup });
+        S.relinkCarriedNotes(db); S.audit(db, ui.user.id, 'import.gdprUpdate', '-', { updated: n, created: made, backup: backup.length }); (db.gdprBackups ||= []).push({ at: new Date().toISOString(), backup });
         const bt = G.resolveBillTo(db);
         ui.imp = null; toast(`${n} kunder opdateret${made ? `, ${made} oprettet` : ''}${bt.linked ? ` · ${bt.linked} faktureres via en anden konto` : ''}${bt.missing.length ? ` · ${bt.missing.length} betalere ikke fundet` : ''}`); break; }
       case 'sheetApply': { const sp = ui.imp.sheetPlan; const n = sp.items.filter((x) => x.action !== 'skip').length; if (!confirm(`Læg ${n} besøg fra rutesedlerne ind?`)) return;
@@ -1936,16 +1948,21 @@ document.addEventListener('click', async (e) => {
           const iv = ags.length ? Math.min(...ags.map((g) => g.intervalWeeks)) : 4; const anchor = ags.map((g) => g.anchorDate).sort()[0] || D.nextWorkday(todayIso());
           db.routes.push({ id: S.uid('r'), name, employeeId: db.employees[0].id, intervalWeeks: iv, anchorDate: anchor }); n++; }
         S.audit(db, ui.user.id, 'route.createFromImport', '-', { n }); toast(`${n} ruter oprettet – tjek medarbejder og rytme under Admin`); break; }
+      case 'clearCust': { const age = db.settings.lastBackupAt ? (Date.now() - Date.parse(db.settings.lastBackupAt)) / 60000 : Infinity; if (age >= 60) return toast('Tag backup først');
+        if (prompt(`Ryd ${db.customers.length} kunder, ${db.routes.length} ruter og ${db.visits.length} besøg? Opsætningen bevares.\n\nSkriv RYD for at fortsætte.`)?.trim().toUpperCase() !== 'RYD') return toast('Ikke ryddet');
+        const n = S.clearCustomerData(db, ui.user); await KV.del('vindue-optundo'); await KV.del('vindue-optorig'); ui._optUndo = null; ui._optOrig = null; ui.opt = null; ui._google = {}; KV.set('vindue-gcache', {}).catch(() => {});
+        save(); toast(`${n.customers} kunder ryddet – vælg filerne fra SkvizBiz`); break; }
+      case 'carryForget': if (!confirm('Glem de noter/OBS, der ikke kunne kobles på en kunde?')) return; db.customerNotes = db.customerNotes.filter((x) => x.customerId || !x.carryName); delete db.settings.carryObs; break;
       case 'impApply': { const st = ui.imp; const n = st.plan.customers.filter((c) => st.includeDup || !c.dupeOf).length; const nu = st.plan.routeUpdates?.length || 0; const nr = st.plan.newRoutes?.length || 0;
         if (!n && !nu && !nr) return toast('Intet at importere'); if (!confirm(`Importér ${n} nye kunder${nu ? `, sæt rute på ${nu} eksisterende kunder` : ''}${nr ? ` og opret ${nr} ruter` : ''}?`)) return;
-        const batchId = S.uid('imp'); const rids = st.plan.newRoutes ? SD.materializeRoutes(db, st.plan, { uid: S.uid, today: todayIso(), employeeId: db.employees[0].id, batchId }) : {};
+        const batchId = S.uid('imp'); const rids = st.plan.newRoutes ? SD.materializeRoutes(db, st.plan, { uid: S.uid, today: todayIso(), employeeId: defaultEmp(), batchId }) : {};
         const c = I.applyImportPlan(db, st.plan, { batchId, uid: S.uid, includeDuplicates: !!st.includeDup, horizon: D.addDays(todayIso(), 120), today: todayIso() });
         const upd = st.plan.routeUpdates ? SD.applyRouteUpdates(db, st.plan, rids, S.uid) : 0;
         if (st.plan.routeOrder) SD.applyRouteOrder(db, st.plan, rids);
         if (st.plan.source === 'skviz') SD.linkBillingFromStamdata(db, st.plan);
-        G.resolveBillTo(db);
+        G.resolveBillTo(db); const relinked = S.relinkCarriedNotes(db);
         if (upd) setTimeout(() => toast(`${c.customers} nye kunder · ${upd} eksisterende aftaler har fået rute · ${Object.keys(rids).length} ruter oprettet`), 50);
-        S.audit(db, ui.user.id, 'import.apply', batchId, { file: st.fileName, ...c, routes: Object.keys(rids).length }); ui.imp = null; toast(`${c.customers} kunder, ${c.agreements} aftaler, ${c.visits} besøg importeret`); break; }
+        S.audit(db, ui.user.id, 'import.apply', batchId, { file: st.fileName, ...c, routes: Object.keys(rids).length }); ui.imp = null; toast(`${c.customers} kunder, ${c.agreements} aftaler, ${c.visits} besøg importeret${relinked ? ` · ${relinked} noter koblet på igen` : ''}`); break; }
       case 'impUndo': if (!confirm('Fortryd importen? Alle kunder fra den slettes.')) return; I.rollbackImport(db, id); S.audit(db, ui.user.id, 'import.rollback', id); toast('Import fortrudt'); break;
       case 'rnext': { const r = route(ui.route); const dir = +b.dataset.d; const ds = routeDays(r);
         let d = dir > 0 ? ds.find((x) => x > ui.day) : ds.filter((x) => x < ui.day).pop();

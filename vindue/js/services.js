@@ -407,6 +407,54 @@ export function applyRouteMoves(db, user, moves, startIso, untilIso, routeAnchor
   return { moved, visits };
 }
 
+/**
+ * Hent kunderne igen fra SkvizBiz: alt om kunder ryddes (kunder, adresser, aftaler, ruter, besøg, noter, SMS-log, fakturaer, dagsplaner),
+ * men opsætningen bevares (medarbejdere og logins, indstillinger, e-conomic, Google, startadresse, skabeloner, lukkedage, auditlog).
+ */
+export function clearCustomerData(db, user) {
+  require_(user, 'customer.edit');
+  // noter skrevet i appen (fx af medarbejdere) findes ikke i SkvizBiz → gemmes og kobles på igen via kundenr. (ellers navn) efter importen
+  const cust = new Map(db.customers.map((c) => [c.id, c])); const street = new Map(db.addresses.map((a) => [a.id, a.street]));
+  const notes = (db.customerNotes || []).filter((x) => cust.has(x.customerId) || x.carryName).map((x) => (x.carryName ? x : { ...x, customerId: null, addressId: null,
+    carryNo: cust.get(x.customerId).customerNo || cust.get(x.customerId).skvizbizId || null, carryName: cust.get(x.customerId).name, carryStreet: street.get(x.addressId) || null }));
+  // OBS (særlig opmærksomhed) og "husk næste gang" findes heller ikke i SkvizBiz
+  const no = (c) => c.customerNo || c.skvizbizId || null;
+  const obs = [...db.addresses.filter((a) => a.obs && cust.has(a.customerId)).map((a) => ({ no: no(cust.get(a.customerId)), name: cust.get(a.customerId).name, street: a.street, obs: a.obs })),
+    ...db.customers.filter((c) => c.rememberNext).map((c) => ({ no: no(c), name: c.name, rememberNext: c.rememberNext }))];
+  db.settings.carryObs = [...(db.settings.carryObs || []), ...obs];
+  const n = { customers: db.customers.length, visits: db.visits.length, routes: db.routes.length, notes: notes.length, obs: obs.length };
+  for (const k of ['customers', 'addresses', 'agreements', 'routes', 'visits', 'invoiceLinks', 'smsMessages', 'imports']) db[k] = [];
+  db.customerNotes = notes; db.dayPlans = {}; db.vdraft = {};
+  db.settings.dblOk = []; db.settings.realData = true;
+  audit(db, user.id, 'data.clearCustomers', '-', n);
+  return n;
+}
+
+/** Efter import: kobl gemte noter og OBS (clearCustomerData) på de nye kunder – kundenr. først, ellers entydigt navn. */
+export function relinkCarriedNotes(db) {
+  const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim(); let n = 0;
+  const live = db.customers.filter((c) => !c.deleted);
+  const find = (no, name) => { const byNo = no ? live.filter((c) => c.customerNo === no || c.skvizbizId === no) : []; const byName = live.filter((c) => norm(c.name) === norm(name));
+    return byNo.length === 1 ? byNo[0] : byName.length === 1 ? byName[0] : null; };
+  const addrOf = (c, street) => { const st = norm(String(street || '').split(',')[0]); return st ? db.addresses.find((a) => a.customerId === c.id && norm(a.street.split(',')[0]) === st) : null; };
+  for (const x of db.customerNotes || []) {
+    if (x.customerId || !x.carryName) continue;
+    const c = find(x.carryNo, x.carryName); if (!c) continue;
+    x.customerId = c.id; x.addressId = addrOf(c, x.carryStreet)?.id || null;
+    delete x.carryNo; delete x.carryName; delete x.carryStreet; n++;
+  }
+  const left = [];
+  for (const x of db.settings.carryObs || []) {
+    const c = find(x.no, x.name); const a = c && (x.street ? addrOf(c, x.street) || db.addresses.find((y) => y.customerId === c.id) : null);
+    if (!c || (x.obs && !a)) { left.push(x); continue; }
+    if (x.obs && !String(a.obs || '').includes(x.obs)) a.obs = [a.obs, x.obs].filter(Boolean).join(' · ');
+    if (x.rememberNext && !String(c.rememberNext || '').includes(x.rememberNext)) c.rememberNext = [c.rememberNext, x.rememberNext].filter(Boolean).join(' · ');
+    n++;
+  }
+  if (left.length) db.settings.carryObs = left; else delete db.settings.carryObs;
+  return n;
+}
+
 /** Slet en aftale: fremtidige planlagte besøg fjernes; udførte besøg (historik, provision, fakturaer) bevares. */
 export function deleteAgreement(db, user, agreementId, todayIso) {
   require_(user, 'agreement.edit');
