@@ -15,7 +15,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-28 #97';
+export const VERSION = '2026-12-28 #98';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -894,6 +894,36 @@ function googleFor(cacheKey, ids, { start, end, optimize, pointOf, onDone }) {
 }
 /** Dagens rækkefølge (på tværs af ruter). Ingen plan = som de faste ruter. */
 /** Dagens rækkefølge: altid den korteste tur (alle ruter på dagen blandet, samme adresse samlet). Har dagen en rettet rækkefølge, bruges den, og nye besøg sættes ind, hvor de giver mindst omvej. */
+/**
+ * Måling: hvor meget betyder Google? For de næste arbejdsdage hentes rigtige køretider fra Google for
+ * 1) rutens faste rækkefølge, 2) appens rækkefølge nu (korteste tur i fugleflugt), 3) Googles egen optimering af 2).
+ */
+async function googleCompare(nDays = 5) {
+  const key = db.settings.googleKey; const st = startPoint(); if (!key || !st) return toast('Kræver Google-nøgle og startadresse (Admin)');
+  const days = []; const stop = D.addDays(todayIso(), 60);
+  for (let d = D.nextWorkday(D.addDays(todayIso(), 1), db.closedDays); days.length < nDays && d < stop; d = D.nextWorkday(D.addDays(d, 1), db.closedDays)) {
+    const vs = dayVisits(d).filter((v) => v.status === 'planlagt'); if (new Set(vs.map((v) => v.addressId)).size >= 3) days.push({ d, vs }); }
+  if (!days.length) return toast('Ingen dage med mindst 3 adresser de næste 60 dage');
+  const A = (v) => addr(v.addressId) || {};
+  const stopsOf = (ids, byId) => { const seen = new Set(); const out = []; for (const id of ids) { const v = byId.get(id); if (!v || seen.has(v.addressId)) continue; seen.add(v.addressId); const a = A(v); if (a.lat != null || a.street) out.push(a); } return out; };
+  const tot = (g) => { const s = DP.sumLegs(g.legs); return { min: Math.round(s.sec / 60), km: s.m / 1000 }; };
+  const rows = []; let calls = 0;
+  const cell = (x, ref) => x == null ? '–' : `${D.hm(x.min)} t <span class="small mute">${Math.round(x.km)} km</span>${ref && ref.min !== x.min ? ` <span class="small ${x.min < ref.min ? 'ok-t' : 'warn-t'}">${x.min < ref.min ? '−' : '+'}${Math.abs(ref.min - x.min)} min</span>` : ''}`;
+  const paint = (done) => { const el = document.getElementById('gcmp'); if (!el) return; const ok = rows.filter((r) => !r.err); const sum = (k) => ok.reduce((s, r) => ({ min: s.min + r[k].min, km: s.km + r[k].km }), { min: 0, km: 0 });
+    el.innerHTML = `<table><tr><th>Dag</th><th>Adresser</th><th>Rutens faste rækkefølge</th><th>Appen nu (fugleflugt)</th><th>Google-optimeret</th></tr>
+      ${rows.map((r) => `<tr><td>${fmt(r.d)}</td><td>${r.n}</td>${r.err ? `<td colspan="3" class="warn-t small">${esc(r.err)}</td>` : `<td>${cell(r.route)}</td><td>${cell(r.app, r.route)}</td><td>${cell(r.opt, r.app)}</td>`}</tr>`).join('')}
+      ${ok.length > 1 ? `<tr><td colspan="2"><b>I alt</b></td><td><b>${cell(sum('route'))}</b></td><td><b>${cell(sum('app'), sum('route'))}</b></td><td><b>${cell(sum('opt'), sum('app'))}</b></td></tr>` : ''}</table>
+      <p class="small mute">${done ? '' : 'Beregner … '}Rigtig køretid fra Google for hele dagen fra start til hjem (uden arbejdstid). Grøn = kortere end kolonnen til venstre. ${calls} Google-beregninger brugt (gratis inden for den månedlige kvote).</p>`; };
+  openDlg(`<h2>📏 Google mod fugleflugt</h2><div id="gcmp"><p>Beregner ${days.length} dage …</p></div>`, null, 'Luk');
+  for (const { d, vs } of days) {
+    const byId = new Map(vs.map((v) => [v.id, v])); const route = stopsOf(DP.routeOrderBest(vs, db.routes, A, st), byId); const app = stopsOf(dayOrder(d, vs), byId);
+    try { const r = { d, n: app.length };
+      r.route = tot(await DP.googleDay(key, { start: st, stops: route })); r.app = tot(await DP.googleDay(key, { start: st, stops: app })); r.opt = tot(await DP.googleDay(key, { start: st, stops: app, optimize: true }));
+      calls += 3 * Math.ceil(app.length / 24); rows.push(r); } catch (e) { rows.push({ d, n: app.length, err: e.message }); }
+    paint(false);
+  }
+  paint(true); S.audit(db, ui.user.id, 'google.compare', '-', { days: rows.length, calls });
+}
 const _dayOrdBest = new Map();
 /** Sortér en liste besøg efter dagens rækkefølge (aflyste o.l. og fri rute til sidst i deres nuværende orden). */
 function sortByDay(day, list) { const ord = new Map(dayOrder(day, dayVisits(day)).map((id, i) => [id, i])); return list.sort((a, b) => (ord.get(a.id) ?? 1e6) - (ord.get(b.id) ?? 1e6)); }
@@ -1808,7 +1838,7 @@ function admin() {
       <label><span>Google Maps API-nøgle (Routes API)</span><input id="gKey" type="password" value="${esc(db.settings.googleKey || '')}" placeholder="AIza…"></label></div>
     ${(() => { const miss = db.addresses.filter((a) => a.lat == null && a.street && db.customers.some((c) => c.id === a.customerId && !c.deleted)).length + (db.settings.start?.address && db.settings.start.lat == null ? 1 : 0);
       return `<div class="row" style="margin:6px 0"><span class="small">${miss ? `<b>${miss}</b> adresse${miss > 1 ? 'r' : ''} mangler koordinater (vises ikke på kort, skøn bliver forkert)` : '✓ Alle adresser har koordinater'}</span>${miss && db.settings.googleKey ? '<button data-act="geoMissing">📍 Hent koordinater fra Google</button>' : ''}</div>`; })()}
-    <p class="small mute">Uden nøgle bruges et skøn (luftlinje × 1,3 ved 50 km/t). Med nøgle hentes rigtige køretider og optimal rækkefølge fra Google. Opret nøglen i Google Cloud, slå <b>Routes API</b> til, og begræns nøglen til <b>${esc(location.host || 'dit domæne')}</b>. Google tager betaling pr. beregning efter en gratis kvote – priser SKAL VERIFICERES. Nøglen gemmes kun i denne browser.</p></div>
+    <p class="small mute">Uden nøgle bruges et skøn (luftlinje × 1,3 ved 50 km/t). Med nøgle hentes rigtige køretider og optimal rækkefølge fra Google. Opret nøglen i Google Cloud, slå <b>Routes API</b> til, og begræns nøglen til <b>${esc(location.host || 'dit domæne')}</b>. Google tager betaling pr. beregning efter en gratis kvote – priser SKAL VERIFICERES. Nøglen gemmes kun i denne browser.</p>${db.settings.googleKey ? '<div class="row"><button data-act="gCompare">📏 Google mod fugleflugt – mål dine næste 5 arbejdsdage</button><span class="small mute">ca. 15–30 Google-beregninger</span></div>' : ''}</div>
   <div class="card"><h2>Medarbejdere</h2>
     <table><tr><th>Navn</th><th>Rolle</th><th>Provision %</th><th>Ruter</th><th></th></tr>${db.employees.filter((e) => !e.inactive).map((e) => `<tr><td><input data-ef="name" data-e="${e.id}" value="${esc(e.name)}"></td>
       <td><select data-ef="role" data-e="${e.id}"><option value="admin" ${e.role === 'admin' ? 'selected' : ''}>Ejer/admin</option><option value="medarbejder" ${e.role !== 'admin' ? 'selected' : ''}>Medarbejder</option></select></td>
@@ -2045,6 +2075,7 @@ document.addEventListener('click', async (e) => {
         if (act === 'fixedOk') fast.agreementId = S.addFixedExtra(db, ui.user, v, { ...x, mode: x.fast.mode, weeks: x.fast.weeks }, todayIso()).id;
         v.extras = v.extras.map((y, j) => (j === i ? { ...y, fast } : y)); toast(act === 'fixedOk' ? `${x.text} lagt på kunden som fast ydelse` : 'Noteret – kun denne gang'); save(); render(); return fixedDialog(); }
       case 'showFixed': return fixedDialog();
+      case 'gCompare': return googleCompare(5);
       case 'photo': { const a = addr(b.dataset.a); const ph = a?.photos?.find((x) => x.id === b.dataset.src); if (!ph) return;
         return openDlg(`<img src="${ph.src}" style="width:100%;border-radius:10px" alt="">${ph.caption ? `<p>${esc(ph.caption)}</p>` : ''}`, null, 'Luk'); }
       case 'photoDel': { const a = addr(b.dataset.a); if (!confirm('Slet billedet?')) return; a.photos = a.photos.filter((x) => x.id !== b.dataset.p); break; }
