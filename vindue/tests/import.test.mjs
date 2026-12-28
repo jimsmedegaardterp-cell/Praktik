@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import * as I from '../js/import.js';
 import { seedDb } from '../js/seed.js';
 import { uid } from '../js/services.js';
+import * as S from '../js/services.js';
+import * as D from '../js/domain.js';
 
 const CSV = '﻿Kundenr;Navn;Mobil;Adresse;Postnr;By;Ydelse;Pris;Interval;Næste besøg;Betaling\n' +
   '101;Ny Kunde;20 30 40 50;Testvej 1;8600;Silkeborg;Vinduer ude;"1.250,50";8 uger;15-11-2026;MobilePay\n' +
@@ -62,4 +64,28 @@ test('PDF-tekst → tabel (overskrift, flere sider, ombrudte celler, sidetal)', 
   assert.equal(t.rows[1][1], 'Hans Dahl');
   assert.equal(t.rows[2][5], '40 58 99 76');
   const m = I.guessMapping(t.headers); assert.equal(m.zip, 3); assert.equal(m.intervalWeeks, 4); assert.equal(m.name, 1);
+});
+
+test('import i ferien: SkvizBiz-datoer rammes præcist (transportbåndet flytter dem ikke), derefter normal rytme', () => {
+  const db = S.emptyDb(); db.closedDays = ['2026-12-24', '2026-12-31'];
+  // båndet startede for længe siden – lukkedagene 24/12, 25/12 (helligdag), 31/12, 1/1 (helligdag) ligger efter
+  D.setHolidayShift('2026-11-25');
+  try {
+    assert.equal(S.freshShiftFrom(db, '2026-12-28'), '2027-01-04', 'båndet starter efter nytår ved import i juleferien');
+    assert.equal(S.freshShiftFrom(db, '2027-02-01'), '2027-02-01');
+    const plan = { customers: [
+      { name: 'Tirsdag', addresses: [{ street: 'A 1', agreements: [{ service: 'V', price: 100, intervalWeeks: 4, durationMin: 20, anchorDate: '2026-12-29' }] }] },
+      { name: 'Efter nytår', addresses: [{ street: 'B 2', agreements: [{ service: 'V', price: 100, intervalWeeks: 4, durationMin: 20, anchorDate: '2027-01-07' }] }] }] };
+    let k = 0; const uid = (p) => p + ++k;
+    // uden ny startdato: rytmen omregnes, så første besøg stadig rammer SkvizBiz-datoen
+    I.applyImportPlan(db, plan, { batchId: 'b', uid, horizon: '2027-03-31', today: '2026-12-28' });
+    const dates = (name) => { const c = db.customers.find((x) => x.name === name); return db.visits.filter((v) => v.customerId === c.id).map((v) => v.plannedDate).sort(); };
+    assert.equal(dates('Tirsdag')[0], '2026-12-29'); assert.equal(dates('Efter nytår')[0], '2027-01-07');
+    assert.equal(dates('Efter nytår')[1], '2027-02-04', 'efter nytår: præcis 4 uger');
+    // med ny startdato (som ved import i tom kalender): også morgendagens kunder får præcis 4 uger
+    const db2 = S.emptyDb(); db2.closedDays = db.closedDays; D.setHolidayShift(S.freshShiftFrom(db2, '2026-12-28'));
+    I.applyImportPlan(db2, plan, { batchId: 'b', uid, horizon: '2027-03-31', today: '2026-12-28' });
+    const d2 = (name) => { const c = db2.customers.find((x) => x.name === name); return db2.visits.filter((v) => v.customerId === c.id).map((v) => v.plannedDate).sort(); };
+    assert.deepEqual(d2('Tirsdag').slice(0, 2), ['2026-12-29', '2027-01-26']); assert.deepEqual(d2('Efter nytår').slice(0, 2), ['2027-01-07', '2027-02-04']);
+  } finally { D.setHolidayShift(null); }
 });

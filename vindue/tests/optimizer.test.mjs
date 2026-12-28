@@ -39,7 +39,7 @@ test('optimering: byg problem – vindue, interval, udelukket rute', () => {
   assert.ok(it.cands.every((c) => c.routeId !== 'T' && c.routeId !== 'C'), 'ikke til tagrender, ikke uden for vinduet');
   assert.ok(it.cands.some((c) => c.routeId === 'B' && c.shift === 2));
   assert.ok(it.cands.every((c) => c.shift >= -4 && c.shift <= 10));
-  assert.equal(it.cur.length, 3, '3 besøg på 12 uger');
+  assert.equal(it.cur.length, 4, '4 besøg på 16 uger');
   assert.ok(P.fixed.some((f) => f.date === '2027-03-02'), 'tagrenderens tid tæller med');
   const eight = P.items.find((x) => x.key === 'ad28|A|2027-03-01'); assert.ok(eight.cands.length > 0 && eight.cur.length === 2);
 });
@@ -231,4 +231,52 @@ test('optimering: helligdage (påske) får ikke kunderne flyttet permanent', () 
   assert.ok(db.visits.some((v) => v.routeId === 'M' && v.plannedDate === '2027-03-30'));
   const r = O.optimizeAll(db, { start: START, startPoint: { lat: 57.47, lng: 10.2 }, maxDay: 450, saMs: 300 });
   assert.equal(r.moves.length + r.routeMoves.length, 0, 'ingen flytninger: ' + JSON.stringify(r.routeMoves) + r.moves.length);
+});
+
+// Fire 4-ugers ruter (man i uge 1-4). Alle 8-ugers kunder kommer samme gang → hver anden omgang overfyldt, hver anden halvtom.
+function mkAligned() {
+  const db = S.emptyDb(); let n = 0;
+  for (let w = 0; w < 4; w++) {
+    const anchor = D.addDays(START, w * 7); const r = { id: 'R' + w, name: 'Rute ' + w, intervalWeeks: 4, anchorDate: anchor, order: [] }; db.routes.push(r);
+    const lat = 57.3 + w * 0.08;
+    const add = (iv) => { const i = n++; db.addresses.push({ id: 'a' + i, customerId: 'c' + i, street: 'Vej ' + i, lat: lat + (i % 7) * 0.002, lng: 10.2 + (i % 5) * 0.003 });
+      db.agreements.push({ id: 'g' + i, customerId: 'c' + i, addressId: 'a' + i, routeId: r.id, service: 'V', price: 300, intervalWeeks: iv, durationMin: 25, anchorDate: anchor, seasonMonths: [], active: true }); r.order.push('a' + i); };
+    for (let j = 0; j < 10; j++) add(4);
+    for (let j = 0; j < 8; j++) add(8);
+  }
+  S.planAhead(db, '2027-12-31', '2027-01-01');
+  return db;
+}
+const aOpts = { start: START, startPoint: { lat: 57.3, lng: 10.2 }, timeMs: 1500, maxDay: 450, minDay: 0, gap: 0, phase: 'both' }; // skift uge er slået fra som standard (Jim: 8-ugers kunder bliver i deres uge) // kun mandage i testen – tomme hverdage skal ikke fyldes
+const overDays = (s) => Object.values(s.perDate).filter((x) => x.work + x.drive > 455).length;
+
+test('optimering: 8-ugers kunder på 4-ugers rute fordeles på rutens to omgange (skift uge)', () => {
+  const r = O.optimizeAll(mkAligned(), aOpts);
+  assert.ok(overDays(r.before) >= 8, 'hver anden omgang er overfyldt før');
+  assert.equal(overDays(r.after), 0, 'ingen overfyldte dage efter');
+  const ph = r.moves.filter((m) => m.phase); assert.ok(ph.length >= 4);
+  assert.ok(ph.every((m) => m.fromRoute === m.toRoute && Math.abs(m.shift) >= 18), 'samme rute, en anden af rutens omgange');
+  assert.ok(r.after.drive <= r.before.drive * 1.1, 'kørslen stiger ikke nævneværdigt');
+  const off = O.optimizeAll(mkAligned(), { ...aOpts, phase: undefined });
+  assert.ok(off.moves.every((m) => !m.phase), 'standard: 8-ugers kunder skifter aldrig uge');
+});
+
+test('optimering: periode som ring – samme antal besøg for alle muligheder, ingen besøg efter perioden', () => {
+  const P = O.buildProblem(mkAligned(), aOpts);
+  for (const it of P.items) for (const c of it.cands) {
+    assert.equal(c.occ.length, it.cur.length, it.key);
+    assert.ok(c.occ.every((x) => x.date >= P.start && x.date <= P.end), it.key);
+  }
+  const later = O.buildProblem(mkAligned(), { ...aOpts, phase: 'later' }); const earlier = O.buildProblem(mkAligned(), { ...aOpts, phase: 'earlier' });
+  for (const it of later.items) for (const c of it.cands.filter((k) => k.phase)) assert.ok(c.shift > 0);
+  for (const it of earlier.items) for (const c of it.cands.filter((k) => k.phase)) { assert.ok(c.shift < 0); assert.ok([...c.anchors.values()].every((d) => d >= START)); }
+  assert.ok(earlier.items.some((it) => it.cands.some((k) => k.phase)) && later.items.some((it) => it.cands.some((k) => k.phase)));
+  const four = P.items.find((it) => it.agreementIds.length === 1 && it.agreementIds[0] === 'g0'); assert.ok(four.cands.every((c) => !c.phase), '4-ugers kunder skifter aldrig uge');
+});
+
+test('optimering: gennemfør skift uge – næste besøg på rutens anden omgang, derefter 8 uger', () => {
+  const db = mkAligned(); const r = O.optimizeAll(db, aOpts); const m = r.moves.find((x) => x.phase);
+  const fm = O.finalMoves(r.P, [m]); S.applyRouteMoves(db, admin, fm.moves, START, '2027-12-31', fm.routeAnchors);
+  const vs = db.visits.filter((v) => v.agreementId === m.agreementIds[0] && v.status === 'planlagt' && v.plannedDate >= START).map((v) => v.plannedDate).sort();
+  assert.equal(vs[0], D.addDays(m.fromDate, m.shift)); assert.equal(D.diffDays(vs[0], vs[1]), 56);
 });

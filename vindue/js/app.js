@@ -15,7 +15,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-28 #93';
+export const VERSION = '2026-12-28 #96';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -118,14 +118,15 @@ function renderTabs() {
   document.getElementById('tabs').innerHTML = navTabs.map(([k, n]) => `<button data-tab="${k}" class="${active === k ? 'on' : ''}"><span class="ti">${TABICON[k] || ''}</span><span class="tl">${n}</span><span class="ts">${TABSHORT[k] || n}</span>${k === 'sms' && unread ? ` <span class="pill bad">${unread}</span>` : ''}</button>`).join('');
 }
 function render() {
-  renderNet();
+  flagIdx = null; renderNet();
   if (gate) return renderGate();
   document.getElementById('tabs').hidden = false;
   if (!users().some((u) => u.id === ui.user?.id)) ui.user = users().find((u) => u.role === 'admin') || users()[0];
   // helligdage/lukkedage rykker hele planen (transportbånd) – standard fra den dag funktionen kom
   if (db?.settings && !gate) { if (isAdmin() && db.settings.holidayShift !== false && !db.settings.holidayShiftFrom) db.settings.holidayShiftFrom = todayIso();
     D.setHolidayShift(db.settings.holidayShift === false ? null : db.settings.holidayShiftFrom || null);
-    if (isAdmin()) S.replanHolidays(db, todayIso()); }
+    if (isAdmin() && db.settings.levelStart === undefined) db.settings.levelStart = '2027-01-06'; // aftalt: ny plan (udjævning/optimering) gælder fra 6/1
+    if (isAdmin() && S.replanHolidays(db, todayIso(), levelOpts())) save(); } // flyttede besøg gemmes og synkroniseres
   renderUserSelect();
   renderTabs();
   const tag = document.querySelector('.tag'); if (tag) tag.textContent = (db.settings.realData ? 'PROTOTYPE' : 'PROTOTYPE · testdata') + ' · version ' + VERSION;
@@ -198,6 +199,7 @@ function kunder() {
     .map((c) => { const ags = db.agreements.filter((a) => a.customerId === c.id && a.active); const a0 = db.addresses.find((a) => a.customerId === c.id);
       const zip = (a0?.street.match(/\b(\d{4})\b/) || [])[1] || ''; const routes = [...new Set(ags.map((a) => route(a.routeId)?.name).filter(Boolean))];
       return { c, ags, a0, zip, routes, interval: ags.length ? Math.min(...ags.map((a) => a.intervalWeeks || 999)) : 1000, next: nextOf.get(c.id) || '', year: ags.reduce((s2, a) => s2 + D.annualRevenue(a), 0) }; })
+    .filter((x) => !ui.kF.flag || flagsOf(x.c).length > 0)
     .filter((x) => (!ui.kF.group || (x.c.group || 'Privat kunder') === ui.kF.group) && (!ui.kF.route || (ui.kF.route === '-' ? !x.routes.length : x.ags.some((a) => a.routeId === ui.kF.route))) && (!ui.kF.int || x.ags.some((a) => String(a.intervalWeeks) === ui.kF.int)));
   const SK = { no: (x) => Number(x.c.customerNo || x.c.skvizbizId) || 0, name: (x) => x.c.name.toLowerCase(), street: (x) => (x.a0?.street || '').toLowerCase(), zip: (x) => x.zip, interval: (x) => x.interval, route: (x) => x.routes[0] || '~', next: (x) => x.next || '9999', year: (x) => -x.year };
   const kf = SK[ui.kSort.k] || SK.name; rows.sort((a, b) => { const A = kf(a), B = kf(b); return (A < B ? -1 : A > B ? 1 : 0) * ui.kSort.d || a.c.name.localeCompare(b.c.name); });
@@ -214,12 +216,13 @@ function kunder() {
     <div class="row small" style="margin-top:8px"><select data-kf="group"><option value="">Alle grupper</option>${GROUPS.map((g) => `<option ${ui.kF.group === g ? 'selected' : ''}>${esc(g)}</option>`).join('')}</select>
       <select data-kf="route"><option value="">Alle ruter</option><option value="-" ${ui.kF.route === '-' ? 'selected' : ''}>Uden rute</option>${db.routes.map((r) => `<option value="${r.id}" ${ui.kF.route === r.id ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select>
       <select data-kf="int"><option value="">Alle intervaller</option>${ints.map((n) => `<option value="${n}" ${ui.kF.int === String(n) ? 'selected' : ''}>${n ? 'Hver ' + n + '. uge' : 'Ikke fast'}</option>`).join('')}</select>
-      ${ui.kF.group || ui.kF.route || ui.kF.int ? '<button class="small" data-act="kFclear">Nulstil filtre</button>' : ''}</div></div>
+      <select data-kf="flag"><option value="">Alle kunder</option><option value="1" ${ui.kF.flag === '1' ? 'selected' : ''}>⚑ Tjek: flere adresser / andet end vinduesvask (${db.customers.filter((c) => !c.deleted && flagsOf(c).length).length})</option></select>
+      ${ui.kF.group || ui.kF.route || ui.kF.int || ui.kF.flag ? '<button class="small" data-act="kFclear">Nulstil filtre</button>' : ''}</div></div>
   ${selAll.length ? `<div class="card selbar"><div class="row"><b>${selAll.length} valgt</b><span>${sAgs.length} aftaler</span><span>Oms./år <b>${kr(Math.round(sYear))}</b> (${kr(Math.round(sYear * 1.25))} inkl. moms)</span><span>Tid/år <b>${D.hm(Math.round(sYearMin))}</b> t</span>${sYearMin ? `<span title="Omsætning pr. år / arbejdstid pr. år (uden kørsel)">Oms./time <b>${kr(Math.round(sYear / (sYearMin / 60)))}</b></span><span title="Omsætning × medarbejdersats ÷ arbejdstid pr. år (uden kørsel). Ruter på ejeren regnes med standardsatsen.">Timeløn <b>${kr(Math.round(sYearProv / (sYearMin / 60)))}</b></span>` : ''}<span class="small mute">Pr. gang ${kr(Math.round(sRev))} · ${D.hm(sMin)} t</span><span class="sp"></span><button class="small" data-act="kSelClear">Ryd valg</button></div>
     <div class="row" style="margin-top:6px"><button data-act="kBulk" data-v="sms">📱 SMS</button><button data-act="kBulk" data-v="price">💰 Prisregulering</button><button data-act="kBulk" data-v="route">🗺 Flyt til rute</button><button data-act="kBulk" data-v="group">👥 Kundegruppe</button><button data-act="kBulk" data-v="interval">🧾 Fakturainterval</button><button data-act="kBulk" data-v="remember">📝 Husk næste gang</button><button data-act="kBulk" data-v="csv">⬇ Eksportér</button></div></div>` : ''}
   <div class="card"><div class="small mute" style="margin-bottom:6px">${rows.length} kunder · klik på en kolonne for at sortere</div><table class="clickable"><tr><th class="w1"><input type="checkbox" data-ksel="__all" ${allSel ? 'checked' : ''} title="Vælg alle viste"></th>${th('no', 'Kundenr.')}${th('name', 'Navn / firma')}${th('street', 'Adresse')}${th('zip', 'Postnr.', 'hide-m')}${th('interval', 'Interval', 'hide-m')}${th('route', 'Rute', 'hide-m')}${th('next', 'Næste besøg', 'hide-m')}${th('year', 'Oms./år', 'hide-m')}</tr>
   ${rows.slice(0, 1000).map((x) => { const c = x.c;
-    return `<tr data-cust="${c.id}" class="${ui.kSel.has(c.id) ? 'ksel' : ''}"><td><input type="checkbox" data-ksel="${c.id}" ${ui.kSel.has(c.id) ? 'checked' : ''}></td><td class="small">${esc(c.customerNo || c.skvizbizId || '')}</td><td><b>${esc(c.name)}</b></td><td class="small">${esc(x.a0?.street)}${db.addresses.filter((a) => a.customerId === c.id).length > 1 ? ' <span class="pill">+1</span>' : ''}</td><td class="hide-m small">${esc(x.zip)}</td><td class="hide-m small">${x.ags.map(agrDesc).join(', ') || '–'}</td><td class="hide-m small">${esc(x.routes.join(', '))}</td><td class="hide-m small">${x.next ? fmt(x.next) : ''}</td><td class="hide-m small" style="text-align:right">${x.year ? kr(Math.round(x.year)) : ''}</td></tr>`; }).join('')}</table>${rows.length > 1000 ? '<p class="small mute">Viser de første 1000 – brug søgning/filter.</p>' : ''}</div>`;
+    return `<tr data-cust="${c.id}" class="${ui.kSel.has(c.id) ? 'ksel' : ''}"><td><input type="checkbox" data-ksel="${c.id}" ${ui.kSel.has(c.id) ? 'checked' : ''}></td><td class="small">${esc(c.customerNo || c.skvizbizId || '')}</td><td><b>${esc(c.name)}</b>${(() => { const f = flagsOf(c); return f.length ? ` <span class="pill warn" title="${esc(f.join(' · '))}">⚑</span>${ui.kF.flag === '1' ? `<div class="small warn-t">${esc(f.join(' · '))}</div>` : ''}` : ''; })()}</td><td class="small">${esc(x.a0?.street)}${db.addresses.filter((a) => a.customerId === c.id).length > 1 ? ' <span class="pill">+1</span>' : ''}</td><td class="hide-m small">${esc(x.zip)}</td><td class="hide-m small">${x.ags.map(agrDesc).join(', ') || '–'}</td><td class="hide-m small">${esc(x.routes.join(', '))}</td><td class="hide-m small">${x.next ? fmt(x.next) : ''}</td><td class="hide-m small" style="text-align:right">${x.year ? kr(Math.round(x.year)) : ''}</td></tr>`; }).join('')}</table>${rows.length > 1000 ? '<p class="small mute">Viser de første 1000 – brug søgning/filter.</p>' : ''}</div>`;
   ui._kRows = rows.map((x) => x.c.id);
   $view.querySelectorAll('[data-kf]').forEach((x) => (x.onchange = () => { ui.kF[x.dataset.kf] = x.value; render(); }));
   const qi = document.getElementById('q'); qi.oninput = () => { ui.q = qi.value; const pos = qi.selectionStart; kunder(); const n = document.getElementById('q'); n.focus(); n.setSelectionRange(pos, pos); };
@@ -243,6 +246,7 @@ function kundekort(c) {
       ${c.billTo && cust(c.billTo) ? `<div class="small" style="margin-top:4px">💳 Faktureres via: <a href="#" data-cust="${c.billTo}">${esc(cust(c.billTo).name)}</a></div>` : ''}
       ${(() => { const kids = db.customers.filter((x) => x.billTo === c.id && !x.deleted); return kids.length ? `<div class="small" style="margin-top:4px">💳 Betaler for ${kids.length}: ${kids.slice(0, 12).map((k) => `<a href="#" data-cust="${k.id}">${esc(k.name)}</a>`).join(', ')}${kids.length > 12 ? ' …' : ''}</div>` : ''; })()}
       ${c.rememberNext ? `<div class="warnbox">Husk næste gang: ${esc(c.rememberNext)}</div>` : ''}
+      ${(() => { const f = flagsOf(c); return f.length ? `<div class="warnbox">⚑ Tjek: ${esc(f.join(' · '))} <button class="small" data-act="flagOk" data-id="${c.id}">✓ Det er i orden</button></div>` : ''; })()}
       ${c.notes ? `<p>${esc(c.notes)}</p>` : ''}
     </div>
     <div class="card"><h2>Adresser</h2>${adrs.map((a) => `<div style="margin-bottom:8px"><b>${esc(a.street)}</b> <a class="small" target="_blank" rel="noopener" href="${mapsDirections(a.street)}">Kør hertil ↗</a>${infoBoxes(a, c)}<button class="link small" data-act="obsEdit" data-a="${a.id}" data-c="${c.id}">✏ Beskrivelse og OBS</button>
@@ -506,7 +510,10 @@ function fitTimeline() {
 }
 /** Hele dagen som én tur: arbejde + kørsel (dagsplanens Google-tal hvis gemt, ellers luftlinje-skøn i bedste rækkefølge). */
 /** Dagens besøg for den, der pudser (uden aflyste og uden Tagrenderens – den udføres af en anden). */
-const isOther = (v) => /tagrende/i.test(route(v.routeId)?.name || '');
+const isOther = (v) => S.freeRoute(route(v.routeId));
+/** Længste arbejdsdag (arbejde + kørsel), før slutningen af turen rykkes til næste dag. */
+const capMin = () => (Number(db.settings.maxDayH) || 9) * 60;
+const levelOpts = () => (db.settings.levelDays === false ? null : { fromIso: db.settings.levelStart || null, capMin: capMin(), start: startPoint(), isOther, factor: db.settings.driveFactor || 1, stopMin: Number(db.settings.stopMin) || 0 });
 const dayVisits = (d, vs = db.visits.filter((v) => v.plannedDate === d)) => vs.filter((v) => v.plannedDate === d && v.status !== 'aflyst' && v.status !== 'forgaeves' && !isOther(v));
 /** Google-køretid for alle dage som standard: hentes automatisk (højst én gang pr. ændring af dagen) og gemmes på dagen. */
 function ensureDayGoogle(d) {
@@ -556,7 +563,7 @@ function kalender() {
     <div class="weekwrap"><div class="taxis">${(() => { const mx = Math.max(480, ...days.map((d) => { const vs = wv.filter((v) => v.plannedDate === d && v.status !== 'aflyst'); return mins(vs) + 30; })); return Array.from({ length: Math.ceil(mx / 60) + 1 }, (_, h) => `<div>${h === 0 ? 'Start' : h === 1 ? '1 time' : h + ' timer'}</div>`).join(''); })()}</div>
     <div class="week">${days.map((d) => { const vs = wv.filter((v) => v.plannedDate === d); if (!rf) ensureDayGoogle(d); const closed = D.isClosedDay(d, db.closedDays);
       const groups = new Map(); for (const v of vs) { const k = v.routeId || ''; groups.set(k, [...(groups.get(k) || []), v]); }
-      return `<div class="day ${closed ? 'closed' : ''} ${d === t ? 'today' : ''} ${ui.calDay === d ? 'picked' : ''}" data-day="${d}" title="Klik på et tomt felt: vis dagens tal · Dobbeltklik: dagsplan"><div class="dayhead"><button class="daybtn" data-act="dayOpts" data-d="${d}" title="Ferie/fridag, dagsplan, flyt dagen">${fmt(d)}</button><span class="sp"></span>${vs.length ? `<button class="icon ${dayLegsFresh(d, vs) || db.dayPlans?.[d]?.order ? 'on' : ''}" data-act="dayPlan" data-d="${d}" title="Dagsplan: rækkefølge og køretid for hele dagen">🗺${dayLegsFresh(d, vs) ? ` <span class="small">${D.hm(Math.round(DP.sumLegs(dayLegsFresh(d, vs)).sec / 60))}</span>` : ''}</button>` : ''}${vs.some((v) => v.status === 'planlagt') ? `<button class="icon" data-act="dayMenu" data-d="${d}" title="Flyt/aflys/udfør hele dagen">⋯</button>` : ''}</div>${(() => { const L = dayLen(d, vs); return L ? `<div class="small daylen" style="padding:0 6px 4px;${L.total > 480 ? 'color:var(--bad);font-weight:700' : 'color:var(--mute)'}" title="Hele dagen som én sammenhængende tur: arbejde + kørsel fra startadressen, gennem alle ruter og hjem${L.google ? ' (Google)' : ' (skøn – åbn 🗺 for Google)'}">Dagen ${L.google ? '' : '≈'}${D.hm(L.total)} t = arbejde ${D.hm(L.work)} + kørsel ${D.hm(L.drive)}</div>` : ''; })()}${closed ? `<div class="closedlbl">${esc(db.closedInfo?.[d]?.label || (D.weekday(d) >= 5 ? 'Weekend' : D.danishHolidays(+d.slice(0, 4)).has(d) ? 'Helligdag' : 'Lukket'))}</div>` : ''}
+      return `<div class="day ${closed ? 'closed' : ''} ${d === t ? 'today' : ''} ${ui.calDay === d ? 'picked' : ''}" data-day="${d}" title="Klik på et tomt felt: vis dagens tal · Dobbeltklik: dagsplan"><div class="dayhead"><button class="daybtn" data-act="dayOpts" data-d="${d}" title="Ferie/fridag, dagsplan, flyt dagen">${fmt(d)}</button><span class="sp"></span>${vs.length ? `<button class="icon ${dayLegsFresh(d, vs) || db.dayPlans?.[d]?.order ? 'on' : ''}" data-act="dayPlan" data-d="${d}" title="Dagsplan: rækkefølge og køretid for hele dagen">🗺${dayLegsFresh(d, vs) ? ` <span class="small">${D.hm(Math.round(DP.sumLegs(dayLegsFresh(d, vs)).sec / 60))}</span>` : ''}</button>` : ''}${vs.some((v) => v.status === 'planlagt') ? `<button class="icon" data-act="dayMenu" data-d="${d}" title="Flyt/aflys/udfør hele dagen">⋯</button>` : ''}</div>${(() => { const L = dayLen(d, vs); return L ? `<div class="small daylen" style="padding:0 6px 4px;${L.total > capMin() + 15 ? 'color:var(--bad);font-weight:700' : 'color:var(--mute)'}" title="Hele dagen som én sammenhængende tur: arbejde + kørsel fra startadressen, gennem alle ruter og hjem${L.google ? ' (Google)' : ' (skøn – åbn 🗺 for Google)'}">Dagen ${L.google ? '' : '≈'}${D.hm(L.total)} t = arbejde ${D.hm(L.work)} + kørsel ${D.hm(L.drive)}</div>` : ''; })()}${closed ? `<div class="closedlbl">${esc(db.closedInfo?.[d]?.label || (D.weekday(d) >= 5 ? 'Weekend' : D.danishHolidays(+d.slice(0, 4)).has(d) ? 'Helligdag' : 'Lukket'))}</div>` : ''}
         ${[...groups.entries()].map(([rid, gv]) => { const r = route(rid); const order = r?.order || []; gv.sort((a, b) => ((order.indexOf(a.addressId) + 1 || 999) - (order.indexOf(b.addressId) + 1 || 999)));
           const allDone = gv.every((v) => v.status !== 'planlagt' && v.status !== 'udsat');
           const key = (r?.id || '') + '|' + d;
@@ -705,10 +712,21 @@ function checkDialog() {
     ${(db.imports || []).some((b) => b.issues?.length) ? '<p><button type="button" data-act="showIssues">Vis advarsler fra importen</button></p>' : ''}`, null, 'Luk');
 }
 /** Mulige dobbeltbookinger – uden dem du har godkendt ("Det er i orden") og uden ruter der udføres af en anden (Tagrenderens). */
+/** Kunder til tjek (flere adresser / andet end vinduesvask) – "Det er i orden" huskes på kundenr. + årsag, også efter ny import. */
+const flagKey = (c, f) => 'f:' + (c.customerNo || c.skvizbizId || c.name) + '|' + f.join(';');
+let flagIdx = null; // nulstilles ved hver visning
+function flagsOf(c) {
+  if (!flagIdx) { flagIdx = new Map(); const get = (id) => flagIdx.get(id) || flagIdx.set(id, { a: [], g: [] }).get(id);
+    for (const a of db.addresses) get(a.customerId).a.push(a); for (const g of db.agreements) get(g.customerId).g.push(g); }
+  const x = flagIdx.get(c.id); if (!x) return [];
+  const f = D.customerFlags(c, x.a, x.g); return f.length && !(db.settings.flagOk || []).includes(flagKey(c, f)) ? f : []; }
 const dblKey = (ids) => [...ids].sort().join(',');
+/** Varig nøgle (kunde + adresse + opgaver og priser) – "Det er i orden" gælder også næste gang og efter ny import fra SkvizBiz. */
+const dblStable = (ids) => { const vs = ids.map((id) => db.visits.find((v) => v.id === id)).filter(Boolean); if (!vs.length) return ''; const c = cust(vs[0].customerId);
+  return 's:' + [c?.customerNo || c?.skvizbizId || c?.name || '', addr(vs[0].addressId)?.street || '', ...vs.map((v) => { const g = db.agreements.find((x) => x.id === v.agreementId); return `${g?.service ?? v.service ?? ''}|${g?.price ?? v.price ?? ''}`; }).sort()].join('¦'); };
 function dblGroups() {
-  const other = (v) => /tagrende/i.test(route(v.routeId)?.name || ''); const ok = new Set(db.settings.dblOk || []);
-  return D.findDoubleBookings(db.visits.filter((v) => v.plannedDate >= todayIso() && !other(v))).filter((ids) => !ok.has(dblKey(ids)));
+  const other = (v) => S.freeRoute(route(v.routeId)); const ok = new Set(db.settings.dblOk || []);
+  return D.findDoubleBookings(db.visits.filter((v) => v.plannedDate >= todayIso() && !other(v))).filter((ids) => !ok.has(dblKey(ids)) && !ok.has(dblStable(ids)));
 }
 function dblDialog() {
   const groups = dblGroups();
@@ -811,7 +829,7 @@ function applyFerie(label, mode) {
   for (let d = a; d <= b; d = D.addDays(d, 1)) { db.closedInfo[d] = { label }; if (!db.closedDays.includes(d)) { db.closedDays.push(d); n++; } }
   db.closedDays.sort();
   let moved = 0;
-  if (D.holidayShiftFrom()) { S.replanHolidays(db, todayIso()); S.audit(db, ui.user.id, 'calendar.closed', `${a}..${b}`, { label, conveyor: true }); let wk = 0; for (let d = a; d <= b; d = D.addDays(d, 1)) if (D.weekday(d) < 5) wk++; return toast(`${label} ${fmt(a)}${a !== b ? '–' + fmt(b) : ''} indsat – planen er rykket ${wk} ${wk === 1 ? 'hverdag' : 'hverdage'}`); }
+  if (D.holidayShiftFrom()) { S.replanHolidays(db, todayIso(), levelOpts()); S.audit(db, ui.user.id, 'calendar.closed', `${a}..${b}`, { label, conveyor: true }); let wk = 0; for (let d = a; d <= b; d = D.addDays(d, 1)) if (D.weekday(d) < 5) wk++; return toast(`${label} ${fmt(a)}${a !== b ? '–' + fmt(b) : ''} indsat – planen er rykket ${wk} ${wk === 1 ? 'hverdag' : 'hverdage'}`); }
   if (mode === 'shift') { const to = D.nextWorkday(D.addDays(b, 1), db.closedDays);
     for (const v of db.visits.filter((x) => (x.status === 'planlagt' || x.status === 'udsat') && x.plannedDate >= a && x.plannedDate <= b)) { try { S.moveVisit(db, ui.user, v.id, to, 'shift'); moved++; } catch {} } }
   if (mode === 'move') { const to = D.nextWorkday(D.addDays(b, 1), db.closedDays);
@@ -1193,7 +1211,7 @@ function ruteOversigt() {
  * Flytter kunder mellem de faste ruter/dage (højst 4 dage tilbage / 10 frem), så dagene bliver ca. 7–8 timer inkl. kørsel.
  * Intet ændres før "Gennemfør". Kræver kontrolleret backup; en fuld kopi gemmes også på enheden til "Fortryd".
  */
-const optState = () => (ui.opt ||= { start: D.addDays(mondayOf(todayIso()), 7), excl: new Set(), ign: new Set(db.routes.filter((r) => /tagrende/i.test(r.name)).map((r) => r.id)), minH: 5, maxH: 7.5, factor: db.settings.driveFactor || 1, backupOk: false, g: {} });
+const optState = () => (ui.opt ||= { start: [D.addDays(mondayOf(todayIso()), 7), db.settings.levelStart || ''].sort().pop(), excl: new Set(), ign: new Set(db.routes.filter(S.freeRoute).map((r) => r.id)), minH: 5, maxH: Number(db.settings.maxDayH) || 9, factor: db.settings.driveFactor || 1, backupOk: false, g: {} });
 const optOpts = () => { const o = optState(); return { stopMin: Number(db.settings.stopMin) || 0, start: o.start, startPoint: startPoint(), excludeRouteIds: [...o.excl], ignoreRouteIds: [...o.ign], minDay: o.minH * 60, maxDay: o.maxH * 60, factor: o.factor }; };
 function optProblem() { return O.buildProblem(db, optOpts()); }
 /** Kør (fase 2 igen hvis ruteflytninger er fravalgt). */
@@ -1262,7 +1280,7 @@ function optimView() {
     ${o.routeMoves.map((m) => `<tr><td><input type="checkbox" data-optroute="${esc(m.key)}" ${o.routeOff.has(m.key) ? '' : 'checked'} ${o.busy ? 'disabled' : ''}></td><td><b>${esc(route(m.routeId)?.name)}</b></td><td>${fmt(D.plannedFor(m.fromDate, db.closedDays))}</td><td><b>${fmt(D.plannedFor(m.toDate, db.closedDays))}</b></td><td style="text-align:right">${m.shift > 0 ? '+' : ''}${m.shift}</td><td style="text-align:right">${m.n}</td></tr>`).join('')}</table></div>` : ''}
   <div class="card"><div class="row"><h3 class="sp">Enkeltkunder flyttes (${sel.length}/${res.moves.length})</h3><button class="small" data-act="optAll">Alle</button><button class="small" data-act="optNone">Ingen</button></div>
     <div style="overflow-x:auto"><table><tr><th></th><th>Kunde</th><th>Adresse</th><th>Fra</th><th>Til</th><th style="text-align:right">Dage</th></tr>
-    ${res.moves.map((m) => `<tr><td><input type="checkbox" data-optmove="${esc(m.key)}" ${o.off?.has(m.key) ? '' : 'checked'}></td><td>${esc(cust(m.customerId)?.name)}</td><td class="small">${esc(addr(m.addressId)?.street)}</td><td>${esc(route(m.fromRoute)?.name)} ${fmt(D.plannedFor(m.fromDate, db.closedDays))}</td><td><b>${esc(route(m.toRoute)?.name)} ${fmt(D.plannedFor(m.toDate, db.closedDays))}</b></td><td style="text-align:right">${m.shift > 0 ? '+' : ''}${m.shift}</td></tr>`).join('')}
+    ${res.moves.map((m) => `<tr><td><input type="checkbox" data-optmove="${esc(m.key)}" ${o.off?.has(m.key) ? '' : 'checked'}></td><td>${esc(cust(m.customerId)?.name)}</td><td class="small">${esc(addr(m.addressId)?.street)}</td><td>${esc(route(m.fromRoute)?.name)} ${fmt(D.plannedFor(m.fromDate, db.closedDays))}</td><td><b>${esc(route(m.toRoute)?.name)} ${fmt(D.plannedFor(m.toDate, db.closedDays))}</b>${m.phase ? (() => { const iv = db.agreements.find((a) => a.id === m.agreementIds[0])?.intervalWeeks || 8; return ` <span class="pill warn" title="Kunden lægges på en anden af rutens omgange – derefter normal rytme">⇄ skifter uge: én gang ${Math.round((iv * 7 + m.shift) / 7)} uger efter forrige besøg</span>`; })() : ''}</td><td style="text-align:right">${m.shift > 0 ? '+' : ''}${m.shift}</td></tr>`).join('')}
     </table></div>
     <div class="row" style="margin-top:10px"><span class="sp small mute">${o.backupOk ? 'Gennemfør flytter de markerede kunder permanent. Kan fortrydes her bagefter, og backup-filen kan altid gendannes.' : 'Kontrollér backup-filen (trin 1) før du kan gennemføre.'}</span><button class="pri" data-act="optApply" ${!o.backupOk || !(sel.length || o.routeMoves?.some((m) => !o.routeOff.has(m.key))) || o.busy ? 'disabled' : ''}>✅ Gennemfør</button></div></div>` : ''}
   ${optWhyCard(o, sel)}
@@ -1760,12 +1778,14 @@ function admin() {
     <p class="small mute">Prototypen har ikke login endnu – brugeren vælges i topbjælken. Medarbejdere ser kun egne ruter og ingen økonomi.</p></div>
   <div class="card"><div class="row"><h2 class="sp">Prisregulering</h2><button data-act="priceAdj">💰 Regulér priser …</button></div><p class="small mute">Hæv eller sænk prisen på alle aftaler, en kundegruppe eller en rute fra en bestemt dato – med forhåndsvisning og SMS til kunderne.</p></div>
   <div class="card"><div class="row"><h2 class="sp">Ruter</h2><label class="small">Standard-medarbejder <select id="defEmp">${db.employees.filter((x) => !x.inactive).map((e) => `<option value="${e.id}" ${e.id === defaultEmp() ? 'selected' : ''}>${esc(e.name)}</option>`).join('')}</select></label><button class="small" data-act="defEmpAll">Sæt på alle ruter</button></div>
-    <table><tr><th>Navn</th><th>Medarbejder</th><th>Hver … uge</th><th>Næste dato</th></tr>${db.routes.map((r) => `<tr><td><input data-rf="name" data-r="${r.id}" value="${esc(r.name)}"></td><td><select data-rf="employeeId" data-r="${r.id}">${db.employees.filter((x) => !x.inactive).map((e) => `<option value="${e.id}" ${e.id === r.employeeId ? 'selected' : ''}>${esc(e.name)}</option>`).join('')}</select></td>
+    <table><tr><th>Navn</th><th title="Fri rute: udføres af en anden (fx Tagrenderens) – påvirkes ikke af optimering, udjævning af fulde dage, helligdagsflytning, ruteopbygning eller dagens længde; datoerne sættes helt frit">Fri</th><th>Medarbejder</th><th>Hver … uge</th><th>Næste dato</th></tr>${db.routes.map((r) => `<tr><td><input data-rf="name" data-r="${r.id}" value="${esc(r.name)}"></td><td><input type="checkbox" data-rfree="${r.id}" ${S.freeRoute(r) ? 'checked' : ''}></td><td><select data-rf="employeeId" data-r="${r.id}">${db.employees.filter((x) => !x.inactive).map((e) => `<option value="${e.id}" ${e.id === r.employeeId ? 'selected' : ''}>${esc(e.name)}</option>`).join('')}</select></td>
       <td><input type="number" min="1" max="52" data-rf="intervalWeeks" data-r="${r.id}" value="${r.intervalWeeks}" style="width:70px"></td><td><input type="date" data-rf="anchorDate" data-r="${r.id}" value="${D.nextRouteDate(r, todayIso())}"></td></tr>`).join('')}</table>
     <div class="row" style="margin-top:8px"><button data-act="showCheck">Datakontrol</button><button data-act="phraseFind">Find og fjern tekst …</button><button data-act="addRoute">+ Rute</button><button data-act="delEmptyRoutes">Slet ruter uden kunder</button><button data-act="recalcRoutes">Genberegn rytme og dato ud fra kunderne</button></div>
     <p class="small mute">Ændring af rutens dato/rytme flytter ikke eksisterende besøg automatisk – brug Kalender (flyt/forskyd) eller ret aftalerne.</p></div>
   <div class="card"><h2>SMS-skabeloner</h2>${((db.templates.paamindelse ||= DEFAULT_TEMPLATES.paamindelse), Object.entries(db.templates)).map(([k, v]) => `<label><span>${esc(k)} – felter: ${k === 'paamindelse' ? '{navn} {fakturanr} {beloeb} {forfald}' : '{navn} {dato} {tid} {nydato}'}</span><textarea data-tpl="${k}">${esc(v)}</textarea></label>`).join('')}</div>
-  <div class="card"><h2>Lukkedage (ferie mv.)</h2><label class="small"><input type="checkbox" id="holShift" ${db.settings.holidayShift !== false ? 'checked' : ''}> <b>Helligdage og lukkedage rykker hele planen</b> – hver lukket hverdag rykker alt efter den én dag frem (anbefalet). Ellers flyttes besøgene til næste hverdag, så den dag bliver dobbelt.</label><p class="small mute">Helligdage beregnes automatisk. Besøg, du selv har flyttet, røres ikke.</p><div class="row"><input type="date" id="cd"><button data-act="addClosed">Tilføj</button></div><div class="small">${db.closedDays.map((d) => `<span class="pill">${d} <a href="#" data-act="rmClosed" data-d="${d}">×</a></span>`).join(' ')}</div></div>
+  <div class="card"><h2>Lukkedage (ferie mv.)</h2><label class="small"><input type="checkbox" id="holShift" ${db.settings.holidayShift !== false ? 'checked' : ''}> <b>Helligdage og lukkedage rykker hele planen</b> – hver lukket hverdag rykker alt efter den én dag frem (anbefalet). Ellers flyttes besøgene til næste hverdag, så den dag bliver dobbelt.</label><p class="small mute">Helligdage beregnes automatisk. Besøg, du selv har flyttet, røres ikke.</p>
+    <label class="small"><input type="checkbox" id="levelDays" ${db.settings.levelDays !== false ? 'checked' : ''}> <b>Fulde dage rykker planen</b> – er dagen over <input type="number" id="maxDayH" value="${Number(db.settings.maxDayH) || 9}" step="0.5" min="5" max="12" style="width:60px"> t (arbejde + kørsel), rykkes slutningen af turen til næste arbejdsdag; den dag kører først resten og derefter sin egen rute, og planen skubbes, til den har indhentet sig selv. Kunderne beholder deres rytme. Gælder fra <input type="date" id="levelStart" value="${esc(db.settings.levelStart || '')}"> (før det kører planen, som den er); i dag og næste arbejdsdag ligger altid fast.</label>
+    <div class="row"><input type="date" id="cd"><button data-act="addClosed">Tilføj</button></div><div class="small">${db.closedDays.map((d) => `<span class="pill">${d} <a href="#" data-act="rmClosed" data-d="${d}">×</a></span>`).join(' ')}</div></div>
   <div class="card"><h2>Auditlog</h2><div style="max-height:320px;overflow:auto"><table><tr><th>Tid</th><th>Bruger</th><th>Handling</th><th>Ref</th></tr>${db.audit.slice(0, 200).map((a) => `<tr class="small"><td>${fmtTs(a.at)}</td><td>${esc(userName(a.by))}</td><td>${esc(a.action)}</td><td class="mute">${esc(a.ref)} ${esc(JSON.stringify(a.detail).slice(0, 80))}</td></tr>`).join('')}</table></div></div>`;
   document.getElementById('comMonth').onchange = (e) => { ui.comMonth = e.target.value; render(); };
   document.getElementById('comVat').onchange = (e) => { db.settings.commissionInclVat = e.target.checked; S.audit(db, ui.user.id, 'commission.vat', '-', { inclVat: e.target.checked }); render(); };
@@ -1775,6 +1795,9 @@ function admin() {
   const saveStart = () => { const ll = (document.getElementById('stLL').value.match(/(-?\d+(?:[.,]\d+)?)\s*[,; ]\s*(-?\d+(?:[.,]\d+)?)/) || []);
     db.settings.start = { address: document.getElementById('stAddr').value.trim(), lat: ll[1] ? +ll[1].replace(',', '.') : null, lng: ll[2] ? +ll[2].replace(',', '.') : null }; save(); toast('Startadresse gemt'); };
   document.getElementById('defEmp').onchange = (e) => { db.settings.defaultEmployeeId = e.target.value; save(); toast('Standard-medarbejder gemt'); };
+  document.getElementById('levelDays').onchange = (e) => { db.settings.levelDays = e.target.checked; S.audit(db, ui.user.id, 'calendar.level', e.target.checked ? 'on' : 'off'); render(); toast(e.target.checked ? 'Fulde dage rykker nu planen' : 'Fulde dage rykkes ikke længere'); };
+  document.getElementById('levelStart').onchange = (e) => { db.settings.levelStart = e.target.value || null; S.audit(db, ui.user.id, 'calendar.levelStart', e.target.value || '-'); render(); toast(e.target.value ? `Fulde dage udjævnes fra ${fmt(e.target.value)}` : 'Fulde dage udjævnes fra i overmorgen'); };
+  document.getElementById('maxDayH').onchange = (e) => { const h = Math.min(12, Math.max(5, Number(e.target.value) || 9)); db.settings.maxDayH = h; if (ui.opt) ui.opt.maxH = h; S.audit(db, ui.user.id, 'calendar.maxDay', String(h)); render(); toast(`Længste dag: ${String(h).replace('.', ',')} t`); };
   document.getElementById('holShift').onchange = (e) => { db.settings.holidayShift = e.target.checked; if (e.target.checked) db.settings.holidayShiftFrom ||= todayIso(); S.audit(db, ui.user.id, 'holiday.shift', e.target.checked ? 'on' : 'off'); render(); toast(e.target.checked ? 'Helligdage rykker nu hele planen' : 'Besøg på helligdage flyttes til næste hverdag'); };
   document.getElementById('stopMin').onchange = (e) => { db.settings.stopMin = Math.max(0, Math.min(30, Number(e.target.value) || 0)); save(); toast('Ekstra tid pr. adresse gemt'); };
   document.getElementById('stAddr').onchange = saveStart; document.getElementById('stLL').onchange = saveStart;
@@ -1783,6 +1806,7 @@ function admin() {
     if (f === 'role' && el.value !== 'admin' && db.employees.filter((x) => !x.inactive && x.role === 'admin').length === 1 && e.role === 'admin') { toast('Der skal være mindst én admin'); return render(); }
     e[f] = f === 'commissionRate' ? Math.min(100, Math.max(0, +el.value || 0)) / 100 : el.value.trim(); S.audit(db, ui.user.id, 'employee.edit', e.id, { [f]: e[f] }); render(); }));
   $view.querySelectorAll('[data-rf]').forEach((el) => (el.onchange = () => { const r = route(el.dataset.r); const f = el.dataset.rf; r[f] = f === 'intervalWeeks' ? Math.max(1, +el.value || 1) : el.value; if (f === 'anchorDate') delete r.anchorUnknown; S.audit(db, ui.user.id, 'route.edit', r.id, { [f]: r[f] }); render(); }));
+  $view.querySelectorAll('[data-rfree]').forEach((el) => (el.onchange = () => { const r = route(el.dataset.rfree); r.free = el.checked; if (ui.opt) el.checked ? ui.opt.ign.add(r.id) : ui.opt.ign.delete(r.id); S.audit(db, ui.user.id, 'route.free', r.id, { free: r.free }); save(); render(); toast(el.checked ? `${r.name}: fri rute – påvirkes ikke af andet` : `${r.name}: almindelig rute`); }));
   $view.querySelectorAll('[data-tpl]').forEach((t) => (t.onchange = () => { db.templates[t.dataset.tpl] = t.value; save(); toast('Skabelon gemt'); }));
   document.getElementById('restore').onchange = async (e) => { const f = e.target.files[0]; if (!f) return; try { const d = JSON.parse(await f.text()); if (!Array.isArray(d.customers) || !Array.isArray(d.visits)) throw new Error('Ugyldig backup'); if (!confirm(`Gendan ${d.customers.length} kunder? Nuværende data overskrives.`)) return; db = d; await save(); location.reload(); } catch (err) { toast(err.message); } };
 }
@@ -1952,9 +1976,12 @@ document.addEventListener('click', async (e) => {
         if (prompt(`Ryd ${db.customers.length} kunder, ${db.routes.length} ruter og ${db.visits.length} besøg? Opsætningen bevares.\n\nSkriv RYD for at fortsætte.`)?.trim().toUpperCase() !== 'RYD') return toast('Ikke ryddet');
         const n = S.clearCustomerData(db, ui.user); await KV.del('vindue-optundo'); await KV.del('vindue-optorig'); ui._optUndo = null; ui._optOrig = null; ui.opt = null; ui._google = {}; KV.set('vindue-gcache', {}).catch(() => {});
         save(); toast(`${n.customers} kunder ryddet – vælg filerne fra SkvizBiz`); break; }
+      case 'flagOk': { const c = cust(id); const f = D.customerFlags(c, db.addresses, db.agreements); (db.settings.flagOk ||= []).push(flagKey(c, f)); S.audit(db, ui.user.id, 'customer.flagOk', c.id); break; }
       case 'carryForget': if (!confirm('Glem de noter/OBS, der ikke kunne kobles på en kunde?')) return; db.customerNotes = db.customerNotes.filter((x) => x.customerId || !x.carryName); delete db.settings.carryObs; break;
       case 'impApply': { const st = ui.imp; const n = st.plan.customers.filter((c) => st.includeDup || !c.dupeOf).length; const nu = st.plan.routeUpdates?.length || 0; const nr = st.plan.newRoutes?.length || 0;
         if (!n && !nu && !nr) return toast('Intet at importere'); if (!confirm(`Importér ${n} nye kunder${nu ? `, sæt rute på ${nu} eksisterende kunder` : ''}${nr ? ` og opret ${nr} ruter` : ''}?`)) return;
+        if (!db.visits.some((v) => v.status === 'planlagt')) { // tom kalender: transportbåndet starter efter en igangværende ferie (SkvizBiz' datoer er allerede flyttet)
+          db.settings.holidayShiftFrom = S.freshShiftFrom(db, todayIso()); D.setHolidayShift(db.settings.holidayShift === false ? null : db.settings.holidayShiftFrom); }
         const batchId = S.uid('imp'); const rids = st.plan.newRoutes ? SD.materializeRoutes(db, st.plan, { uid: S.uid, today: todayIso(), employeeId: defaultEmp(), batchId }) : {};
         const c = I.applyImportPlan(db, st.plan, { batchId, uid: S.uid, includeDuplicates: !!st.includeDup, horizon: D.addDays(todayIso(), 120), today: todayIso() });
         const upd = st.plan.routeUpdates ? SD.applyRouteUpdates(db, st.plan, rids, S.uid) : 0;
@@ -2099,7 +2126,7 @@ document.addEventListener('click', async (e) => {
       case 'showCheck': return checkDialog();
       case 'phraseFind': return phraseDialog();
       case 'phraseFind2': return phraseDialog(document.getElementById('phQ').value);
-      case 'dblOk': { (db.settings.dblOk ||= []).push(id); if (db.settings.dblOk.length > 500) db.settings.dblOk = db.settings.dblOk.slice(-500); save(); document.getElementById('dlg').close(); render(); return dblGroups().length ? dblDialog() : toast('Ingen flere mulige dobbeltbookinger'); }
+      case 'dblOk': { (db.settings.dblOk ||= []).push(dblStable(id.split(',')) || id); if (db.settings.dblOk.length > 500) db.settings.dblOk = db.settings.dblOk.slice(-500); save(); document.getElementById('dlg').close(); render(); return dblGroups().length ? dblDialog() : toast('Ingen flere mulige dobbeltbookinger'); }
       case 'dblCancel': { const v = db.visits.find((x) => x.id === id); if (!confirm(`Aflys ${v.service} ${fmt(v.plannedDate)}?`)) return; S.registerVisit(db, ui.user, id, { result: 'aflyst', opId: 'dbl:' + id, note: 'Dobbeltbooking' }); save(); document.getElementById('dlg').close(); render(); return dblDialog(); }
       case 'showIssues': return issuesDialog(id);
       case 'issueDone': { const [bid, k] = b.dataset.k.split(':'); const it = db.imports.find((x) => x.batchId === bid).issues[+k]; it.done = !it.done; save(); b.textContent = it.done ? '✓ Løst' : 'Markér løst'; b.closest('tr').style.opacity = it.done ? .45 : 1; return; }

@@ -379,3 +379,79 @@ test('hent kunderne igen: noter for kunder der er stoppet venter (og ryddes ikke
   db.customers.push({ id: 'z', name: 'Anden kunde', customerNo: '8' });
   assert.equal(S.relinkCarriedNotes(db), 0); assert.equal(db.customerNotes[0].customerId, null);
 });
+
+// Fulde dage: én klynge pr. dag; mandag har 12 t arbejde, tirsdag-torsdag 6 t
+function mkLevel() {
+  const db = S.emptyDb(); let n = 0; const today = '2027-03-03'; // onsdag → fast: ons + tor; udjævnes fra fre 5/3
+  const day = (rid, date, lat, count) => { db.routes.push({ id: rid, name: rid, intervalWeeks: 4, anchorDate: date, order: [] });
+    for (let i = 0; i < count; i++) { const k = n++; const a = { id: 'a' + k, customerId: 'c' + k, street: 'V ' + k, lat: lat + i * 0.001, lng: 10.2 }; db.addresses.push(a); db.routes.at(-1).order.push(a.id);
+      const g = { id: 'g' + k, customerId: 'c' + k, addressId: a.id, routeId: rid, service: 'V', price: 100, intervalWeeks: 4, durationMin: 20, anchorDate: date, seasonMonths: [], active: true }; db.agreements.push(g);
+      db.visits.push(...D.generateVisits(g, '2027-03-01', '2027-04-30', [], [])); } };
+  day('Man', '2027-03-08', 57.40, 36); day('Tir', '2027-03-09', 57.45, 18); day('Ons', '2027-03-10', 57.50, 18); day('Tor', '2027-03-11', 57.55, 18);
+  day('Fast', '2027-03-04', 57.6, 40); // i morgen: overfyldt, men ligger fast
+  return { db, today };
+}
+const lv = { capMin: 540, start: { lat: 57.42, lng: 10.2 } };
+test('fulde dage: slutningen af turen rykkes til næste dag, planen skubbes og indhenter sig selv; rytmen er uændret', () => {
+  const { db, today } = mkLevel(); const on = (d) => db.visits.filter((v) => v.plannedDate === d);
+  const n = S.replanHolidays(db, today, lv); assert.ok(n > 0);
+  assert.equal(on('2027-03-04').length, 40, 'i morgen ligger fast');
+  const mins = (d) => on(d).reduce((s, v) => s + v.durationMin, 0);
+  assert.ok(mins('2027-03-08') < 12 * 60 && mins('2027-03-08') <= 540, 'mandag under 9 t');
+  assert.equal(on('2027-03-08').filter((v) => v.routeId !== 'Man').length, 0, 'mandag har kun sin egen rute');
+  const tue = on('2027-03-09'); assert.ok(tue.some((v) => v.routeId === 'Man') && tue.some((v) => v.routeId === 'Tir'), 'tirsdag: resten fra mandag + egen rute');
+  const total = (d) => mins(d); for (const d of ['2027-03-08', '2027-03-09', '2027-03-10', '2027-03-11', '2027-03-12']) assert.ok(total(d) <= 540, d);
+  const all = db.visits.filter((v) => v.plannedDate >= '2027-03-08' && v.plannedDate <= '2027-03-19').length; assert.equal(all, 36 + 18 * 3, 'ingen besøg forsvinder');
+  assert.ok(db.visits.every((v) => v.plannedDate >= D.plannedFor(v.rhythmDate)), 'ingen kommer før tid');
+  const moved = db.visits.filter((v) => v.lvl); assert.ok(moved.length > 0 && moved.every((v) => v.rhythmDate !== v.plannedDate));
+  // Mandagsrutens sidste kunder (rutens rækkefølge) er dem, der rykkes
+  const man = db.routes.find((r) => r.id === 'Man').order; const movedMan = on('2027-03-09').filter((v) => v.routeId === 'Man').map((v) => man.indexOf(v.addressId));
+  assert.ok(Math.min(...movedMan) > Math.max(...on('2027-03-08').map((v) => man.indexOf(v.addressId))), 'slutningen af turen rykkes');
+  // næste omgang (4 uger senere) igen på normal dag før udjævning
+  assert.equal(S.replanHolidays(db, today, lv), 0, 'samme resultat igen – intet flytter sig');
+  // slås fra → tilbage til rytmen
+  S.replanHolidays(db, today, null); assert.equal(db.visits.filter((v) => v.lvl).length, 0); assert.equal(on('2027-03-08').length, 36);
+});
+test('fulde dage: besøg flyttet i hånden ligger fast, men tæller med; ingen skubbes mere end 5 dage', () => {
+  const { db, today } = mkLevel();
+  const v0 = db.visits.find((v) => v.plannedDate === '2027-03-09'); v0.history = [{ action: 'flyttet' }];
+  S.replanHolidays(db, today, lv);
+  assert.equal(v0.plannedDate, '2027-03-09');
+  const slide = (v) => { let k = 0; for (let x = D.plannedFor(v.rhythmDate); x < v.plannedDate; x = D.nextWorkday(D.addDays(x, 1))) k++; return k; };
+  assert.ok(db.visits.every((v) => slide(v) <= 5));
+});
+
+test('tjek-markering: flere adresser eller andet end vinduesvask i beskrivelsen', () => {
+  assert.deepEqual(D.nonWindowWords('Vinduespolering ude og inde'), []);
+  assert.deepEqual(D.nonWindowWords('Vinduer udv. + indv. hver 8. uge'), []);
+  assert.deepEqual(D.nonWindowWords('Vinduer + tagrender'), ['tagrender']);
+  assert.deepEqual(D.nonWindowWords('Ovenlys/solceller'), ['ovenlys', 'solceller']);
+  assert.deepEqual(D.nonWindowWords('Butiksruder + glasdør, 1. sal'), []);
+  assert.deepEqual(D.nonWindowWords('Ovenlysvinduer'), ['ovenlysvinduer']);
+  assert.deepEqual(D.nonWindowWords('Vinduespolering inkl. rens af tagrender'), ['rens', 'tagrender']);
+  const c = { id: 'c1' }; const adr = [{ id: 'a1', customerId: 'c1' }]; const ags = [{ customerId: 'c1', service: 'Vinduespudsning', active: true }];
+  assert.deepEqual(D.customerFlags(c, adr, ags), []);
+  assert.deepEqual(D.customerFlags(c, [...adr, { id: 'a2', customerId: 'c1' }], [...ags, { customerId: 'c1', service: 'Rens af tagrender', active: true }, { customerId: 'c1', service: 'Fliser', active: false }]), ['2 adresser', '"Rens af tagrender"']);
+});
+
+test('fri rute (Tagrenderens): ingen helligdagsflytning, ingen udjævning, ikke med i ruteopbygning', () => {
+  const { db, today } = mkLevel();
+  db.routes.push({ id: 'T', name: 'Tagrenderens', intervalWeeks: 26, anchorDate: '2027-03-08', order: [] });
+  assert.ok(S.freeRoute(db.routes.at(-1))); assert.ok(!S.freeRoute(db.routes[0]));
+  const g = { id: 'gt', customerId: 'c0', addressId: 'a0', routeId: 'T', service: 'Tagrender', price: 500, intervalWeeks: 26, durationMin: 600, anchorDate: '2027-03-08', seasonMonths: [], active: true };
+  db.agreements.push(g); const tv = D.generateVisits(g, '2027-03-01', '2027-04-30', [], []); db.visits.push(...tv);
+  tv[0].plannedDate = '2027-03-13'; // sat frit (lørdag)
+  S.replanHolidays(db, today, lv);
+  assert.equal(tv[0].plannedDate, '2027-03-13', 'fri rute røres ikke');
+  assert.equal(db.visits.filter((v) => v.plannedDate === '2027-03-08' && v.routeId === 'Man').length, db.visits.filter((v) => v.plannedDate === '2027-03-08').length, 'tagrender-tid tæller ikke med i mandagens udjævning');
+  const plan = S.planRoutesFromCalendar(db, { fromIso: today }); assert.ok(plan.groups.every((x) => !x.agreementIds.includes('gt')));
+  db.routes.at(-1).free = false; assert.ok(!S.freeRoute(db.routes.at(-1)), 'kan slås fra');
+});
+
+test('fulde dage: først fra en valgt dato (før kører planen som den er)', () => {
+  const { db, today } = mkLevel(); const on = (d) => db.visits.filter((v) => v.plannedDate === d);
+  S.replanHolidays(db, today, { ...lv, fromIso: '2027-03-09' });
+  assert.equal(on('2027-03-08').length, 36, 'mandag før startdatoen: uændret');
+  S.replanHolidays(db, today, { ...lv, fromIso: '2027-03-08' }); assert.ok(on('2027-03-08').length < 36);
+  S.replanHolidays(db, today, { ...lv, fromIso: '2027-03-09' }); assert.equal(on('2027-03-08').length, 36, 'startdato flyttet senere → tilbage som planlagt');
+});

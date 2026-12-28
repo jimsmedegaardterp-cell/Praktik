@@ -154,6 +154,19 @@ export function correctVisit(visit, { by, at, status, price, reason }, invoiceLi
  * mode 'shift' → aftalens anker forskydes; alle senere planlagte besøg i serien flyttes tilsvarende.
  * Returnerer { visits, agreement }.
  */
+/** Ord der hører til almindelig vinduesvask – alt andet i en opgavebeskrivelse markeres til tjek. */
+const WINDOW_ROOT = /vindue|vindus|rude|ruder|glas|karm|ramme|sprosse|puds|poler/; // fx butiksruder, vinduespudsning, glasparti
+const NOT_WINDOW = /tagrend|oven|sol|flise|facade|alge|mos|drivhus|udestue|carport|tag$/; // andet arbejde, selv om ordet indeholder "vindue"/"glas"
+const FILLER = /^(vask|vaskes|ude|inde|udv\w*|indv\w*|ud|ind|udvendig\w*|indvendig\w*|begge|sider?|og|samt|af|til|for|på|alle|kun|inkl|incl|med|u|i|pr|hver|uge|uger|gang|stk|x|sal|etage|stue|kælder|\w*hus|garage|anneks|villa|lejlighed|butik|kontor|erhverv|privat|alm|almindelig|\d+)$/;
+/** Ord i beskrivelsen, der ikke er almindelig vinduesvask (fx "tagrender", "ovenlys", "solceller"). */
+export function nonWindowWords(text) { return String(text || '').toLowerCase().split(/[^a-zæøå0-9]+/).filter((w) => w && (NOT_WINDOW.test(w) || !(FILLER.test(w) || WINDOW_ROOT.test(w)))); }
+/** Hvorfor skal kunden tjekkes? Flere adresser, eller aftaler med andet end vinduesvask. */
+export function customerFlags(c, addresses, agreements) {
+  const out = []; const adrs = addresses.filter((a) => a.customerId === c.id); if (adrs.length > 1) out.push(`${adrs.length} adresser`);
+  for (const g of agreements.filter((a) => a.customerId === c.id && a.active !== false)) { const w = nonWindowWords(g.service); if (w.length) out.push(`"${g.service}"`); }
+  return [...new Set(out)];
+}
+
 export function moveVisit(visits, agreement, visitId, newDate, mode, { by, at }, extraClosed = []) {
   const v = visits.find((x) => x.id === visitId);
   if (!v) throw new Error('Besøg findes ikke');
@@ -172,7 +185,7 @@ export function moveVisit(visits, agreement, visitId, newDate, mode, { by, at },
     if (x.agreementId !== agreement.id || x.seriesIndex < v.seriesIndex) return x;
     if (x.status !== 'planlagt' && x.status !== 'udsat') return x;
     const r = rhythmDate(ag, x.seriesIndex);
-    const n = { ...x, rhythmDate: r, plannedDate: x.id === visitId ? newDate : plannedFor(r, extraClosed), status: 'planlagt' };
+    const n = { ...x, rhythmDate: r, plannedDate: x.id === visitId ? newDate : plannedFor(r, extraClosed), status: 'planlagt' }; delete n.lvl; // ny rytme – fulde dage udjævnes igen
     n.history = log(n, x.plannedDate);
     return n;
   }) , delta };

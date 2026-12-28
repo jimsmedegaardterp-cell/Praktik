@@ -136,10 +136,12 @@ export function applyImportPlan(db, plan, { batchId, uid, includeDuplicates = fa
       const a = { id: uid('adr'), customerId: c.id, street: pa.street, access: pa.access, lat: pa.lat ?? null, lng: pa.lng ?? null, importBatch: batchId };
       db.addresses.push(a); counts.addresses++; pa._id = a.id;
       for (const g of pa.agreements) {
+        // datoen fra SkvizBiz er den rigtige dato → rytmen gemmes uden helligdagsflytning, så besøget lander præcis på datoen
+        const anchor = g.anchorDate ? D.rhythmFor(g.anchorDate, db.closedDays || []) : g.anchorDate;
         const ag = { id: uid('ag'), customerId: c.id, addressId: a.id, routeId: g.routeId, service: g.service, price: g.price, intervalWeeks: g.intervalWeeks, durationMin: g.durationMin,
-          anchorDate: g.anchorDate, seasonMonths: [], active: true, importBatch: batchId };
+          anchorDate: anchor, seasonMonths: [], active: true, importBatch: batchId };
         db.agreements.push(ag); counts.agreements++;
-        const vs = D.generateVisits(ag, today && today > g.anchorDate ? today : g.anchorDate, horizon, [], db.closedDays); vs.forEach((v) => (v.importBatch = batchId));
+        const vs = D.generateVisits(ag, today && today > g.anchorDate ? today : anchor, horizon, [], db.closedDays); vs.forEach((v) => (v.importBatch = batchId));
         db.visits.push(...vs); counts.visits += vs.length;
       }
     }

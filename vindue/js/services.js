@@ -1,7 +1,7 @@
 // Applikationslag: binder domæne + data + adaptere sammen og skriver auditlog.
 // Svarer til det, der i produktion kører på serveren (med server-side adgangskontrol).
 import * as D from './domain.js';
-import { localOptimal } from './dayplan.js';
+import { localOptimal, km, routeOrderBest } from './dayplan.js';
 
 export const uid = (p = 'id') => p + '_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 const now = () => new Date().toISOString();
@@ -425,9 +425,18 @@ export function clearCustomerData(db, user) {
   const n = { customers: db.customers.length, visits: db.visits.length, routes: db.routes.length, notes: notes.length, obs: obs.length };
   for (const k of ['customers', 'addresses', 'agreements', 'routes', 'visits', 'invoiceLinks', 'smsMessages', 'imports']) db[k] = [];
   db.customerNotes = notes; db.dayPlans = {}; db.vdraft = {};
-  db.settings.dblOk = []; db.settings.realData = true;
+  db.settings.dblOk = (db.settings.dblOk || []).filter((k) => String(k).startsWith('s:')); db.settings.realData = true; // "Det er i orden" (kunde+opgaver) huskes
   audit(db, user.id, 'data.clearCustomers', '-', n);
   return n;
+}
+
+/**
+ * Transportbåndets startdato ved import i en tom kalender: SkvizBiz' datoer tager allerede højde for en igangværende
+ * ferie/helligdage, så båndet starter først efter den sidste lukkedag inden for de næste 3 uger (ellers i dag).
+ */
+export function freshShiftFrom(db, todayIso) {
+  let last = null; for (let d = todayIso, i = 0; i < 21; d = D.addDays(d, 1), i++) if (D.weekday(d) < 5 && D.isClosedDay(d, db.closedDays || [])) last = d;
+  return last ? D.nextWorkday(D.addDays(last, 1), db.closedDays || []) : todayIso;
 }
 
 /** Efter import: kobl gemte noter og OBS (clearCustomerData) på de nye kunder – kundenr. først, ellers entydigt navn. */
@@ -511,7 +520,7 @@ export function removePhrase(db, user, phrase, onlyIds) {
 const cityOf = (street) => ((String(street || '').match(/\b\d{4}\s+([^,]+)$/) || [])[1] || '').trim();
 export function cycleFor(intervalWeeks) { const i = intervalWeeks; return i % 4 === 0 ? 4 : i % 2 === 0 ? 2 : i; }
 export function planRoutesFromCalendar(db, { fromIso, excludeRouteIds = [], startPoint = null, defaultEmployeeId = null } = {}) {
-  const excl = new Set(excludeRouteIds); const BASE = '2000-01-03';
+  const excl = new Set([...excludeRouteIds, ...db.routes.filter(freeRoute).map((r) => r.id)]); const BASE = '2000-01-03';
   const addrOf = (id) => db.addresses.find((a) => a.id === id);
   const groups = new Map(); let untouched = 0;
   for (const a of db.agreements) {
@@ -615,14 +624,76 @@ export function payrollRuns(db) {
  * Planlagte besøg (ikke manuelle, ikke flyttet i hånden) får deres dato beregnet ud fra rytmen igen –
  * kaldes når lukkedage ændres eller ved opstart. Idempotent: ændrer kun det, der ikke allerede passer.
  */
-export function replanHolidays(db, todayIso) {
-  let n = 0;
+/** Fri rute (fx Tagrenderens – udføres af en anden): påvirkes ikke af optimering, udjævning, helligdagsflytning eller ruteopbygning. */
+export const freeRoute = (r) => !!r && (r.free ?? /tagrende/i.test(r.name || ''));
+const movableVisit = (v) => v.status === 'planlagt' && !v.manual && v.rhythmDate && !(v.history || []).some((h) => h.action === 'flyttet'); // flyttet i hånden – rør ikke
+const nextOpen = (d, closed) => D.nextWorkday(D.addDays(d, 1), closed);
+const addOpen = (d, n, closed) => { let x = d; for (let i = 0; i < n; i++) x = nextOpen(x, closed); return x; };
+const openBetween = (a, b, closed) => { let n = 0; for (let x = a; x < b && n < 400; x = nextOpen(x, closed)) n++; return n; };
+/** Første dag, fulde dage må udjævnes fra: i dag og næste arbejdsdag ligger fast (SMS er sendt, dagen er planlagt). */
+export const levelFrom = (todayIso, closed = []) => nextOpen(nextOpen(todayIso, closed), closed);
+/**
+ * Planlagt dato = rytmedato → transportbånd for helligdage → + v.lvl åbne dage (udjævning af fulde dage).
+ * level = { capMin, start, isOther, factor, stopMin }: fulde dage udjævnes (se levelDays); null = ingen udjævning.
+ */
+export function replanHolidays(db, todayIso, level = null) {
+  let n = 0; const closed = db.closedDays || []; const from = levelFrom(todayIso, closed);
+  const free = new Set(db.routes.filter(freeRoute).map((r) => r.id));
   for (const v of db.visits) {
-    if (v.status !== 'planlagt' || v.manual || !v.rhythmDate || v.plannedDate < todayIso) continue;
-    if ((v.history || []).some((h) => h.action === 'flyttet')) continue; // flyttet i hånden – rør ikke
-    const p = D.plannedFor(v.rhythmDate, db.closedDays || []); if (p !== v.plannedDate) { v.plannedDate = p; n++; }
+    if (!movableVisit(v) || v.plannedDate < todayIso || free.has(v.routeId)) continue; // fri rute: datoerne sættes frit
+    const b = D.plannedFor(v.rhythmDate, closed);
+    if (!level && v.lvl && v.plannedDate >= from) delete v.lvl; // udjævning slået fra
+    if (level?.fromIso && v.lvl && b < level.fromIso && b >= from) delete v.lvl; // skulle have været kørt før startdatoen: som planlagt
+    const p = addOpen(b, v.lvl || 0, closed); if (p !== v.plannedDate) { v.plannedDate = p; n++; }
   }
+  if (level) n += levelDays(db, todayIso, level);
   return n;
+}
+const levelSig = new WeakMap();
+/**
+ * Fulde dage (transportbånd med kapacitet): er der mere end capMin minutter på en dag (arbejde + skønnet kørsel fra og til start),
+ * rykkes slutningen af dagens tur til næste arbejdsdag. Den dag kører først resten fra i går, derefter sin egen rute – og er den så
+ * for fuld, rykkes dens slutning videre. Planen skubbes, til der er luft, og har så indhentet sig selv. Rytmen ændres ikke:
+ * næste gang kommer kunden på sin normale dag. Besøg, der er flyttet i hånden, og besøg i dag/i morgen ligger fast (men tæller med).
+ */
+export function levelDays(db, todayIso, { capMin = 540, start = null, isOther = () => false, factor = 1, stopMin = 0, maxSlide = 5, tol = 15, fromIso = null } = {}) {
+  const closed = db.closedDays || []; let from = levelFrom(todayIso, closed); if (fromIso && fromIso > from) from = D.nextWorkday(fromIso, closed); // først fra en valgt dato
+  const free = new Set(db.routes.filter(freeRoute).map((r) => r.id));
+  const live = db.visits.filter((v) => v.plannedDate >= from && v.status !== 'aflyst' && v.status !== 'forgaeves' && !isOther(v) && !free.has(v.routeId));
+  const mov = live.filter(movableVisit); const fixed = live.filter((v) => !movableVisit(v));
+  // samme input → samme resultat; spring beregningen over, når intet er ændret (kører ved hver visning)
+  const sigOf = () => [from, capMin, factor, stopMin, start?.lat, start?.lng, closed.join(), db.routes.map((r) => r.id + ':' + (r.order || []).join(',')).join(';'),
+    mov.map((v) => `${v.id}@${v.rhythmDate}>${v.plannedDate}:${v.durationMin}:${v.addressId}:${v.routeId}`).join(), fixed.map((v) => `${v.id}@${v.plannedDate}:${v.durationMin}:${v.addressId}`).join()].join('|');
+  if (levelSig.get(db) === sigOf()) return 0;
+  const addr = new Map(db.addresses.map((a) => [a.id, a])); const A = (v) => addr.get(v.addressId) || {};
+  const leg = (a, b) => { const k = km(a, b); return k == null ? 0 : (k * 1.3) / 50 * 60 * factor; };
+  const base = (v) => { const b = D.plannedFor(v.rhythmDate, closed); return b < from ? from : b; };
+  const byBase = new Map(); for (const v of mov) { const b = base(v); if (!byBase.has(b)) byBase.set(b, []); byBase.get(b).push(v); }
+  const fixedBy = new Map(); for (const v of fixed) { if (!fixedBy.has(v.plannedDate)) fixedBy.set(v.plannedDate, []); fixedBy.get(v.plannedDate).push(v); }
+  const last = [...byBase.keys()].sort().pop(); const out = new Map(); let backlog = [];
+  for (let d = from, g = 0; last && (d <= last || backlog.length) && g < 800; d = nextOpen(d, closed), g++) {
+    const own = byBase.get(d) || []; const byId = new Map(own.map((v) => [v.id, v]));
+    const queue = [...backlog, ...routeOrderBest(own, db.routes, A, start).map((id) => byId.get(id))];
+    const groups = []; for (const v of queue) { const gl = groups[groups.length - 1]; if (gl && gl[0].addressId === v.addressId) gl.push(v); else groups.push([v]); }
+    // dagens tur bygges op ved billigste indsættelse (som kalenderens skøn: bedste rækkefølge, ikke nødvendigvis rutens)
+    let work = 0, drive = 0; const tour = []; const seen = new Set();
+    const ins = (a) => { if (a.lat == null) return { c: 0, at: tour.length }; let best = Infinity, at = 0; for (let k = 0; k <= tour.length; k++) { const p = k ? tour[k - 1] : start, q = k < tour.length ? tour[k] : start; const c = leg(p, a) + leg(a, q) - leg(p, q); if (c < best) { best = c; at = k; } } return { c: best, at }; };
+    const stop = (vs) => { const a = A(vs[0]); const w = vs.reduce((s, v) => s + (v.durationMin ?? 15), 0) + (seen.has(vs[0].addressId) ? 0 : stopMin); return { a, w, ...ins(a) }; };
+    const put = (vs, x) => { work += x.w; drive += x.c; if (x.a.lat != null) tour.splice(x.at, 0, x.a); seen.add(vs[0].addressId); };
+    const fx = fixedBy.get(d) || [];
+    for (const v of fx) put([v], stop([v]));
+    let i = 0;
+    for (; i < groups.length; i++) {
+      const gs = groups[i]; const x = stop(gs); const tot = work + x.w + drive + x.c;
+      const forced = gs.some((v) => openBetween(base(v), d, closed) >= maxSlide); // ingen kunde skubbes mere end maxSlide dage
+      if (tot > capMin + tol && !forced && (i > 0 || fx.length)) break; // et kvarter over er i orden (ellers skubbes en hel uge for småting); en tom dag tager altid mindst ét stop
+      for (const v of gs) out.set(v, d); put(gs, x);
+    }
+    backlog = groups.slice(i).flat();
+  }
+  let n = 0;
+  for (const [v, d] of out) { const k = openBetween(D.plannedFor(v.rhythmDate, closed), d, closed); if (k) v.lvl = k; else delete v.lvl; if (v.plannedDate !== d) { v.plannedDate = d; n++; } }
+  levelSig.set(db, sigOf()); return n; // tilstanden efter udjævningen – næste visning springer beregningen over, til noget ændres
 }
 /** Perioder med lukkede hverdage (til visning). */
 export function holidayPeriods(db, fromIso, toIso) {
