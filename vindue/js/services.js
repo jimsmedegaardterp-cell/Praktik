@@ -624,6 +624,40 @@ export function payrollRuns(db) {
  * Planlagte besøg (ikke manuelle, ikke flyttet i hånden) får deres dato beregnet ud fra rytmen igen –
  * kaldes når lukkedage ændres eller ved opstart. Idempotent: ændrer kun det, der ikke allerede passer.
  */
+/* --------- Ekstraopgaver --------- */
+/**
+ * Fast ydelse oprettet fra ruten: en ny aftale på samme adresse og rute. mode 'hver' = samme rytme og sæson som besøgets aftale,
+ * 'interval' = hver `weeks`. uge regnet fra dette besøg. Første gang er næste omgang – i dag faktureres den som ekstraopgave på besøget.
+ */
+export function addFixedExtra(db, user, visit, { text, price, min = 0, mode = 'hver', weeks = 0 }, todayIso, horizonDays = 120) {
+  const closed = db.closedDays || []; const parent = db.agreements.find((a) => a.id === visit.agreementId);
+  const r = visit.rhythmDate || D.rhythmFor(visit.plannedDate, closed);
+  const iw = mode === 'hver' ? (parent?.intervalWeeks || db.routes.find((x) => x.id === visit.routeId)?.intervalWeeks || 4) : Math.max(1, Number(weeks) || 4);
+  const ag = { id: uid('ag'), customerId: visit.customerId, addressId: visit.addressId, routeId: parent?.routeId ?? visit.routeId ?? null, service: String(text || '').trim(), invoiceText: '',
+    price: Number(price) || 0, intervalWeeks: iw, durationMin: Math.max(0, Math.round(Number(min) || 0)), anchorDate: D.addDays(r, iw * 7),
+    seasonMonths: mode === 'hver' ? [...(parent?.seasonMonths || [])] : [], active: true, fromVisit: visit.id };
+  db.agreements.push(ag);
+  db.visits.push(...D.generateVisits(ag, ag.anchorDate, D.addDays(todayIso, horizonDays), [], closed));
+  audit(db, user.id, 'agreement.fixedExtra', ag.id, { visit: visit.id, mode, intervalWeeks: iw, price: ag.price });
+  return ag;
+}
+/** Fortryd en fast ydelse: aftalen stoppes, og dens kommende planlagte besøg fjernes. */
+export function removeFixedExtra(db, user, agreementId, todayIso) {
+  const ag = db.agreements.find((a) => a.id === agreementId); if (!ag) return 0;
+  ag.active = false; const n = db.visits.length;
+  db.visits = db.visits.filter((v) => !(v.agreementId === ag.id && v.status === 'planlagt' && v.plannedDate >= todayIso));
+  audit(db, user.id, 'agreement.fixedExtraUndo', ag.id); return n - db.visits.length;
+}
+/** Forslag til ekstraopgaver: kundens egne (seneste pris/tid) og dem, der ofte bruges hos andre kunder. */
+export function extraSuggestions(db, customerId, max = 8) {
+  const all = []; for (const v of db.visits) for (const x of v.extras || []) if (x?.text?.trim()) all.push({ x, v, at: (v.completion?.at || v.plannedDate || '').slice(0, 10) });
+  all.sort((a, b) => b.at.localeCompare(a.at));
+  const key = (t) => t.trim().toLowerCase().replace(/\s+/g, ' '); const item = (x, at) => ({ text: x.text.trim(), price: Number(x.price) || 0, min: Number(x.min) || 0, at, n: 1 });
+  const own = new Map(); for (const { x, v, at } of all) if (v.customerId === customerId && !own.has(key(x.text))) own.set(key(x.text), item(x, at));
+  const common = new Map(); for (const { x, at } of all) { const k = key(x.text); if (own.has(k)) continue; const c = common.get(k); if (c) c.n++; else common.set(k, item(x, at)); }
+  return { own: [...own.values()].slice(0, max), common: [...common.values()].filter((c) => c.n >= 2).sort((a, b) => b.n - a.n).slice(0, max) };
+}
+
 /** Fri rute (fx Tagrenderens – udføres af en anden): påvirkes ikke af optimering, udjævning, helligdagsflytning eller ruteopbygning. */
 export const freeRoute = (r) => !!r && (r.free ?? /tagrende/i.test(r.name || ''));
 const movableVisit = (v) => v.status === 'planlagt' && !v.manual && v.rhythmDate && !(v.history || []).some((h) => h.action === 'flyttet'); // flyttet i hånden – rør ikke

@@ -455,3 +455,26 @@ test('fulde dage: først fra en valgt dato (før kører planen som den er)', () 
   S.replanHolidays(db, today, { ...lv, fromIso: '2027-03-08' }); assert.ok(on('2027-03-08').length < 36);
   S.replanHolidays(db, today, { ...lv, fromIso: '2027-03-09' }); assert.equal(on('2027-03-08').length, 36, 'startdato flyttet senere → tilbage som planlagt');
 });
+
+test('ekstraopgave: tid tæller med, fast ydelse fra ruten (hver gang / eget interval), fortryd, forslag', () => {
+  assert.equal(D.visitMin({ durationMin: 20, extras: [{ text: 'Kælder', price: 100, min: 15 }, { text: 'x', price: 0 }] }), 35);
+  const db = S.emptyDb(); db.routes.push({ id: 'r1', name: 'Sindal', intervalWeeks: 4, anchorDate: '2027-03-01', order: ['a1'] });
+  const g = { ...ag, anchorDate: '2027-03-01', seasonMonths: [3, 4, 5, 6, 7, 8, 9, 10] }; db.agreements.push(g);
+  db.visits.push(...D.generateVisits(g, '2027-03-01', '2027-08-31', [], []));
+  const v = db.visits.find((x) => x.plannedDate === '2027-04-26'); // (29/3 er 2. påskedag)
+  const h = S.addFixedExtra(db, admin, v, { text: 'Kælderruder', price: 120, min: 10, mode: 'hver' }, '2027-04-26', 120);
+  const hv = db.visits.filter((x) => x.agreementId === h.id).map((x) => x.plannedDate);
+  assert.deepEqual(hv.slice(0, 3), ['2027-05-24', '2027-06-21', '2027-07-19'], 'samme rytme, fra næste gang (i dag faktureres som ekstraopgave)');
+  assert.ok(hv.every((d) => db.visits.some((x) => x.agreementId === g.id && x.plannedDate === d)), 'samme dage som vinduerne');
+  assert.deepEqual(h.seasonMonths, g.seasonMonths); assert.equal(h.durationMin, 10); assert.equal(h.routeId, 'r1'); assert.equal(h.service, 'Kælderruder');
+  const y = S.addFixedExtra(db, admin, v, { text: 'Tagrender', price: 900, mode: 'interval', weeks: 52 }, '2027-04-26', 400);
+  assert.deepEqual(db.visits.filter((x) => x.agreementId === y.id).map((x) => x.plannedDate), ['2028-04-24'], 'én gang om året fra dette besøg');
+  assert.ok(S.removeFixedExtra(db, admin, h.id, '2027-04-26') >= 3); assert.equal(h.active, false); assert.equal(db.visits.filter((x) => x.agreementId === h.id).length, 0);
+  // forslag: kundens egne (seneste pris) + ofte brugt hos andre
+  const w = (cid, at, extras) => ({ id: S.uid('v'), customerId: cid, plannedDate: at, status: 'udfoert', completion: { at: at + 'T10:00' }, extras });
+  db.visits.push(w('c1', '2026-05-01', [{ text: 'Ovenlys', price: 80 }]), w('c1', '2026-09-01', [{ text: 'ovenlys ', price: 95, min: 10 }]),
+    w('c2', '2026-06-01', [{ text: 'Kælderruder', price: 150 }]), w('c3', '2026-07-01', [{ text: 'Kælderruder', price: 160 }]), w('c4', '2026-07-01', [{ text: 'Engangs-ting', price: 1 }]));
+  const sg = S.extraSuggestions(db, 'c1');
+  assert.deepEqual(sg.own.map((x) => [x.text, x.price, x.min]), [['ovenlys', 95, 10]]);
+  assert.deepEqual(sg.common.map((x) => [x.text, x.price, x.n]), [['Kælderruder', 160, 2]], 'mindst to gange hos andre; seneste pris');
+});

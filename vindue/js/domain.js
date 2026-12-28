@@ -119,6 +119,8 @@ export const isBillable = (v) => BILLABLE.has(v.status);
  * (dobbelttryk, offline-genforsøg) til no-ops. Returnerer { visit, changed }.
  */
 /** Besøgets samlede beløb ekskl. moms: pris + ekstra opgaver. */
+/** Tid på et besøg: aftalens tid + minutter på ekstraopgaver. */
+export const visitMin = (v) => (v.durationMin ?? 15) + (v.extras || []).reduce((s, x) => s + (Number(x?.min) || 0), 0);
 export const visitTotal = (v) => (v.price || 0) + (v.extras || []).reduce((s, x) => s + (Number(x.price) || 0), 0);
 
 export function completeVisit(visit, { result, opId, by, at, note = '', price, cashPaid = false, cashAmount = 0, payMethod, service, split, extras }) {
