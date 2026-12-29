@@ -57,7 +57,7 @@ function findCustomer(db, row) {
   const st = normS(row.street.split(',')[0]); const zip = (row.city.match(/\d{4}/) || [])[0];
   const nm = normS(row.name.replace(/\.\.\.$|…$/, ''));
   const live = db.customers.filter((c) => !c.deleted);
-  const byAddr = db.addresses.filter((a) => normS(a.street).startsWith(st) && (!zip || a.street.includes(zip)) && live.some((c) => c.id === a.customerId));
+  const byAddr = db.addresses.filter((a) => !a.archived && normS(a.street).startsWith(st) && (!zip || a.street.includes(zip)) && live.some((c) => c.id === a.customerId));
   const cs = [...new Set(byAddr.map((a) => a.customerId))].map((id) => live.find((c) => c.id === id));
   if (cs.length === 1) return { c: cs[0], a: byAddr.find((a) => a.customerId === cs[0].id) };
   const named = (cs.length ? cs : live).filter((c) => normS(c.name).startsWith(nm) || nm.startsWith(normS(c.name)));
