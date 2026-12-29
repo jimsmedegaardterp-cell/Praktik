@@ -112,7 +112,7 @@ async function pushDraft(db, user, link, economic) {
   const c = db.customers.find((x) => x.id === link.customerId);
   link.attempts++;
   try {
-    const addr = splitAddr(db.addresses.find((a) => a.customerId === c.id && a.billing) || db.addresses.find((a) => a.customerId === c.id));
+    const { name: billName, ...addr } = billingAddress(db, c);
     if (!c.economicNumber || (economic.real && !c.economicSynced)) { const { externalId } = await economic.upsertCustomer(c, { address: addr }); c.economicNumber = externalId; if (economic.real) c.economicSynced = true; audit(db, user.id, 'economic.customer', c.id, { externalId }); }
     const lines = link.visitIds.map((id) => { const v = db.visits.find((x) => x.id === id); const a = db.addresses.find((x) => x.id === v.addressId);
       const dc = v.customerId !== c.id ? db.customers.find((x) => x.id === v.customerId)?.name + ', ' : '';
@@ -122,7 +122,7 @@ async function pushDraft(db, user, link, economic) {
       if (f) { Object.assign(link, { status: 'bogført', invoiceNumber: f.invoiceNumber, gross: f.gross, payment: 'åben', error: null }); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return link; } }
     const dates = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at?.slice(0, 10)).filter(Boolean).sort();
     const { draftNumber, gross } = await economic.createDraftInvoice({ idempotencyKey: link.idempotencyKey, customerExternalId: c.economicNumber, lines,
-      reference: 'SV-' + link.id, recipient: { name: c.name, ...addr }, date: dates[dates.length - 1] || now().slice(0, 10), customer: c });
+      reference: 'SV-' + link.id, recipient: { name: billName || c.name, ...addr }, date: dates[dates.length - 1] || now().slice(0, 10), customer: c });
     Object.assign(link, { status: 'kladde', draftNumber, error: null, total: lines.reduce((s, l) => s + l.unitNetPrice * (l.quantity || 1), 0), ...(gross ? { gross } : {}) });
     audit(db, user.id, 'invoice.draft', link.id, { draftNumber });
   } catch (e) {
@@ -133,6 +133,14 @@ async function pushDraft(db, user, link, economic) {
 }
 
 const fnv = (str) => { let h = 0x811c9dc5; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); } return (h >>> 0).toString(36); };
+/** Fakturaadresse: kundens egen (c.billing – kundekortet eller SkvizBiz) ellers kundens (første aktive) adresse. */
+export function billingAddress(db, c) {
+  const b = c.billing;
+  if (b && (b.address || b.street)) { const zc = String(b.zipCity || [b.zip, b.city].filter(Boolean).join(' ')).trim(); const m = zc.match(/^(\d{4})\s+(.+)$/);
+    return { ...(b.name ? { name: String(b.name).trim() } : {}), address: String(b.address || b.street).trim(), ...(m ? { zip: m[1], city: m[2].trim() } : zc ? { city: zc } : {}) }; }
+  return splitAddr(db.addresses.find((a) => a.customerId === c.id && a.billing && !a.archived) || db.addresses.find((a) => a.customerId === c.id && !a.archived) || db.addresses.find((a) => a.customerId === c.id));
+}
+export const billingText = (b) => (b && (b.address || b.street) ? [b.address || b.street, b.zipCity || [b.zip, b.city].filter(Boolean).join(' ')].filter(Boolean).join(', ') : '');
 const splitAddr = (a) => { const m = String(a?.street || '').match(/^(.*?),\s*(\d{4})\s+(.+)$/); return m ? { address: m[1].trim(), zip: m[2], city: m[3].trim() } : a?.street ? { address: a.street } : {}; };
 
 /**

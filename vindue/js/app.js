@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-29 #104';
+export const VERSION = '2026-12-29 #105';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -245,6 +245,7 @@ function kundekort(c) {
       <div class="small mute">${esc(PAY[c.paymentMethod] ?? 'Bankoverførsel')} · ${esc(c.paymentTerms)} · ${c.vatLiable ? 'Momspligtig' : 'Momsfri'} · e-conomic kundenr.: ${c.economicNumber ?? '<i>ikke oprettet</i>'}</div>
       <div class="small mute">${esc(c.group || 'Privat kunder')} · ${esc(INVTYPE[c.invoiceType || 'email'])} · ${c.invoiceInterval === 'maaned' ? 'samlet pr. måned' : 'faktura ved hvert besøg'}${c.cvr ? ' · CVR ' + esc(c.cvr) : ''}</div>
       <div class="row small" style="margin-top:4px">${c.callBefore ? '<span class="pill warn">📞 Ring før besøg</span>' : ''}${c.smsBefore ? '<span class="pill">SMS før besøg</span>' : ''}${c.smsAfter ? '<span class="pill">SMS efter besøg</span>' : ''}</div>
+      ${S.billingText(c.billing) && !c.billTo ? `<div class="small" style="margin-top:4px">🧾 Faktura sendes til: ${c.billing.name ? esc(c.billing.name) + ', ' : ''}${esc(S.billingText(c.billing))}</div>` : ''}
       ${c.billTo && cust(c.billTo) ? `<div class="small" style="margin-top:4px">💳 Faktureres via: <a href="#" data-cust="${c.billTo}">${esc(cust(c.billTo).name)}</a></div>` : ''}
       ${(() => { const kids = db.customers.filter((x) => x.billTo === c.id && !x.deleted); return kids.length ? `<div class="small" style="margin-top:4px">💳 Betaler for ${kids.length}: ${kids.slice(0, 12).map((k) => `<a href="#" data-cust="${k.id}">${esc(k.name)}</a>`).join(', ')}${kids.length > 12 ? ' …' : ''}</div>` : ''; })()}
       ${c.rememberNext ? `<div class="warnbox">Husk næste gang: ${esc(c.rememberNext)}</div>` : ''}
@@ -302,6 +303,10 @@ function customerForm(c, preset = null) {
     <label><span>Betalingsbetingelser: d.d. +</span><input name="paymentDays" type="number" min="0" value="${c.paymentDays ?? 8}" style="width:70px"> dage</label></div>
     <div class="row"><label><span>Betaling</span><select name="paymentMethod">${Object.entries(PAY).map(([k, v]) => `<option value="${k}" ${k === (c.paymentMethod || 'bank') ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
     <label><input type="checkbox" name="vatLiable" ${c.vatLiable ? 'checked' : ''}> Momspligtig</label></div>
+    ${c.billTo && cust(c.billTo) ? `<p class="small">💳 Faktureres via <b>${esc(cust(c.billTo).name)}</b> – fakturaen går til betalerens adresse.</p>` : ''}
+    <label><span>Fakturaadresse</span><select name="billMode"><option value="">Samme som vaskeadressen</option><option value="other" ${S.billingText(c.billing) ? 'selected' : ''}>Anden adresse</option></select></label>
+    <div id="billBox" ${S.billingText(c.billing) ? '' : 'hidden'}><label><span>Navn på fakturaen (kun hvis det ikke er kunden)</span><input name="billName" value="${esc(c.billing?.name && c.billing.name !== c.name ? c.billing.name : '')}" placeholder="${esc(c.name || 'fx boligforening, administrator')}"></label>
+      ${addrField({ name: 'billStreet', label: 'Fakturaadresse (vej nr, postnr by)', value: S.billingText(c.billing), required: false })}</div>
     <h3>Bemærkninger og notater</h3>
     <div class="row"><label><span>Ring før besøg</span>${yn('callBefore', c.callBefore)}</label><label><span>SMS før besøg</span>${yn('smsBefore', c.smsBefore)}</label><label><span>SMS efter besøg</span>${yn('smsAfter', c.smsAfter)}</label><label><input type="checkbox" name="marketingConsent" ${c.marketingConsent ? 'checked' : ''}> Samtykke til markedsførings-SMS</label></div>
     ${isNew ? `<label><span>Husk hver gang (udskrives på ruteplan)</span><input name="access" placeholder="Alt på huset, nøgle under potte …"></label>` : '<p class="small mute">"Husk hver gang" står på hver adresse (ret under Adresser).</p>'}
@@ -315,6 +320,10 @@ function customerForm(c, preset = null) {
     Object.assign(c, { customerNo: f.customerNo.trim(), group: f.group, name: f.name.trim(), phone: f.phone.trim(), landline: f.landline.trim(), email: f.email.trim(), cvr: f.cvr.trim(), contact: f.contact.trim(),
       invoiceType: f.invoiceType, invoiceInterval: f.invoiceInterval, paymentDays: Math.max(0, +f.paymentDays || 0), paymentTerms: `Netto ${Math.max(0, +f.paymentDays || 0)} dage`, paymentMethod: f.paymentMethod, vatLiable: !!f.vatLiable,
       callBefore: f.callBefore === '1', smsBefore: f.smsBefore === '1', smsAfter: f.smsAfter === '1', marketingConsent: !!f.marketingConsent, rememberNext: f.rememberNext.trim(), notes: f.notes });
+    if (f.billMode === 'other') { const t = (f.billStreet || '').trim(); const m = t.match(/^(.*?),\s*(\d{4})\s+(.+)$/);
+      if (!m) return 'Skriv fakturaadressen med postnr. og by (fx Vej 1, 9800 Hjørring) – eller vælg den fra listen';
+      c.billing = { ...(f.billName.trim() ? { name: f.billName.trim() } : {}), address: m[1].trim(), zipCity: `${m[2]} ${m[3].trim()}` }; }
+    else c.billing = null;
     c.economicSynced = false; // kundekortet i e-conomic opdateres ved næste faktura (navn, e-mail, betalingsbetingelse …)
     if (isNew) {
       c.id = S.uid('c'); db.customers.push(c);
@@ -326,6 +335,7 @@ function customerForm(c, preset = null) {
     }
     S.audit(db, ui.user.id, isNew ? 'customer.create' : 'customer.edit', c.id);
   });
+  const bm = document.querySelector('#dlgBody [name=billMode]'); if (bm) bm.onchange = () => { document.getElementById('billBox').hidden = !bm.value; if (bm.value) document.querySelector('#dlgBody [name=billStreet]').focus(); };
 }
 /** "Hvor passer kunden ind?": billigste indsættelse i hver fast rute (luftlinje), de bedste regnes efter med Google. */
 function fitDialog() {
@@ -738,13 +748,13 @@ async function geoIfMissing(a) {
 /** Adressefelt med forslag fra Google mens man skriver. Valgt forslag udfylder også koordinater (skjulte felter lat/lng). */
 function addrField({ name = 'street', label = 'Adresse', value = '', lat = null, lng = null, required = true, autofocus = false } = {}) {
   return `<label class="addrf"><span>${esc(label)}</span><input name="${name}" data-addr autocomplete="off" ${required ? 'required' : ''} ${autofocus ? 'autofocus' : ''} placeholder="Begynd at skrive – vælg fra listen" value="${esc(value)}">
-    <input type="hidden" name="lat" value="${lat ?? ''}"><input type="hidden" name="lng" value="${lng ?? ''}"><div class="addr-sug" hidden></div><span class="small addr-st">${lat != null ? '<span class="ok-t">✓ Adresse med koordinater</span>' : ''}</span></label>`;
+    <input type="hidden" name="${name === 'street' ? 'lat' : name + 'Lat'}" value="${lat ?? ''}"><input type="hidden" name="${name === 'street' ? 'lng' : name + 'Lng'}" value="${lng ?? ''}"><div class="addr-sug" hidden></div><span class="small addr-st">${lat != null ? '<span class="ok-t">✓ Adresse med koordinater</span>' : ''}</span></label>`;
 }
 let placesWarned = false;
 function wireAddr(root) {
   root.querySelectorAll('input[data-addr]').forEach((inp) => {
     const box = inp.parentElement; const list = box.querySelector('.addr-sug'), st = box.querySelector('.addr-st');
-    const lat = box.querySelector('[name=lat]'), lng = box.querySelector('[name=lng]');
+    const [lat, lng] = box.querySelectorAll('input[type=hidden]');
     let timer = null, seq = 0, items = [], hi = -1, session = PL.newSession();
     const key = db.settings.googleKey; if (!key) { st.innerHTML = '<span class="mute">Adresseforslag kræver Google-nøgle (Admin → Kørsel og Google Maps)</span>'; return; }
     const close = () => { list.hidden = true; items = []; hi = -1; };
