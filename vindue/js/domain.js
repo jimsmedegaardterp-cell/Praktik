@@ -161,6 +161,9 @@ const WINDOW_ROOT = /vindue|vindus|rude|ruder|glas|karm|ramme|sprosse|puds|poler
 const NOT_WINDOW = /tagrend|oven|sol|flise|facade|alge|mos|drivhus|udestue|carport|tag$/; // andet arbejde, selv om ordet indeholder "vindue"/"glas"
 const FILLER = /^(vask|vaskes|ude|inde|udv\w*|indv\w*|ud|ind|udvendig\w*|indvendig\w*|begge|sider?|og|samt|af|til|for|på|alle|kun|inkl|incl|med|u|i|pr|hver|uge|uger|gang|stk|x|sal|etage|stue|kælder|\w*hus|garage|anneks|villa|lejlighed|butik|kontor|erhverv|privat|alm|almindelig|\d+)$/;
 /** Ord i beskrivelsen, der ikke er almindelig vinduesvask (fx "tagrender", "ovenlys", "solceller"). */
+/** Adresse nævnt i ydelsesteksten (fx "Vinduesvask Doravej 5" → "Doravej 5"), ellers null. */
+const STREET_RX = /(?<!\p{L})((?:\p{L}[\p{L}\-]*)?(?:vej|gade|allé|vænge|vænget|parken|park|stræde|plads|toften|bakken|bakke|høj|højen|marken|stien|torv|haven|lunden|engen|vangen|vang|kæret|kær|mosen|dalen|holm|stranden|gården|gård|skoven|bjerget|svinget|banke|hegnet)\.?\s+\d+\s?[a-z]?)(?![\p{L}\d])/iu;
+export function addrHint(text) { const m = String(text || '').match(STREET_RX); return m ? m[1].replace(/\s+/g, ' ').trim() : null; }
 export function nonWindowWords(text) { return String(text || '').toLowerCase().split(/[^a-zæøå0-9]+/).filter((w) => w && (NOT_WINDOW.test(w) || !(FILLER.test(w) || WINDOW_ROOT.test(w)))); }
 /** Hvorfor skal kunden tjekkes? Flere adresser, eller aftaler med andet end vinduesvask. */
 export function customerFlags(c, addresses, agreements) {

@@ -478,3 +478,10 @@ test('ekstraopgave: tid tæller med, fast ydelse fra ruten (hver gang / eget int
   assert.deepEqual(sg.own.map((x) => [x.text, x.price, x.min]), [['ovenlys', 95, 10]]);
   assert.deepEqual(sg.common.map((x) => [x.text, x.price, x.n]), [['Kælderruder', 160, 2]], 'mindst to gange hos andre; seneste pris');
 });
+
+test('addrHint: adresse i ydelsesteksten', () => {
+  assert.equal(D.addrHint('Vinduesvask Doravej 5'), 'Doravej 5');
+  assert.equal(D.addrHint('Tagrenderens Skolegade 12B'), 'Skolegade 12B');
+  assert.equal(D.addrHint('Butik Algade 4, 1. sal'), 'Algade 4');
+  for (const t of ['Vinduesvask', 'Vinduer alle 3 etager', 'Vinduesvask 2 etager', 'Højtryksrens 2 gange', 'Ovenlys 4 stk']) assert.equal(D.addrHint(t), null, t);
+});
