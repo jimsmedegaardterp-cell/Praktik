@@ -8,6 +8,7 @@ import * as G from './gdpr.js';
 import * as SD from './stamdata.js';
 import * as RS from './rutesedel.js';
 import * as DP from './dayplan.js';
+import * as PL from './places.js';
 import * as SY from './sync.js';
 import * as PU from './push.js';
 import { SupabaseCloud, MemoryCloud } from './cloud.js';
@@ -16,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-29 #102';
+export const VERSION = '2026-12-29 #103';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -250,7 +251,7 @@ function kundekort(c) {
       ${(() => { const f = flagsOf(c); return f.length ? `<div class="warnbox">⚑ Tjek: ${esc(f.join(' · '))} ${adrFix(c).map(({ g }) => `<button class="small" data-act="agrAddr" data-id="${g.id}">📍 Flyt "${esc(g.service)}" til egen adresse</button> `).join('')}<button class="small" data-act="flagOk" data-id="${c.id}">✓ Det er i orden</button></div>` : ''; })()}
       ${c.notes ? `<p>${esc(c.notes)}</p>` : ''}
     </div>
-    <div class="card"><h2>Adresser</h2>${adrs.map((a) => `<div style="margin-bottom:8px"><b>${esc(a.street)}</b> <a class="small" target="_blank" rel="noopener" href="${mapsDirections(a.street)}">Kør hertil ↗</a>${infoBoxes(a, c)}<button class="link small" data-act="obsEdit" data-a="${a.id}" data-c="${c.id}">✏ Beskrivelse og OBS</button>
+    <div class="card"><h2>Adresser</h2>${adrs.map((a) => `<div style="margin-bottom:8px"><b>${esc(a.street)}</b> <a class="small" target="_blank" rel="noopener" href="${mapsDirections(a.street)}">Kør hertil ↗</a> <button class="link small" data-act="editAddress" data-a="${a.id}">✏ Ret adresse</button>${a.lat == null ? ' <span class="pill warn" title="Mangler koordinater – Ret adresse og vælg fra listen">📍?</span>' : ''}${infoBoxes(a, c)}<button class="link small" data-act="obsEdit" data-a="${a.id}" data-c="${c.id}">✏ Beskrivelse og OBS</button>
       <div class="thumbs">${(a.photos || []).map((ph) => `<span class="th"><img src="${ph.src}" data-act="photo" data-src="${ph.id}" data-a="${a.id}" alt=""><button type="button" class="x" data-act="photoDel" data-a="${a.id}" data-p="${ph.id}" title="Slet">✕</button></span>`).join('')}
       <label class="btn small">📷 Tilføj billede<input type="file" accept="image/*" multiple data-photo="${a.id}" hidden></label></div></div>`).join('')}<button data-act="addAddress" data-id="${c.id}">+ Adresse</button></div>
   </div>
@@ -291,7 +292,7 @@ function customerForm(c, preset = null) {
     <h3>Stamoplysninger</h3>
     <div class="row"><label><span>Kundenr.</span><input name="customerNo" value="${esc(c.customerNo || c.skvizbizId || '')}" style="width:120px"></label><label><span>Kundegruppe</span><select name="group">${GROUPS.map((g) => `<option ${g === (c.group || 'Privat kunder') ? 'selected' : ''}>${g}</option>`).join('')}</select></label></div>
     <label><span>Navn / firma *</span><input name="name" required value="${esc(c.name)}"></label>
-    ${isNew ? `<label><span>Adresse *</span><input name="street" required placeholder="Vej 1, 9870 Sindal" value="${esc(preset?.street || '')}"></label>` : ''}
+    ${isNew ? addrField({ label: 'Adresse *', value: preset?.street || '', lat: preset?.lat, lng: preset?.lng }) : ''}
     <div class="row"><label><span>Mobilnr. *</span><input name="phone" required value="${esc(c.phone)}" inputmode="tel"></label><label><span>Fastnet nr.</span><input name="landline" value="${esc(c.landline || '')}" inputmode="tel"></label></div>
     <label><span>E-mail</span><input name="email" type="email" value="${esc(c.email)}"></label>
     <div class="row"><label><span>CVR nr.</span><input name="cvr" value="${esc(c.cvr || '')}" style="width:120px"></label><label><span>Kontaktperson</span><input name="contact" value="${esc(c.contact || '')}"></label></div>
@@ -318,7 +319,7 @@ function customerForm(c, preset = null) {
     if (isNew) {
       c.id = S.uid('c'); db.customers.push(c);
       const same = preset && f.street.trim() === preset.street;
-      const a = { id: S.uid('adr'), customerId: c.id, street: f.street.trim(), lat: same ? preset.lat : null, lng: same ? preset.lng : null, access: f.access || '' }; db.addresses.push(a);
+      const a = { id: S.uid('adr'), customerId: c.id, street: f.street.trim(), lat: same ? preset.lat : num(f.lat), lng: same ? preset.lng : num(f.lng), access: f.access || '' }; db.addresses.push(a);
       const err = saveAgreement(null, c.id, a.id, f); if (err) return err;
       if (preset?.routeId && f.routeId === preset.routeId) { const r = route(preset.routeId); const o = (r.order || []).filter((x) => x !== a.id); const i = preset.afterAddressId ? o.indexOf(preset.afterAddressId) + 1 : 0; o.splice(i, 0, a.id); r.order = o; }
       ui.customer = c.id; ui.tab = 'kunder';
@@ -329,10 +330,10 @@ function customerForm(c, preset = null) {
 /** "Hvor passer kunden ind?": billigste indsættelse i hver fast rute (luftlinje), de bedste regnes efter med Google. */
 function fitDialog() {
   if (!db.settings.googleKey) return toast('Kræver Google-nøgle (Admin → Kørsel og Google Maps)');
-  openDlg(`<h2>📍 Hvor passer en ny kunde ind?</h2><label><span>Adresse</span><input name="street" required placeholder="Vej 1, 9870 Sindal" autofocus></label>
+  openDlg(`<h2>📍 Hvor passer en ny kunde ind?</h2>${addrField({ autofocus: true })}
     <label><span>Forventet tid hos kunden (min)</span><input name="dur" type="number" min="1" value="20" style="width:90px"></label><div id="fitOut"></div>`, async (f) => {
     const out = document.getElementById('fitOut'); out.innerHTML = '<p class="mute">Finder adressen …</p>';
-    const [pt] = await DP.googleGeocode(db.settings.googleKey, [f.street.trim()]); if (!pt) return 'Google kunne ikke finde adressen – tjek stavning og postnr.';
+    const [pt] = num(f.lat) != null ? [{ lat: num(f.lat), lng: num(f.lng) }] : await DP.googleGeocode(db.settings.googleKey, [f.street.trim()]); if (!pt) return 'Google kunne ikke finde adressen – tjek stavning og postnr.';
     const np = { ...pt, street: f.street.trim() }; const st = startPoint(); const km = (a, b) => (DP.km(a, b) ?? 50) * 1.3;
     const cands = [];
     for (const r of db.routes) {
@@ -729,6 +730,53 @@ function adrFix(c) {
   return x.g.filter((g) => g.active !== false).map((g) => ({ g, hint: D.addrHint(g.service) })).filter(({ g, hint }) => {
     if (!hint) return false; const name = hint.replace(/\s*\d.*$/, '').toLowerCase(); const a = x.a.find((y) => y.id === g.addressId);
     return !(a?.street || '').toLowerCase().includes(name); }); }
+const num = (x) => (x === '' || x == null || !Number.isFinite(+x) ? null : +x);
+async function geoIfMissing(a) {
+  if (a.lat != null || !db.settings.googleKey || !a.street) return;
+  try { const [p] = await DP.googleGeocode(db.settings.googleKey, [a.street], fetch, () => {}); if (p) { a.lat = p.lat; a.lng = p.lng; } } catch { /* hentes senere under Admin */ }
+}
+/** Adressefelt med forslag fra Google mens man skriver. Valgt forslag udfylder også koordinater (skjulte felter lat/lng). */
+function addrField({ name = 'street', label = 'Adresse', value = '', lat = null, lng = null, required = true, autofocus = false } = {}) {
+  return `<label class="addrf"><span>${esc(label)}</span><input name="${name}" data-addr autocomplete="off" ${required ? 'required' : ''} ${autofocus ? 'autofocus' : ''} placeholder="Begynd at skrive – vælg fra listen" value="${esc(value)}">
+    <input type="hidden" name="lat" value="${lat ?? ''}"><input type="hidden" name="lng" value="${lng ?? ''}"><div class="addr-sug" hidden></div><span class="small addr-st">${lat != null ? '<span class="ok-t">✓ Adresse med koordinater</span>' : ''}</span></label>`;
+}
+let placesWarned = false;
+function wireAddr(root) {
+  root.querySelectorAll('input[data-addr]').forEach((inp) => {
+    const box = inp.parentElement; const list = box.querySelector('.addr-sug'), st = box.querySelector('.addr-st');
+    const lat = box.querySelector('[name=lat]'), lng = box.querySelector('[name=lng]');
+    let timer = null, seq = 0, items = [], hi = -1, session = PL.newSession();
+    const key = db.settings.googleKey; if (!key) { st.innerHTML = '<span class="mute">Adresseforslag kræver Google-nøgle (Admin → Kørsel og Google Maps)</span>'; return; }
+    const close = () => { list.hidden = true; items = []; hi = -1; };
+    const show = () => { list.innerHTML = items.map((x, i) => `<button type="button" class="${i === hi ? 'hi' : ''}" data-i="${i}"><b>${esc(x.main)}</b> <span class="small mute">${esc(x.sub)}</span></button>`).join(''); list.hidden = !items.length; };
+    const pick = async (i) => { const x = items[i]; if (!x) return; close(); inp.value = x.text; st.innerHTML = '<span class="mute">Henter …</span>';
+      try { const d = await PL.details(key, x.id, session); inp.value = d.street || x.text; lat.value = d.lat ?? ''; lng.value = d.lng ?? ''; st.innerHTML = d.lat != null ? '<span class="ok-t">✓ Adresse fundet hos Google</span>' : ''; }
+      catch (e) { st.innerHTML = `<span class="warn-t">${esc(e.message)}</span>`; }
+      session = PL.newSession(); };
+    inp.addEventListener('input', () => { lat.value = ''; lng.value = ''; st.innerHTML = ''; clearTimeout(timer); const q = inp.value.trim(); if (q.length < 3) return close();
+      timer = setTimeout(async () => { const my = ++seq;
+        try { const r = await PL.suggest(key, q, session, { bias: startPoint() }); if (my !== seq) return; items = r; hi = -1; show(); if (!r.length) st.innerHTML = '<span class="mute">Ingen forslag – tjek stavningen</span>'; }
+        catch (e) { if (my === seq) { close(); st.innerHTML = `<span class="warn-t">${esc(e.message)}</span>`; if (!placesWarned) { placesWarned = true; console.warn(e.message); } } } }, 250); });
+    inp.addEventListener('keydown', (e) => { if (list.hidden) return;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); hi = (hi + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length; show(); }
+      else if (e.key === 'Enter') { e.preventDefault(); pick(hi < 0 ? 0 : hi); } else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } });
+    list.addEventListener('mousedown', (e) => { const btn = e.target.closest('[data-i]'); if (btn) { e.preventDefault(); pick(+btn.dataset.i); } });
+    inp.addEventListener('blur', () => setTimeout(close, 150));
+  });
+}
+function addressDialog(id) {
+  const a = addr(id); if (!a) return; const c = cust(a.customerId); const nAg = db.agreements.filter((g) => g.addressId === a.id && g.active !== false).length;
+  const nOpen = db.visits.filter((v) => v.addressId === a.id && (v.status === 'planlagt' || v.status === 'udsat')).length;
+  openDlg(`<h2>✏ Ret adresse</h2><p class="small mute">${esc(c?.name)} · ${nAg} aftaler og ${nOpen} planlagte besøg følger med adressen.</p>
+    ${addrField({ value: a.street, lat: a.lat, lng: a.lng })}
+    <p class="small mute">Skriv den rigtige adresse og vælg den fra listen – så får den også de rigtige koordinater til ruterne.</p>`,
+  async (f) => { const street = f.street.trim(); if (!street) return 'Skriv adressen';
+    const from = a.street; const moved = street !== a.street || num(f.lat) !== a.lat;
+    if (!moved) return; a.street = street; a.lat = num(f.lat); a.lng = num(f.lng); await geoIfMissing(a);
+    for (const [day, dp] of Object.entries(db.dayPlans || {})) if (db.visits.some((v) => v.addressId === a.id && v.plannedDate === day)) { delete dp.legs; delete dp.legsFor; }
+    S.audit(db, ui.user.id, 'address.edit', a.id, { from, to: street });
+    toast(a.lat == null ? 'Adressen er rettet – men Google kunne ikke finde den (mangler koordinater)' : 'Adressen er rettet'); });
+}
 function agrAddrDialog(id) {
   const g = db.agreements.find((x) => x.id === id); if (!g) return; const c = cust(g.customerId); const cur = addr(g.addressId);
   const others = db.addresses.filter((a) => a.customerId === g.customerId && a.id !== g.addressId);
@@ -738,13 +786,12 @@ function agrAddrDialog(id) {
   const open = db.visits.filter((v) => v.agreementId === g.id && (v.status === 'planlagt' || v.status === 'udsat'));
   openDlg(`<h2>📍 Flyt aftale til anden adresse</h2><p><b>${esc(c?.name)}</b> · "${esc(g.service)}"<br><span class="small mute">Ligger nu på ${esc(cur?.street || '–')}</span></p>
     <label><span>Flyt til</span><select name="to">${others.map((a) => `<option value="${a.id}" ${a === pre ? 'selected' : ''}>${esc(a.street)}</option>`).join('')}<option value="__new" ${pre ? '' : 'selected'}>+ Ny adresse</option></select></label>
-    <label id="aaNew"><span>Ny adresse</span><input name="street" value="${esc(sug)}" placeholder="Vej nr, postnr by"></label>
+    <div id="aaNew">${addrField({ label: 'Ny adresse', value: sug, required: false })}</div>
     <p class="small mute">${open.length} planlagte besøg flyttes med. Udførte besøg og fakturaer ændres ikke. Ny adresse får koordinater fra Google${db.settings.googleKey ? '' : ' – mangler Google-nøgle, så brug "Hent manglende koordinater" under Admin bagefter'}.</p>`,
   async (f) => {
     let a;
     if (f.to === '__new') { const street = (f.street || '').trim(); if (!street) return 'Skriv adressen';
-      a = { id: S.uid('adr'), customerId: g.customerId, street, access: '', lat: null, lng: null };
-      if (db.settings.googleKey) { try { const [p] = await DP.googleGeocode(db.settings.googleKey, [street], fetch, () => {}); if (p) { a.lat = p.lat; a.lng = p.lng; } } catch { /* koordinater hentes senere */ } }
+      a = { id: S.uid('adr'), customerId: g.customerId, street, access: '', lat: num(f.lat), lng: num(f.lng) }; await geoIfMissing(a);
       db.addresses.push(a);
     } else a = addr(f.to);
     if (!a) return 'Vælg en adresse';
@@ -1905,7 +1952,7 @@ function admin() {
       <label><span>Google Maps API-nøgle (Routes API)</span><input id="gKey" type="password" value="${esc(db.settings.googleKey || '')}" placeholder="AIza…"></label></div>
     ${(() => { const miss = db.addresses.filter((a) => a.lat == null && a.street && db.customers.some((c) => c.id === a.customerId && !c.deleted)).length + (db.settings.start?.address && db.settings.start.lat == null ? 1 : 0);
       return `<div class="row" style="margin:6px 0"><span class="small">${miss ? `<b>${miss}</b> adresse${miss > 1 ? 'r' : ''} mangler koordinater (vises ikke på kort, skøn bliver forkert)` : '✓ Alle adresser har koordinater'}</span>${miss && db.settings.googleKey ? '<button data-act="geoMissing">📍 Hent koordinater fra Google</button>' : ''}</div>`; })()}
-    <p class="small mute">Uden nøgle bruges et skøn (luftlinje × 1,3 ved 50 km/t). Med nøgle hentes rigtige køretider og optimal rækkefølge fra Google. Opret nøglen i Google Cloud, slå <b>Routes API</b> til, og begræns nøglen til <b>${esc(location.host || 'dit domæne')}</b>. Google tager betaling pr. beregning efter en gratis kvote – priser SKAL VERIFICERES. Nøglen gemmes kun i denne browser.</p>${db.settings.googleKey ? '<div class="row"><button data-act="gCompare">📏 Google mod fugleflugt – mål dine næste 5 arbejdsdage</button><span class="small mute">ca. 15–30 Google-beregninger</span></div>' : ''}</div>
+    <p class="small mute">Uden nøgle bruges et skøn (luftlinje × 1,3 ved 50 km/t). Med nøgle hentes rigtige køretider og optimal rækkefølge fra Google. Opret nøglen i Google Cloud, slå <b>Routes API</b> og <b>Places API (New)</b> (adresseforslag) til, og begræns nøglen til <b>${esc(location.host || 'dit domæne')}</b>. Google tager betaling pr. beregning efter en gratis kvote – priser SKAL VERIFICERES. Nøglen gemmes kun i denne browser.</p>${db.settings.googleKey ? '<div class="row"><button data-act="gCompare">📏 Google mod fugleflugt – mål dine næste 5 arbejdsdage</button><span class="small mute">ca. 15–30 Google-beregninger</span></div>' : ''}</div>
   <div class="card"><h2>Medarbejdere</h2>
     <table><tr><th>Navn</th><th>Rolle</th><th>Provision %</th><th>Ruter</th><th></th></tr>${db.employees.filter((e) => !e.inactive).map((e) => `<tr><td><input data-ef="name" data-e="${e.id}" value="${esc(e.name)}"></td>
       <td><select data-ef="role" data-e="${e.id}"><option value="admin" ${e.role === 'admin' ? 'selected' : ''}>Ejer/admin</option><option value="medarbejder" ${e.role !== 'admin' ? 'selected' : ''}>Medarbejder</option></select></td>
@@ -1959,7 +2006,7 @@ function openDlg(html, onSubmit, closeLabel = 'Annuller') {
     try { const r = await onSubmit(f); if (typeof r === 'string') { document.getElementById('dlgErr').textContent = r; return; } if (r === false) return; dlg.close(); render(); }
     catch (err) { document.getElementById('dlgErr').textContent = err.message; }
   };
-  dlg.showModal();
+  dlg.showModal(); wireAddr(body);
 }
 
 /* ---------------- Hændelser ---------------- */
@@ -2058,7 +2105,9 @@ document.addEventListener('click', async (e) => {
       case 'fitPick': { const { np, dur, res } = ui._fit; const x = res[+b.dataset.i]; const after = x.pos > 0 ? x.seq[x.pos - 1] : null;
         document.getElementById('dlg').close(); return customerForm(null, { street: np.street, lat: np.lat, lng: np.lng, routeId: x.r.id, afterAddressId: after?.id || null, afterName: after ? cust(after.customerId)?.name : null, durationMin: dur }); }
       case 'editCustomer': return customerForm(cust(id));
-      case 'addAddress': return openDlg(`<h2>Ny adresse</h2><label><span>Adresse</span><input name="street" required></label><label><span>Adgangsforhold</span><input name="access"></label>`, (f) => { db.addresses.push({ id: S.uid('adr'), customerId: id, street: f.street, access: f.access, lat: null, lng: null }); });
+      case 'addAddress': return openDlg(`<h2>Ny adresse</h2>${addrField({})}<label><span>Adgangsforhold</span><input name="access"></label>`, async (f) => {
+        const a = { id: S.uid('adr'), customerId: id, street: f.street.trim(), access: f.access, lat: num(f.lat), lng: num(f.lng) }; await geoIfMissing(a); db.addresses.push(a); S.audit(db, ui.user.id, 'address.add', a.id); });
+      case 'editAddress': return addressDialog(b.dataset.a);
       case 'addAgreement': { const adrs = db.addresses.filter((a) => a.customerId === id); return openDlg(`<h2>Ny serviceaftale</h2><label><span>Adresse</span><select name="addressId">${adrs.map((a) => `<option value="${a.id}">${esc(a.street)}</option>`).join('')}</select></label>${agreementFields({})}`, (f) => saveAgreement(null, id, f.addressId, f)); }
       case 'editAgreement': { const a = db.agreements.find((x) => x.id === id); return openDlg(`<h2>Ret aftale</h2><p class="small mute">Ændres interval/startdato/sæson, genplanlægges fremtidige planlagte besøg. Udførte besøg ændres aldrig.</p>${agreementFields(a)}${(() => { const nv = nextOpen(a.id); return `<div class="row" style="margin-top:8px"><label><span>Næste gang</span><input type="date" name="nextDate" value="${nv?.plannedDate || ''}"></label>${nv && a.intervalWeeks ? `<label><span>Ændring gælder</span><select name="nextMode"><option value="shift">denne og de efterfølgende</option><option value="keep">kun denne gang</option></select></label>` : ''}${!nv ? '<span class="small mute">Ingen planlagt – vælg en dato for at booke et besøg.</span>' : ''}</div>`; })()}
       <div class="row" style="margin-top:10px"><button type="button" class="bad" data-act="delAgreement" data-id="${a.id}">🗑 Slet aftale</button></div>`, (f) => {
