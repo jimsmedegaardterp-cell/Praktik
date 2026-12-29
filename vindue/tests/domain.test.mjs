@@ -501,3 +501,25 @@ test('removeAddress: flyt aftaler + besøg, eller stop; arkivér ved historik', 
   assert.equal(r.stopped, 1); assert.equal(db.agreements.length, 0); assert.equal(db.visits.length, 0); assert.equal(db.addresses.length, 1);
   assert.throws(() => S.removeAddress(db, user, 'a1', { today: '2027-01-10' }), /mindst én adresse/);
 });
+
+test('billingAddress: kundens fakturaadresse (kundekort/SkvizBiz/GDPR) ellers vaskeadressen', () => {
+  const db = { addresses: [{ id: 'a1', customerId: 'c1', street: 'Vaskevej 2, 9870 Sindal' }] };
+  assert.deepEqual(S.billingAddress(db, { id: 'c1' }), { address: 'Vaskevej 2', zip: '9870', city: 'Sindal' });
+  assert.deepEqual(S.billingAddress(db, { id: 'c1', billing: { name: 'Boligforeningen', address: 'Kontorvej 1', zipCity: '9800 Hjørring' } }), { name: 'Boligforeningen', address: 'Kontorvej 1', zip: '9800', city: 'Hjørring' });
+  assert.deepEqual(S.billingAddress(db, { id: 'c1', billing: { name: '', address: 'Postboks 5', zip: '9850', city: 'Hirtshals' } }), { address: 'Postboks 5', zip: '9850', city: 'Hirtshals' });
+  assert.equal(S.billingText({ address: 'Kontorvej 1', zipCity: '9800 Hjørring' }), 'Kontorvej 1, 9800 Hjørring');
+  assert.equal(S.billingText(null), '');
+});
+
+test('faktura sendes til fakturaadressen (recipient + kundekort i e-conomic)', async () => {
+  const db = seedDb('2026-11-02');
+  const v = db.visits.find((x) => x.plannedDate >= '2026-11-02' && x.routeId === 'r1');
+  const c = db.customers.find((x) => x.id === v.customerId); c.billing = { name: 'Boligforeningen', address: 'Kontorvej 1', zipCity: '9800 Hjørring' };
+  S.registerVisit(db, mads, v.id, { result: 'udfoert', opId: 'o9' });
+  const seen = {}; const eco = { upsertCustomer: async (cc, extra) => { seen.cust = extra.address; return { externalId: 77 }; },
+    createDraftInvoice: async (x) => { seen.rec = x.recipient; return { draftNumber: 1 }; } };
+  const [l] = await S.approveInvoices(db, admin, [v.id], eco);
+  assert.equal(l.status, 'kladde');
+  assert.deepEqual(seen.rec, { name: 'Boligforeningen', address: 'Kontorvej 1', zip: '9800', city: 'Hjørring' });
+  assert.deepEqual(seen.cust, { address: 'Kontorvej 1', zip: '9800', city: 'Hjørring' });
+});
