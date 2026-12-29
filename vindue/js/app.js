@@ -16,7 +16,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-29 #101';
+export const VERSION = '2026-12-29 #102';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -200,7 +200,7 @@ function kunder() {
     .map((c) => { const ags = db.agreements.filter((a) => a.customerId === c.id && a.active); const a0 = db.addresses.find((a) => a.customerId === c.id);
       const zip = (a0?.street.match(/\b(\d{4})\b/) || [])[1] || ''; const routes = [...new Set(ags.map((a) => route(a.routeId)?.name).filter(Boolean))];
       return { c, ags, a0, zip, routes, interval: ags.length ? Math.min(...ags.map((a) => a.intervalWeeks || 999)) : 1000, next: nextOf.get(c.id) || '', year: ags.reduce((s2, a) => s2 + D.annualRevenue(a), 0) }; })
-    .filter((x) => !ui.kF.flag || flagsOf(x.c).length > 0)
+    .filter((x) => !ui.kF.flag || (ui.kF.flag === 'adr' ? adrFix(x.c).length > 0 : flagsOf(x.c).length > 0))
     .filter((x) => (!ui.kF.group || (x.c.group || 'Privat kunder') === ui.kF.group) && (!ui.kF.route || (ui.kF.route === '-' ? !x.routes.length : x.ags.some((a) => a.routeId === ui.kF.route))) && (!ui.kF.int || x.ags.some((a) => String(a.intervalWeeks) === ui.kF.int)));
   const SK = { no: (x) => Number(x.c.customerNo || x.c.skvizbizId) || 0, name: (x) => x.c.name.toLowerCase(), street: (x) => (x.a0?.street || '').toLowerCase(), zip: (x) => x.zip, interval: (x) => x.interval, route: (x) => x.routes[0] || '~', next: (x) => x.next || '9999', year: (x) => -x.year };
   const kf = SK[ui.kSort.k] || SK.name; rows.sort((a, b) => { const A = kf(a), B = kf(b); return (A < B ? -1 : A > B ? 1 : 0) * ui.kSort.d || a.c.name.localeCompare(b.c.name); });
@@ -217,13 +217,13 @@ function kunder() {
     <div class="row small" style="margin-top:8px"><select data-kf="group"><option value="">Alle grupper</option>${GROUPS.map((g) => `<option ${ui.kF.group === g ? 'selected' : ''}>${esc(g)}</option>`).join('')}</select>
       <select data-kf="route"><option value="">Alle ruter</option><option value="-" ${ui.kF.route === '-' ? 'selected' : ''}>Uden rute</option>${db.routes.map((r) => `<option value="${r.id}" ${ui.kF.route === r.id ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select>
       <select data-kf="int"><option value="">Alle intervaller</option>${ints.map((n) => `<option value="${n}" ${ui.kF.int === String(n) ? 'selected' : ''}>${n ? 'Hver ' + n + '. uge' : 'Ikke fast'}</option>`).join('')}</select>
-      <select data-kf="flag"><option value="">Alle kunder</option><option value="1" ${ui.kF.flag === '1' ? 'selected' : ''}>⚑ Tjek: flere adresser / andet end vinduesvask (${db.customers.filter((c) => !c.deleted && flagsOf(c).length).length})</option></select>
+      <select data-kf="flag"><option value="">Alle kunder</option><option value="1" ${ui.kF.flag === '1' ? 'selected' : ''}>⚑ Tjek: flere adresser / andet end vinduesvask (${db.customers.filter((c) => !c.deleted && flagsOf(c).length).length})</option><option value="adr" ${ui.kF.flag === 'adr' ? 'selected' : ''}>⚑ Anden adresse i aftalen – ret før optimering (${db.customers.filter((c) => !c.deleted && adrFix(c).length).length})</option></select>
       ${ui.kF.group || ui.kF.route || ui.kF.int || ui.kF.flag ? '<button class="small" data-act="kFclear">Nulstil filtre</button>' : ''}</div></div>
-  ${selAll.length ? `<div class="card selbar"><div class="row"><b>${selAll.length} valgt</b><span>${sAgs.length} aftaler</span><span>Oms./år <b>${kr(Math.round(sYear))}</b> (${kr(Math.round(sYear * 1.25))} inkl. moms)</span><span>Tid/år <b>${D.hm(Math.round(sYearMin))}</b> t</span>${sYearMin ? `<span title="Omsætning pr. år / arbejdstid pr. år (uden kørsel)">Oms./time <b>${kr(Math.round(sYear / (sYearMin / 60)))}</b></span><span title="Omsætning × medarbejdersats ÷ arbejdstid pr. år (uden kørsel). Ruter på ejeren regnes med standardsatsen.">Timeløn <b>${kr(Math.round(sYearProv / (sYearMin / 60)))}</b></span>` : ''}<span class="small mute">Pr. gang ${kr(Math.round(sRev))} · ${D.hm(sMin)} t</span><span class="sp"></span><button class="small" data-act="kSelClear">Ryd valg</button></div>
+  ${selAll.length ? `<div class="card selbar"><div class="row"><b>${selAll.length} valgt</b><span>${sAgs.length} aftaler</span><span>Oms./år <b>${kr(Math.round(sYear))}</b> (${kr(Math.round(sYear * 1.25))} inkl. moms)</span><span>Tid/år <b>${D.hm(Math.round(sYearMin))}</b> t</span>${sYearMin ? `<span title="Omsætning pr. år / arbejdstid pr. år (uden kørsel)">Oms./time <b>${kr(Math.round(sYear / (sYearMin / 60)))}</b></span><span title="Omsætning × medarbejdersats ÷ arbejdstid pr. år (uden kørsel). Ruter på ejeren regnes med standardsatsen.">Timeløn <b>${kr(Math.round(sYearProv / (sYearMin / 60)))}</b></span>` : ''}<span class="small mute">Pr. gang ${kr(Math.round(sRev))} · ${D.hm(sMin)} t</span><span class="sp"></span>${ui.kF.flag ? `<button class="small" data-act="flagOkSel">✓ Det er i orden (${selAll.filter((c) => flagsOf(c).length).length})</button>` : ''}<button class="small" data-act="kSelClear">Ryd valg</button></div>
     <div class="row" style="margin-top:6px"><button data-act="kBulk" data-v="sms">📱 SMS</button><button data-act="kBulk" data-v="price">💰 Prisregulering</button><button data-act="kBulk" data-v="route">🗺 Flyt til rute</button><button data-act="kBulk" data-v="group">👥 Kundegruppe</button><button data-act="kBulk" data-v="interval">🧾 Fakturainterval</button><button data-act="kBulk" data-v="remember">📝 Husk næste gang</button><button data-act="kBulk" data-v="csv">⬇ Eksportér</button></div></div>` : ''}
   <div class="card"><div class="small mute" style="margin-bottom:6px">${rows.length} kunder · klik på en kolonne for at sortere</div><table class="clickable"><tr><th class="w1"><input type="checkbox" data-ksel="__all" ${allSel ? 'checked' : ''} title="Vælg alle viste"></th>${th('no', 'Kundenr.')}${th('name', 'Navn / firma')}${th('street', 'Adresse')}${th('zip', 'Postnr.', 'hide-m')}${th('interval', 'Interval', 'hide-m')}${th('route', 'Rute', 'hide-m')}${th('next', 'Næste besøg', 'hide-m')}${th('year', 'Oms./år', 'hide-m')}</tr>
   ${rows.slice(0, 1000).map((x) => { const c = x.c;
-    return `<tr data-cust="${c.id}" class="${ui.kSel.has(c.id) ? 'ksel' : ''}"><td><input type="checkbox" data-ksel="${c.id}" ${ui.kSel.has(c.id) ? 'checked' : ''}></td><td class="small">${esc(c.customerNo || c.skvizbizId || '')}</td><td><b>${esc(c.name)}</b>${(() => { const f = flagsOf(c); return f.length ? ` <span class="pill warn" title="${esc(f.join(' · '))}">⚑</span>${ui.kF.flag === '1' ? `<div class="small warn-t">${esc(f.join(' · '))}</div>` : ''}` : ''; })()}</td><td class="small">${esc(x.a0?.street)}${db.addresses.filter((a) => a.customerId === c.id).length > 1 ? ' <span class="pill">+1</span>' : ''}</td><td class="hide-m small">${esc(x.zip)}</td><td class="hide-m small">${x.ags.map(agrDesc).join(', ') || '–'}</td><td class="hide-m small">${esc(x.routes.join(', '))}</td><td class="hide-m small">${x.next ? fmt(x.next) : ''}</td><td class="hide-m small" style="text-align:right">${x.year ? kr(Math.round(x.year)) : ''}</td></tr>`; }).join('')}</table>${rows.length > 1000 ? '<p class="small mute">Viser de første 1000 – brug søgning/filter.</p>' : ''}</div>`;
+    return `<tr data-cust="${c.id}" class="${ui.kSel.has(c.id) ? 'ksel' : ''}"><td><input type="checkbox" data-ksel="${c.id}" ${ui.kSel.has(c.id) ? 'checked' : ''}></td><td class="small">${esc(c.customerNo || c.skvizbizId || '')}</td><td><b>${esc(c.name)}</b>${(() => { const f = flagsOf(c); return f.length ? ` <span class="pill warn" title="${esc(f.join(' · '))}">⚑</span>${ui.kF.flag ? `<div class="small warn-t">${esc(f.join(' · '))}</div>` : ''}` : ''; })()}</td><td class="small">${esc(x.a0?.street)}${db.addresses.filter((a) => a.customerId === c.id).length > 1 ? ' <span class="pill">+1</span>' : ''}</td><td class="hide-m small">${esc(x.zip)}</td><td class="hide-m small">${x.ags.map(agrDesc).join(', ') || '–'}</td><td class="hide-m small">${esc(x.routes.join(', '))}</td><td class="hide-m small">${x.next ? fmt(x.next) : ''}</td><td class="hide-m small" style="text-align:right">${x.year ? kr(Math.round(x.year)) : ''}</td></tr>`; }).join('')}</table>${rows.length > 1000 ? '<p class="small mute">Viser de første 1000 – brug søgning/filter.</p>' : ''}</div>`;
   ui._kRows = rows.map((x) => x.c.id);
   $view.querySelectorAll('[data-kf]').forEach((x) => (x.onchange = () => { ui.kF[x.dataset.kf] = x.value; render(); }));
   const qi = document.getElementById('q'); qi.oninput = () => { ui.q = qi.value; const pos = qi.selectionStart; kunder(); const n = document.getElementById('q'); n.focus(); n.setSelectionRange(pos, pos); };
@@ -247,7 +247,7 @@ function kundekort(c) {
       ${c.billTo && cust(c.billTo) ? `<div class="small" style="margin-top:4px">💳 Faktureres via: <a href="#" data-cust="${c.billTo}">${esc(cust(c.billTo).name)}</a></div>` : ''}
       ${(() => { const kids = db.customers.filter((x) => x.billTo === c.id && !x.deleted); return kids.length ? `<div class="small" style="margin-top:4px">💳 Betaler for ${kids.length}: ${kids.slice(0, 12).map((k) => `<a href="#" data-cust="${k.id}">${esc(k.name)}</a>`).join(', ')}${kids.length > 12 ? ' …' : ''}</div>` : ''; })()}
       ${c.rememberNext ? `<div class="warnbox">Husk næste gang: ${esc(c.rememberNext)}</div>` : ''}
-      ${(() => { const f = flagsOf(c); return f.length ? `<div class="warnbox">⚑ Tjek: ${esc(f.join(' · '))} <button class="small" data-act="flagOk" data-id="${c.id}">✓ Det er i orden</button></div>` : ''; })()}
+      ${(() => { const f = flagsOf(c); return f.length ? `<div class="warnbox">⚑ Tjek: ${esc(f.join(' · '))} ${adrFix(c).map(({ g }) => `<button class="small" data-act="agrAddr" data-id="${g.id}">📍 Flyt "${esc(g.service)}" til egen adresse</button> `).join('')}<button class="small" data-act="flagOk" data-id="${c.id}">✓ Det er i orden</button></div>` : ''; })()}
       ${c.notes ? `<p>${esc(c.notes)}</p>` : ''}
     </div>
     <div class="card"><h2>Adresser</h2>${adrs.map((a) => `<div style="margin-bottom:8px"><b>${esc(a.street)}</b> <a class="small" target="_blank" rel="noopener" href="${mapsDirections(a.street)}">Kør hertil ↗</a>${infoBoxes(a, c)}<button class="link small" data-act="obsEdit" data-a="${a.id}" data-c="${c.id}">✏ Beskrivelse og OBS</button>
@@ -723,6 +723,37 @@ function flagsOf(c) {
     for (const a of db.addresses) get(a.customerId).a.push(a); for (const g of db.agreements) get(g.customerId).g.push(g); }
   const x = flagIdx.get(c.id); if (!x) return [];
   const f = D.customerFlags(c, x.a, x.g); return f.length && !(db.settings.flagOk || []).includes(flagKey(c, f)) ? f : []; }
+/** Aftaler hvis tekst nævner en anden adresse end den, de ligger på – skal rettes før optimering. */
+function adrFix(c) {
+  if (!flagsOf(c).length) return []; const x = flagIdx.get(c.id);
+  return x.g.filter((g) => g.active !== false).map((g) => ({ g, hint: D.addrHint(g.service) })).filter(({ g, hint }) => {
+    if (!hint) return false; const name = hint.replace(/\s*\d.*$/, '').toLowerCase(); const a = x.a.find((y) => y.id === g.addressId);
+    return !(a?.street || '').toLowerCase().includes(name); }); }
+function agrAddrDialog(id) {
+  const g = db.agreements.find((x) => x.id === id); if (!g) return; const c = cust(g.customerId); const cur = addr(g.addressId);
+  const others = db.addresses.filter((a) => a.customerId === g.customerId && a.id !== g.addressId);
+  const hint = D.addrHint(g.service); const hn = (hint || '').replace(/\s*\d.*$/, '').toLowerCase();
+  const zc = (cur?.street || '').match(/\d{4}\s+[^,]+$/)?.[0] || ''; const sug = hint ? [hint, zc].filter(Boolean).join(', ') : '';
+  const pre = hn && others.find((a) => a.street.toLowerCase().includes(hn));
+  const open = db.visits.filter((v) => v.agreementId === g.id && (v.status === 'planlagt' || v.status === 'udsat'));
+  openDlg(`<h2>📍 Flyt aftale til anden adresse</h2><p><b>${esc(c?.name)}</b> · "${esc(g.service)}"<br><span class="small mute">Ligger nu på ${esc(cur?.street || '–')}</span></p>
+    <label><span>Flyt til</span><select name="to">${others.map((a) => `<option value="${a.id}" ${a === pre ? 'selected' : ''}>${esc(a.street)}</option>`).join('')}<option value="__new" ${pre ? '' : 'selected'}>+ Ny adresse</option></select></label>
+    <label id="aaNew"><span>Ny adresse</span><input name="street" value="${esc(sug)}" placeholder="Vej nr, postnr by"></label>
+    <p class="small mute">${open.length} planlagte besøg flyttes med. Udførte besøg og fakturaer ændres ikke. Ny adresse får koordinater fra Google${db.settings.googleKey ? '' : ' – mangler Google-nøgle, så brug "Hent manglende koordinater" under Admin bagefter'}.</p>`,
+  async (f) => {
+    let a;
+    if (f.to === '__new') { const street = (f.street || '').trim(); if (!street) return 'Skriv adressen';
+      a = { id: S.uid('adr'), customerId: g.customerId, street, access: '', lat: null, lng: null };
+      if (db.settings.googleKey) { try { const [p] = await DP.googleGeocode(db.settings.googleKey, [street], fetch, () => {}); if (p) { a.lat = p.lat; a.lng = p.lng; } } catch { /* koordinater hentes senere */ } }
+      db.addresses.push(a);
+    } else a = addr(f.to);
+    if (!a) return 'Vælg en adresse';
+    const from = g.addressId; g.addressId = a.id; for (const v of open) v.addressId = a.id;
+    S.audit(db, ui.user.id, 'agreement.moveAddress', g.id, { from, to: a.id, visits: open.length });
+    toast(`Flyttet til ${a.street}${a.lat == null ? ' – mangler koordinater (Admin → Hent manglende koordinater)' : ''}`);
+  });
+  const sel = document.querySelector('#dlgBody [name=to]'); const nw = document.getElementById('aaNew'); const upd = () => (nw.hidden = sel.value !== '__new'); sel.onchange = upd; upd();
+}
 const dblKey = (ids) => [...ids].sort().join(',');
 /** Varig nøgle (kunde + adresse + opgaver og priser) – "Det er i orden" gælder også næste gang og efter ny import fra SkvizBiz. */
 const dblStable = (ids) => { const vs = ids.map((id) => db.visits.find((v) => v.id === id)).filter(Boolean); if (!vs.length) return ''; const c = cust(vs[0].customerId);
@@ -2082,6 +2113,10 @@ document.addEventListener('click', async (e) => {
         if (prompt(`Ryd ${db.customers.length} kunder, ${db.routes.length} ruter og ${db.visits.length} besøg? Opsætningen bevares.\n\nSkriv RYD for at fortsætte.`)?.trim().toUpperCase() !== 'RYD') return toast('Ikke ryddet');
         const n = S.clearCustomerData(db, ui.user); await KV.del('vindue-optundo'); await KV.del('vindue-optorig'); ui._optUndo = null; ui._optOrig = null; ui.opt = null; ui._google = {}; KV.set('vindue-gcache', {}).catch(() => {});
         save(); toast(`${n.customers} kunder ryddet – vælg filerne fra SkvizBiz`); break; }
+      case 'agrAddr': return agrAddrDialog(id);
+      case 'flagOkSel': { const cs = [...ui.kSel].map((x) => cust(x)).filter((c) => c && !c.deleted && flagsOf(c).length); if (!cs.length) return toast('Ingen valgte kunder med ⚑');
+        if (!confirm(`Markér ${cs.length} kunder som i orden?`)) return; for (const c of cs) (db.settings.flagOk ||= []).push(flagKey(c, flagsOf(c)));
+        S.audit(db, ui.user.id, 'customer.flagOkBulk', '-', { n: cs.length }); ui.kSel = new Set(); break; }
       case 'flagOk': { const c = cust(id); const f = D.customerFlags(c, db.addresses, db.agreements); (db.settings.flagOk ||= []).push(flagKey(c, f)); S.audit(db, ui.user.id, 'customer.flagOk', c.id); break; }
       case 'carryForget': if (!confirm('Glem de noter/OBS, der ikke kunne kobles på en kunde?')) return; db.customerNotes = db.customerNotes.filter((x) => x.customerId || !x.carryName); delete db.settings.carryObs; break;
       case 'impApply': { const st = ui.imp; const n = st.plan.customers.filter((c) => st.includeDup || !c.dupeOf).length; const nu = st.plan.routeUpdates?.length || 0; const nr = st.plan.newRoutes?.length || 0;
