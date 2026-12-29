@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-29 #103';
+export const VERSION = '2026-12-29 #104';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -198,7 +198,7 @@ function kunder() {
   // næste besøg pr. kunde i ét gennemløb
   const nextOf = new Map(); for (const v of db.visits) if (v.status === 'planlagt' && v.plannedDate >= t) { const n = nextOf.get(v.customerId); if (!n || v.plannedDate < n) nextOf.set(v.customerId, v.plannedDate); }
   const rows = db.customers.filter((c) => !c.deleted && (!q || c.name.toLowerCase().includes(q) || String(c.customerNo || c.skvizbizId || '').includes(q) || (c.phone || '').replace(/\s/g, '').includes(q.replace(/\s/g, '')) || db.addresses.some((a) => a.customerId === c.id && a.street.toLowerCase().includes(q))))
-    .map((c) => { const ags = db.agreements.filter((a) => a.customerId === c.id && a.active); const a0 = db.addresses.find((a) => a.customerId === c.id);
+    .map((c) => { const ags = db.agreements.filter((a) => a.customerId === c.id && a.active); const a0 = db.addresses.find((a) => a.customerId === c.id && !a.archived) || db.addresses.find((a) => a.customerId === c.id);
       const zip = (a0?.street.match(/\b(\d{4})\b/) || [])[1] || ''; const routes = [...new Set(ags.map((a) => route(a.routeId)?.name).filter(Boolean))];
       return { c, ags, a0, zip, routes, interval: ags.length ? Math.min(...ags.map((a) => a.intervalWeeks || 999)) : 1000, next: nextOf.get(c.id) || '', year: ags.reduce((s2, a) => s2 + D.annualRevenue(a), 0) }; })
     .filter((x) => !ui.kF.flag || (ui.kF.flag === 'adr' ? adrFix(x.c).length > 0 : flagsOf(x.c).length > 0))
@@ -224,13 +224,13 @@ function kunder() {
     <div class="row" style="margin-top:6px"><button data-act="kBulk" data-v="sms">📱 SMS</button><button data-act="kBulk" data-v="price">💰 Prisregulering</button><button data-act="kBulk" data-v="route">🗺 Flyt til rute</button><button data-act="kBulk" data-v="group">👥 Kundegruppe</button><button data-act="kBulk" data-v="interval">🧾 Fakturainterval</button><button data-act="kBulk" data-v="remember">📝 Husk næste gang</button><button data-act="kBulk" data-v="csv">⬇ Eksportér</button></div></div>` : ''}
   <div class="card"><div class="small mute" style="margin-bottom:6px">${rows.length} kunder · klik på en kolonne for at sortere</div><table class="clickable"><tr><th class="w1"><input type="checkbox" data-ksel="__all" ${allSel ? 'checked' : ''} title="Vælg alle viste"></th>${th('no', 'Kundenr.')}${th('name', 'Navn / firma')}${th('street', 'Adresse')}${th('zip', 'Postnr.', 'hide-m')}${th('interval', 'Interval', 'hide-m')}${th('route', 'Rute', 'hide-m')}${th('next', 'Næste besøg', 'hide-m')}${th('year', 'Oms./år', 'hide-m')}</tr>
   ${rows.slice(0, 1000).map((x) => { const c = x.c;
-    return `<tr data-cust="${c.id}" class="${ui.kSel.has(c.id) ? 'ksel' : ''}"><td><input type="checkbox" data-ksel="${c.id}" ${ui.kSel.has(c.id) ? 'checked' : ''}></td><td class="small">${esc(c.customerNo || c.skvizbizId || '')}</td><td><b>${esc(c.name)}</b>${(() => { const f = flagsOf(c); return f.length ? ` <span class="pill warn" title="${esc(f.join(' · '))}">⚑</span>${ui.kF.flag ? `<div class="small warn-t">${esc(f.join(' · '))}</div>` : ''}` : ''; })()}</td><td class="small">${esc(x.a0?.street)}${db.addresses.filter((a) => a.customerId === c.id).length > 1 ? ' <span class="pill">+1</span>' : ''}</td><td class="hide-m small">${esc(x.zip)}</td><td class="hide-m small">${x.ags.map(agrDesc).join(', ') || '–'}</td><td class="hide-m small">${esc(x.routes.join(', '))}</td><td class="hide-m small">${x.next ? fmt(x.next) : ''}</td><td class="hide-m small" style="text-align:right">${x.year ? kr(Math.round(x.year)) : ''}</td></tr>`; }).join('')}</table>${rows.length > 1000 ? '<p class="small mute">Viser de første 1000 – brug søgning/filter.</p>' : ''}</div>`;
+    return `<tr data-cust="${c.id}" class="${ui.kSel.has(c.id) ? 'ksel' : ''}"><td><input type="checkbox" data-ksel="${c.id}" ${ui.kSel.has(c.id) ? 'checked' : ''}></td><td class="small">${esc(c.customerNo || c.skvizbizId || '')}</td><td><b>${esc(c.name)}</b>${(() => { const f = flagsOf(c); return f.length ? ` <span class="pill warn" title="${esc(f.join(' · '))}">⚑</span>${ui.kF.flag ? `<div class="small warn-t">${esc(f.join(' · '))}</div>` : ''}` : ''; })()}</td><td class="small">${esc(x.a0?.street)}${db.addresses.filter((a) => a.customerId === c.id && !a.archived).length > 1 ? ' <span class="pill">+1</span>' : ''}</td><td class="hide-m small">${esc(x.zip)}</td><td class="hide-m small">${x.ags.map(agrDesc).join(', ') || '–'}</td><td class="hide-m small">${esc(x.routes.join(', '))}</td><td class="hide-m small">${x.next ? fmt(x.next) : ''}</td><td class="hide-m small" style="text-align:right">${x.year ? kr(Math.round(x.year)) : ''}</td></tr>`; }).join('')}</table>${rows.length > 1000 ? '<p class="small mute">Viser de første 1000 – brug søgning/filter.</p>' : ''}</div>`;
   ui._kRows = rows.map((x) => x.c.id);
   $view.querySelectorAll('[data-kf]').forEach((x) => (x.onchange = () => { ui.kF[x.dataset.kf] = x.value; render(); }));
   const qi = document.getElementById('q'); qi.oninput = () => { ui.q = qi.value; const pos = qi.selectionStart; kunder(); const n = document.getElementById('q'); n.focus(); n.setSelectionRange(pos, pos); };
 }
 function kundekort(c) {
-  const adrs = db.addresses.filter((a) => a.customerId === c.id);
+  const adrs = db.addresses.filter((a) => a.customerId === c.id && !a.archived);
   const ags = db.agreements.filter((a) => a.customerId === c.id);
   const vs = db.visits.filter((v) => v.customerId === c.id).sort((a, b) => b.plannedDate.localeCompare(a.plannedDate));
   const t = todayIso();
@@ -376,7 +376,7 @@ function bulkCustomers(kind) {
   const ids = cs.map((c) => c.id); const n = cs.length;
   if (kind === 'price') return priceDialog({ type: 'customers', ids });
   if (kind === 'csv') { const rows = [['Kundenr', 'Navn', 'Adresse', 'Telefon', 'E-mail', 'Gruppe', 'Ydelse', 'Pris ekskl. moms', 'Interval (uger)', 'Rute']];
-    for (const c of cs) { const a0 = db.addresses.find((a) => a.customerId === c.id); const ags = db.agreements.filter((a) => a.customerId === c.id && a.active);
+    for (const c of cs) { const a0 = db.addresses.find((a) => a.customerId === c.id && !a.archived) || db.addresses.find((a) => a.customerId === c.id); const ags = db.agreements.filter((a) => a.customerId === c.id && a.active);
       for (const ag of ags.length ? ags : [null]) rows.push([c.customerNo || '', c.name, a0?.street || '', c.phone || '', c.email || '', c.group || '', ag?.service || '', ag ? String(ag.price).replace('.', ',') : '', ag?.intervalWeeks ?? '', route(ag?.routeId)?.name || '']); }
     const csv = rows.map((r) => r.map((x) => `"${String(x).replace(/"/g, '""')}"`).join(';')).join('\r\n');
     const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['﻿' + csv], { type: 'text/csv' })); a.download = `kunder-${todayIso()}.csv`; a.click(); S.audit(db, ui.user.id, 'customers.export', '-', { n }); return; }
@@ -769,7 +769,8 @@ function addressDialog(id) {
   const nOpen = db.visits.filter((v) => v.addressId === a.id && (v.status === 'planlagt' || v.status === 'udsat')).length;
   openDlg(`<h2>✏ Ret adresse</h2><p class="small mute">${esc(c?.name)} · ${nAg} aftaler og ${nOpen} planlagte besøg følger med adressen.</p>
     ${addrField({ value: a.street, lat: a.lat, lng: a.lng })}
-    <p class="small mute">Skriv den rigtige adresse og vælg den fra listen – så får den også de rigtige koordinater til ruterne.</p>`,
+    <p class="small mute">Skriv den rigtige adresse og vælg den fra listen – så får den også de rigtige koordinater til ruterne.</p>
+    ${db.addresses.filter((x) => x.customerId === a.customerId && !x.archived).length > 1 ? `<div class="row" style="margin-top:6px"><button type="button" class="bad small" data-act="delAddress" data-a="${a.id}">🗑 Slet adressen</button></div>` : ''}`,
   async (f) => { const street = f.street.trim(); if (!street) return 'Skriv adressen';
     const from = a.street; const moved = street !== a.street || num(f.lat) !== a.lat;
     if (!moved) return; a.street = street; a.lat = num(f.lat); a.lng = num(f.lng); await geoIfMissing(a);
@@ -777,9 +778,20 @@ function addressDialog(id) {
     S.audit(db, ui.user.id, 'address.edit', a.id, { from, to: street });
     toast(a.lat == null ? 'Adressen er rettet – men Google kunne ikke finde den (mangler koordinater)' : 'Adressen er rettet'); });
 }
+function addrDelDialog(id) {
+  const a = addr(id); if (!a) return; const others = db.addresses.filter((x) => x.customerId === a.customerId && x.id !== a.id && !x.archived);
+  const ags = db.agreements.filter((g) => g.addressId === a.id); const nOpen = db.visits.filter((v) => v.addressId === a.id && (v.status === 'planlagt' || v.status === 'udsat')).length;
+  document.getElementById('dlg').close();
+  openDlg(`<h2>🗑 Slet adresse</h2><p><b>${esc(a.street)}</b><br><span class="small mute">${ags.length} aftaler · ${nOpen} planlagte besøg</span></p>
+    ${ags.length ? `<label><span>Aftalerne på adressen (${esc(ags.map((g) => g.service).join(', '))})</span><select name="moveTo">${others.map((o) => `<option value="${o.id}">Flyt til ${esc(o.street)}</option>`).join('')}<option value="">Stop aftalerne – fremtidige besøg slettes</option></select></label>` : ''}
+    <p class="small mute">Beskrivelse, OBS og billeder for adressen forsvinder. Udførte besøg og fakturaer bevares.</p>
+    <label class="row"><input type="checkbox" name="ok" required> Ja, slet adressen</label>`,
+  (f) => { const r = S.removeAddress(db, ui.user, a.id, { moveTo: f.moveTo || null, today: todayIso() });
+    toast(`Adressen er slettet${r.moved ? ` · ${r.moved} aftaler flyttet` : ''}${r.stopped ? ` · ${r.stopped} aftaler stoppet` : ''}`); });
+}
 function agrAddrDialog(id) {
   const g = db.agreements.find((x) => x.id === id); if (!g) return; const c = cust(g.customerId); const cur = addr(g.addressId);
-  const others = db.addresses.filter((a) => a.customerId === g.customerId && a.id !== g.addressId);
+  const others = db.addresses.filter((a) => a.customerId === g.customerId && a.id !== g.addressId && !a.archived);
   const hint = D.addrHint(g.service); const hn = (hint || '').replace(/\s*\d.*$/, '').toLowerCase();
   const zc = (cur?.street || '').match(/\d{4}\s+[^,]+$/)?.[0] || ''; const sug = hint ? [hint, zc].filter(Boolean).join(', ') : '';
   const pre = hn && others.find((a) => a.street.toLowerCase().includes(hn));
@@ -1950,7 +1962,7 @@ function admin() {
       <label><span>Koordinater for startadresse (valgfrit, "57.47, 10.21" – højreklik i Google Maps)</span><input id="stLL" value="${db.settings.start?.lat != null ? db.settings.start.lat + ', ' + db.settings.start.lng : ''}"></label>
       <label><span>Ekstra tid pr. adresse (min) – parkering, gå til døren, stige, betaling. Lægges oven i kundens tid i kalender, dagsrute, timeløn og ruteoptimering</span><input id="stopMin" type="number" min="0" max="30" step="1" value="${db.settings.stopMin || 0}" style="width:90px"></label>
       <label><span>Google Maps API-nøgle (Routes API)</span><input id="gKey" type="password" value="${esc(db.settings.googleKey || '')}" placeholder="AIza…"></label></div>
-    ${(() => { const miss = db.addresses.filter((a) => a.lat == null && a.street && db.customers.some((c) => c.id === a.customerId && !c.deleted)).length + (db.settings.start?.address && db.settings.start.lat == null ? 1 : 0);
+    ${(() => { const miss = db.addresses.filter((a) => a.lat == null && !a.archived && a.street && db.customers.some((c) => c.id === a.customerId && !c.deleted)).length + (db.settings.start?.address && db.settings.start.lat == null ? 1 : 0);
       return `<div class="row" style="margin:6px 0"><span class="small">${miss ? `<b>${miss}</b> adresse${miss > 1 ? 'r' : ''} mangler koordinater (vises ikke på kort, skøn bliver forkert)` : '✓ Alle adresser har koordinater'}</span>${miss && db.settings.googleKey ? '<button data-act="geoMissing">📍 Hent koordinater fra Google</button>' : ''}</div>`; })()}
     <p class="small mute">Uden nøgle bruges et skøn (luftlinje × 1,3 ved 50 km/t). Med nøgle hentes rigtige køretider og optimal rækkefølge fra Google. Opret nøglen i Google Cloud, slå <b>Routes API</b> og <b>Places API (New)</b> (adresseforslag) til, og begræns nøglen til <b>${esc(location.host || 'dit domæne')}</b>. Google tager betaling pr. beregning efter en gratis kvote – priser SKAL VERIFICERES. Nøglen gemmes kun i denne browser.</p>${db.settings.googleKey ? '<div class="row"><button data-act="gCompare">📏 Google mod fugleflugt – mål dine næste 5 arbejdsdage</button><span class="small mute">ca. 15–30 Google-beregninger</span></div>' : ''}</div>
   <div class="card"><h2>Medarbejdere</h2>
@@ -2108,7 +2120,8 @@ document.addEventListener('click', async (e) => {
       case 'addAddress': return openDlg(`<h2>Ny adresse</h2>${addrField({})}<label><span>Adgangsforhold</span><input name="access"></label>`, async (f) => {
         const a = { id: S.uid('adr'), customerId: id, street: f.street.trim(), access: f.access, lat: num(f.lat), lng: num(f.lng) }; await geoIfMissing(a); db.addresses.push(a); S.audit(db, ui.user.id, 'address.add', a.id); });
       case 'editAddress': return addressDialog(b.dataset.a);
-      case 'addAgreement': { const adrs = db.addresses.filter((a) => a.customerId === id); return openDlg(`<h2>Ny serviceaftale</h2><label><span>Adresse</span><select name="addressId">${adrs.map((a) => `<option value="${a.id}">${esc(a.street)}</option>`).join('')}</select></label>${agreementFields({})}`, (f) => saveAgreement(null, id, f.addressId, f)); }
+      case 'delAddress': return addrDelDialog(b.dataset.a);
+      case 'addAgreement': { const adrs = db.addresses.filter((a) => a.customerId === id && !a.archived); return openDlg(`<h2>Ny serviceaftale</h2><label><span>Adresse</span><select name="addressId">${adrs.map((a) => `<option value="${a.id}">${esc(a.street)}</option>`).join('')}</select></label>${agreementFields({})}`, (f) => saveAgreement(null, id, f.addressId, f)); }
       case 'editAgreement': { const a = db.agreements.find((x) => x.id === id); return openDlg(`<h2>Ret aftale</h2><p class="small mute">Ændres interval/startdato/sæson, genplanlægges fremtidige planlagte besøg. Udførte besøg ændres aldrig.</p>${agreementFields(a)}${(() => { const nv = nextOpen(a.id); return `<div class="row" style="margin-top:8px"><label><span>Næste gang</span><input type="date" name="nextDate" value="${nv?.plannedDate || ''}"></label>${nv && a.intervalWeeks ? `<label><span>Ændring gælder</span><select name="nextMode"><option value="shift">denne og de efterfølgende</option><option value="keep">kun denne gang</option></select></label>` : ''}${!nv ? '<span class="small mute">Ingen planlagt – vælg en dato for at booke et besøg.</span>' : ''}</div>`; })()}
       <div class="row" style="margin-top:10px"><button type="button" class="bad" data-act="delAgreement" data-id="${a.id}">🗑 Slet aftale</button></div>`, (f) => {
         const err = saveAgreement(a, a.customerId, a.addressId, f); if (err) return err;
@@ -2262,7 +2275,7 @@ document.addEventListener('click', async (e) => {
         S.audit(db, ui.user.id, 'route.order', r.id, { n: ui._ord.length, start: so.type }); toast('Rutens faste rækkefølge er gemt'); break; }
       case 'rdFix': { const r = route(ui.route); const ids = routeStops(r.id, ui.day).map((v) => v.addressId); setOrder(ids); toast('Rutens faste rækkefølge opdateret'); break; }
       case 'rdReset': { const r = route(ui.route); setRouteDayOrder(ui.day, fixedRouteOrder(r, routeStops(r.id, ui.day)).map((v) => v.id)); toast('Dagen følger rutens faste rækkefølge'); break; }
-      case 'geoMissing': { const list = db.addresses.filter((a) => a.lat == null && a.street && db.customers.some((c) => c.id === a.customerId && !c.deleted));
+      case 'geoMissing': { const list = db.addresses.filter((a) => a.lat == null && !a.archived && a.street && db.customers.some((c) => c.id === a.customerId && !c.deleted));
         const st = db.settings.start?.address && db.settings.start.lat == null ? db.settings.start : null;
         const streets = [...(st ? [st.address] : []), ...list.map((a) => a.street)]; b.disabled = true;
         try { const r = await DP.googleGeocode(db.settings.googleKey, streets, fetch, (n, t) => (b.textContent = `Henter … ${n}/${t}`));

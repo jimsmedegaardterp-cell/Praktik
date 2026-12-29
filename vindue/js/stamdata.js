@@ -229,7 +229,7 @@ export function addRouteOverviews(plan, overviews, db, { today }) {
     for (const c of same) { const a = db.addresses.find((x) => x.customerId === c.id && normS(x.street).startsWith(st)); if (a) return { fam: same, a }; }
     if (same.length) return { fam: same, a: null };
     const zip = zipOf(row);
-    const hits = db.addresses.filter((x) => normS(x.street).startsWith(st) && (!zip || x.street.includes(zip)) && !db.customers.find((c) => c.id === x.customerId)?.deleted);
+    const hits = db.addresses.filter((x) => !x.archived && normS(x.street).startsWith(st) && (!zip || x.street.includes(zip)) && !db.customers.find((c) => c.id === x.customerId)?.deleted);
     if (hits.length === 1) return { fam: [db.customers.find((c) => c.id === hits[0].customerId)], a: hits[0], byAddress: true };
     return null;
   };

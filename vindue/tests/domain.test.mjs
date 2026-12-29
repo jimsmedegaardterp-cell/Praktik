@@ -485,3 +485,19 @@ test('addrHint: adresse i ydelsesteksten', () => {
   assert.equal(D.addrHint('Butik Algade 4, 1. sal'), 'Algade 4');
   for (const t of ['Vinduesvask', 'Vinduer alle 3 etager', 'Vinduesvask 2 etager', 'Højtryksrens 2 gange', 'Ovenlys 4 stk']) assert.equal(D.addrHint(t), null, t);
 });
+
+test('removeAddress: flyt aftaler + besøg, eller stop; arkivér ved historik', () => {
+  const user = { id: 'u1', role: 'admin' };
+  const mk = () => ({ customers: [{ id: 'c1' }], addresses: [{ id: 'a1', customerId: 'c1', street: 'Vej 1' }, { id: 'a2', customerId: 'c1', street: 'Vej 2' }],
+    agreements: [{ id: 'g1', customerId: 'c1', addressId: 'a2', service: 'Vinduesvask', intervalWeeks: 4, active: true }],
+    visits: [{ id: 'v1', agreementId: 'g1', addressId: 'a2', status: 'planlagt', plannedDate: '2027-02-01' }, { id: 'v0', agreementId: 'g1', addressId: 'a2', status: 'udfoert', plannedDate: '2026-12-01' }],
+    routes: [{ id: 'r1', order: ['a1', 'a2'] }], customerNotes: [{ id: 'n1', addressId: 'a2' }], audit: [] });
+  let db = mk(); let r = S.removeAddress(db, user, 'a2', { moveTo: 'a1', today: '2027-01-10' });
+  assert.deepEqual(r, { moved: 1, stopped: 0, visitsMoved: 1, archived: true });
+  assert.equal(db.agreements[0].addressId, 'a1'); assert.equal(db.visits.find((v) => v.id === 'v1').addressId, 'a1');
+  assert.deepEqual(db.routes[0].order, ['a1']); assert.equal(db.customerNotes[0].addressId, 'a1'); assert.equal(db.addresses.find((a) => a.id === 'a2').archived, true);
+  assert.deepEqual(D.customerFlags(db.customers[0], db.addresses, db.agreements), []);
+  db = mk(); db.visits = db.visits.filter((v) => v.id !== 'v0'); r = S.removeAddress(db, user, 'a2', { today: '2027-01-10' });
+  assert.equal(r.stopped, 1); assert.equal(db.agreements.length, 0); assert.equal(db.visits.length, 0); assert.equal(db.addresses.length, 1);
+  assert.throws(() => S.removeAddress(db, user, 'a1', { today: '2027-01-10' }), /mindst én adresse/);
+});

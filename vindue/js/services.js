@@ -465,6 +465,28 @@ export function relinkCarriedNotes(db) {
 }
 
 /** Slet en aftale: fremtidige planlagte besøg fjernes; udførte besøg (historik, provision, fakturaer) bevares. */
+/** Slet en af kundens adresser. Aftaler flyttes til moveTo (med planlagte besøg) eller stoppes.
+ * Har adressen historik (udførte besøg/fakturaer), arkiveres den i stedet for at blive fjernet. */
+export function removeAddress(db, user, addressId, { moveTo = null, today }) {
+  require_(user, 'agreement.edit');
+  const a = db.addresses.find((x) => x.id === addressId); if (!a) throw new Error('Adressen findes ikke');
+  const others = db.addresses.filter((x) => x.customerId === a.customerId && x.id !== a.id && !x.archived);
+  if (!others.length) throw new Error('Kunden skal have mindst én adresse');
+  const to = moveTo ? others.find((x) => x.id === moveTo) || null : null;
+  const open = (v) => v.status === 'planlagt' || v.status === 'udsat';
+  let moved = 0, stopped = 0, visitsMoved = 0;
+  for (const g of db.agreements.filter((x) => x.addressId === a.id)) {
+    if (to) { g.addressId = to.id; moved++; } else { deleteAgreement(db, user, g.id, today); stopped++; }
+  }
+  if (to) for (const v of db.visits) if (v.addressId === a.id && open(v)) { v.addressId = to.id; visitsMoved++; }
+  db.visits = db.visits.filter((v) => !(v.addressId === a.id && open(v) && v.plannedDate >= today));
+  for (const r of db.routes) if (r.order?.includes(a.id)) r.order = to && !r.order.includes(to.id) ? r.order.map((x) => (x === a.id ? to.id : x)) : r.order.filter((x) => x !== a.id);
+  for (const n of db.customerNotes || []) if (n.addressId === a.id) n.addressId = (to || others[0]).id;
+  const archived = db.visits.some((v) => v.addressId === a.id);
+  if (archived) a.archived = true; else db.addresses = db.addresses.filter((x) => x.id !== a.id);
+  audit(db, user.id, 'address.remove', a.id, { street: a.street, moveTo: to?.id || null, moved, stopped, visitsMoved, archived });
+  return { moved, stopped, visitsMoved, archived };
+}
 export function deleteAgreement(db, user, agreementId, todayIso) {
   require_(user, 'agreement.edit');
   const a = db.agreements.find((x) => x.id === agreementId); if (!a) throw new Error('Aftalen findes ikke');

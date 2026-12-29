@@ -167,7 +167,7 @@ export function addrHint(text) { const m = String(text || '').match(STREET_RX); 
 export function nonWindowWords(text) { return String(text || '').toLowerCase().split(/[^a-zæøå0-9]+/).filter((w) => w && (NOT_WINDOW.test(w) || !(FILLER.test(w) || WINDOW_ROOT.test(w)))); }
 /** Hvorfor skal kunden tjekkes? Flere adresser, eller aftaler med andet end vinduesvask. */
 export function customerFlags(c, addresses, agreements) {
-  const out = []; const adrs = addresses.filter((a) => a.customerId === c.id); if (adrs.length > 1) out.push(`${adrs.length} adresser`);
+  const out = []; const adrs = addresses.filter((a) => a.customerId === c.id && !a.archived); if (adrs.length > 1) out.push(`${adrs.length} adresser`);
   for (const g of agreements.filter((a) => a.customerId === c.id && a.active !== false)) { const w = nonWindowWords(g.service); if (w.length) out.push(`"${g.service}"`); }
   return [...new Set(out)];
 }
