@@ -392,17 +392,19 @@ export function applyRouteMoves(db, user, moves, startIso, untilIso, routeAnchor
   const dist = (x, y) => { const a = addrOf(x), b = addrOf(y); if (a?.lat == null || b?.lat == null) return 0; const dx = (a.lng - b.lng) * Math.cos(a.lat * Math.PI / 180), dy = a.lat - b.lat; return Math.hypot(dx, dy); };
   let moved = 0, visits = 0;
   for (const m of moves) {
-    const r = db.routes.find((x) => x.id === m.toRoute); if (!r) continue;
+    const r = m.toRoute ? db.routes.find((x) => x.id === m.toRoute) : null; if (m.toRoute && !r) continue; // fri optimering: kun ny dato, ruten bygges bagefter
     const ags = db.agreements.filter((a) => m.agreementIds.includes(a.id)); if (!ags.length) continue;
     const oldRoute = ags[0].routeId;
     for (const a of ags) {
       const anchor = m.anchors[a.id]; if (!anchor) continue;
-      a.routeId = r.id; a.anchorDate = anchor; a.idPrefix = `${a.id}~${anchor}`;
+      // husk kundens oprindelige dato, så en senere optimering ikke kan flytte kunden længere end vinduet i alt
+      const orig = a.optBase?.at === a.anchorDate ? a.optBase.orig : a.anchorDate; a.optBase = { orig, at: anchor };
+      if (r) a.routeId = r.id; a.anchorDate = anchor; a.idPrefix = `${a.id}~${anchor}`;
       db.visits = db.visits.filter((v) => !(v.agreementId === a.id && v.status === 'planlagt' && !v.manual && v.plannedDate >= startIso));
       const nv = D.generateVisits(a, startIso, untilIso, db.visits.filter((v) => v.agreementId === a.id), db.closedDays); db.visits.push(...nv); visits += nv.length;
-      for (const v of db.visits) if (v.agreementId === a.id && v.manual && v.status === 'planlagt' && v.plannedDate >= startIso) v.routeId = r.id;
+      if (r) for (const v of db.visits) if (v.agreementId === a.id && v.manual && v.status === 'planlagt' && v.plannedDate >= startIso) v.routeId = r.id;
     }
-    if (oldRoute === r.id) { moved++; continue; } // samme rute, ny dato – rækkefølgen er uændret
+    if (!r || oldRoute === r.id) { moved++; continue; } // samme rute, ny dato – rækkefølgen er uændret
     const o = (r.order || []).filter((x) => x !== m.addressId); let at = o.length, best = Infinity;
     for (let i = 0; i <= o.length; i++) { const c = (i ? dist(o[i - 1], m.addressId) : 0) + (i < o.length ? dist(m.addressId, o[i]) : 0) - (i && i < o.length ? dist(o[i - 1], o[i]) : 0); if (c < best) { best = c; at = i; } }
     o.splice(at, 0, m.addressId); r.order = o;

@@ -280,3 +280,40 @@ test('optimering: gennemfør skift uge – næste besøg på rutens anden omgang
   const vs = db.visits.filter((v) => v.agreementId === m.agreementIds[0] && v.status === 'planlagt' && v.plannedDate >= START).map((v) => v.plannedDate).sort();
   assert.equal(vs[0], D.addDays(m.fromDate, m.shift)); assert.equal(D.diffDays(vs[0], vs[1]), 56);
 });
+
+test('fri optimering: ruterne er ligegyldige, vinduet holdes, og maks.-dagen er hård', () => {
+  const db = mkDb(); const P = O.buildProblem(db, { ...opts, mode: 'free', maxDay: 480 });
+  const it = P.items.find((x) => x.key.startsWith('ad0|')); assert.ok(it, 'nøgle uden rute');
+  const shifts = it.cands.map((c) => c.shift);
+  assert.ok(Math.min(...shifts) >= -4 && Math.max(...shifts) <= 10 && shifts.includes(1) && shifts.includes(3), 'enhver hverdag i vinduet – også dage uden rute');
+  assert.ok(it.cands.every((c) => c.routeId === 'A' && !c.phase), 'beholder sin rute-id (nye ruter bygges bagefter) og skifter ikke omgang');
+  const r = O.optimizeAll(db, { ...opts, maxDay: 480, mode: 'free', saMs: 1500 });
+  assert.equal(r.routeMoves.length, 0);
+  for (const m of r.moves) assert.ok(m.shift >= -4 && m.shift <= 10, `flyttet ${m.shift} dage`);
+  const ev = O.evaluate(r.P, r.moves); assert.equal(ev.over, 0, 'ingen dag over maksimum, når der er plads');
+  assert.ok(r.before.over > 0 && ev.drive <= r.before.drive + 30);
+});
+
+test('fri optimering: vinduet gælder fra den oprindelige dato – også efter en tidligere optimering', () => {
+  const db = mkDb(); const a = db.agreements.find((x) => x.id === 'ag0');
+  // flyttet +8 dage af en tidligere optimering → nu højst 2 dage frem og 12 tilbage
+  const m = { agreementIds: ['ag0'], addressId: 'ad0', toRoute: null, anchors: { ag0: '2027-03-09' } };
+  S.applyRouteMoves(db, admin, [m], START, '2027-12-31');
+  assert.equal(a.routeId, 'A', 'uden ny rute beholdes ruten'); assert.equal(a.anchorDate, '2027-03-09');
+  assert.deepEqual(a.optBase, { orig: '2027-03-01', at: '2027-03-09' }); assert.equal(O.movedSoFar(a), 8);
+  const it = O.buildProblem(db, { ...opts, mode: 'free' }).items.find((x) => x.agreementIds.includes('ag0'));
+  const s = it.cands.map((c) => c.shift); assert.ok(Math.max(...s) <= 2 && Math.min(...s) >= -12, `skift ${s}`);
+  assert.ok(it.cands.every((c) => { const tot = D.diffDays('2027-03-01', c.anchors.get('ag0')); return tot >= -4 && tot <= 10; }), 'samlet højst −4/+10 fra den oprindelige dato');
+  // anden flytning bevarer den oprindelige dato; en manuel ændring af datoen nulstiller
+  S.applyRouteMoves(db, admin, [{ ...m, anchors: { ag0: '2027-03-05' } }], START, '2027-12-31');
+  assert.deepEqual(a.optBase, { orig: '2027-03-01', at: '2027-03-05' }); assert.equal(O.movedSoFar(a), 4);
+  a.anchorDate = '2027-03-12'; assert.equal(O.movedSoFar(a), 0);
+});
+
+test('fri optimering: uger uden plads nok får blød grænse (ingen ekstra kørsel for at presse dagene)', () => {
+  const db = mkDb(); for (const a of db.agreements) a.durationMin = 70; S.planAhead(db, '2027-12-31', '2027-01-01');
+  for (const v of db.visits) { const a = db.agreements.find((x) => x.id === v.agreementId); if (a && v.status === 'planlagt') v.durationMin = a.durationMin; }
+  const r = O.optimizeAll(db, { ...opts, maxDay: 60, mode: 'free', saMs: 800 });
+  assert.ok(r.softBlocks.length > 0, 'for lidt plads opdages');
+  const cap = O.capacity(r.P); assert.ok(cap.length && cap.some((b) => b.work > b.cap * 0.5)); assert.ok(cap.every((b) => b.days > 0 && b.cap === b.days * 60));
+});

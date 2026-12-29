@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-29 #105';
+export const VERSION = '2026-12-29 #106';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -1382,8 +1382,12 @@ function ruteOversigt() {
  * Flytter kunder mellem de faste ruter/dage (højst 4 dage tilbage / 10 frem), så dagene bliver ca. 7–8 timer inkl. kørsel.
  * Intet ændres før "Gennemfør". Kræver kontrolleret backup; en fuld kopi gemmes også på enheden til "Fortryd".
  */
-const optState = () => (ui.opt ||= { start: [D.addDays(mondayOf(todayIso()), 7), db.settings.levelStart || ''].sort().pop(), excl: new Set(), ign: new Set(db.routes.filter(S.freeRoute).map((r) => r.id)), minH: 5, maxH: Number(db.settings.maxDayH) || 9, factor: db.settings.driveFactor || 1, backupOk: false, g: {} });
-const optOpts = () => { const o = optState(); return { stopMin: Number(db.settings.stopMin) || 0, start: o.start, startPoint: startPoint(), excludeRouteIds: [...o.excl], ignoreRouteIds: [...o.ign], minDay: o.minH * 60, maxDay: o.maxH * 60, factor: o.factor }; };
+const optState = () => (ui.opt ||= { start: [D.addDays(mondayOf(todayIso()), 7), db.settings.levelStart || ''].sort().pop(), excl: new Set(), ign: new Set(db.routes.filter(S.freeRoute).map((r) => r.id)), minH: 5, maxH: Number(db.settings.maxDayH) || 9, factor: db.settings.driveFactor || 1, backupOk: false, g: {},
+  free: true, back: O.DEFAULTS.windowBack, fwd: O.DEFAULTS.windowFwd });
+const optOpts = () => { const o = optState(); return { stopMin: Number(db.settings.stopMin) || 0, start: o.start, startPoint: startPoint(), excludeRouteIds: [...o.excl], ignoreRouteIds: [...o.ign], minDay: o.minH * 60, maxDay: o.maxH * 60, factor: o.factor,
+  windowBack: o.back, windowFwd: o.fwd, ...(o.free ? { mode: 'free', gap: 20, shortW: 0.3, early: 0.005 } : {}) }; };
+/** Kapacitet pr. 4 uger (cache pr. indstillinger) – viser om maks.-dagen overhovedet kan holdes. */
+function optCapacity(o) { const k = JSON.stringify(optOpts()); if (o._capK !== k) { try { o._cap = O.capacity(O.buildProblem(db, optOpts())); } catch { o._cap = null; } o._capK = k; } return o._cap; }
 function optProblem() { return O.buildProblem(db, optOpts()); }
 /** Kør (fase 2 igen hvis ruteflytninger er fravalgt). */
 /** Beregning i baggrunden (Web Worker) – appen fryser ikke, og beregningen kan få lang tid. */
@@ -1400,7 +1404,7 @@ async function optCompute(o, keepRoutes) {
   const budget = (o.minutes || 1) * 60000 * (keepRoutes ? 0.25 : 1);
   o.t0 = Date.now(); o.tEnd = o.t0 + budget;
   const all = await optWorkerRun({ ...optOpts(), saMs: Math.round(budget * 0.75) }, shifts ? { routeShifts: shifts } : {});
-  o.P = all.P; o.res = { moves: all.moves, before: keepRoutes ? o.res.before : all.before, after: all.after };
+  o.P = all.P; o.res = { moves: all.moves, before: keepRoutes ? o.res.before : all.before, after: all.after, softBlocks: all.softBlocks || [] };
   if (!keepRoutes) { o.routeMoves = all.routeMoves; o.routeOff = new Set(); }
   o._wP = null; o.off = new Set(); o.g = {}; o.evalFor = null;
 }
@@ -1419,19 +1423,29 @@ function optimView() {
   const ev = res ? (o.evalFor === sel.length + '|' + [...(o.off || [])].join() ? o.ev : (o.ev = O.evaluate(o.P, sel), o.evalFor = sel.length + '|' + [...(o.off || [])].join(), o.ev)) : null;
   const tot = (x) => (x ? x.work + x.drive : 0);
   const cls = (m) => (m > o.maxH * 60 ? 'color:var(--bad);font-weight:700' : m && m < o.minH * 60 ? 'color:#b7791f' : '');
-  const runs = (d) => db.routes.filter((r) => D.routeRuns(r, d)).map((r) => r.name).join(', ');
+  const town = (a) => (a?.street?.match(/\d{4}\s+([^,]+)$/) || [])[1] || '';
+  const runs = (d) => { if (!o.free || !res) return db.routes.filter((r) => D.routeRuns(r, d)).map((r) => r.name).join(', ');
+    const cnt = {}; for (const x of O.dayStops(o.P, sel, d)) { const t = town(x.addressId ? addr(x.addressId) : addr(db.visits.find((v) => v.id === x.visitId)?.addressId)); if (t) cnt[t] = (cnt[t] || 0) + 1; }
+    return Object.entries(cnt).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([t, n]) => `${t} ${n}`).join(', '); };
   const kpi = (x) => x ? `Kørsel ${h(x.drive)} · Overtid ${h(x.over)} · ${Object.keys(x.perDate).length} arbejdsdage` : '';
   const dates = res ? [...new Set([...Object.keys(res.before.perDate), ...Object.keys(ev.perDate)])].sort() : [];
   const nOver = (x) => Object.values(x.perDate).filter((d) => tot(d) > o.maxH * 60).length;
   $view.innerHTML = kTabs() + `<div class="card"><div class="row"><h2 class="sp">✨ Optimér alle ruter (forsøg)</h2><button data-act="kview" data-v="ruter">← Faste ruter</button></div>
-    <p class="small mute">Kunder flyttes <b>permanent</b> mellem de faste ruter og deres dage – højst 4 dage tilbage og 10 dage frem fra næste besøg. Kundens interval skal passe med rutens (8 uger passer på en 4-ugers rute). Der beregnes ${O.DEFAULTS.horizonDays / 7} uger frem på <b>normale uger</b> (helligdage og ferie rykker planen bagefter, når besøgene dannes – de får ikke kunderne flyttet permanent), én person, man–fre, kørsel fra og til startadressen. <b>Intet ændres før du trykker "Gennemfør".</b></p>
+    <p class="small mute">${o.free ? `Kunderne lægges <b>permanent</b> på nye dage – ruterne er ligegyldige her (de bygges forfra i trin 4), men hver kunde flyttes højst ${o.back} dage tilbage og ${o.fwd} dage frem fra næste besøg.` : `Kunder flyttes <b>permanent</b> mellem de faste ruter og deres dage – højst ${o.back} dage tilbage og ${o.fwd} dage frem fra næste besøg. Kundens interval skal passe med rutens (8 uger passer på en 4-ugers rute).`} Der beregnes ${O.DEFAULTS.horizonDays / 7} uger frem på <b>normale uger</b> (helligdage og ferie rykker planen bagefter, når besøgene dannes – de får ikke kunderne flyttet permanent), én person, man–fre, kørsel fra og til startadressen. <b>Intet ændres før du trykker "Gennemfør".</b></p>
     ${undo || ui._optOrig ? `<div class="warnbox">${undo ? `↩ Seneste optimering ${fmtTs(undo.at)} kan fortrydes. <button data-act="optUndo">Fortryd seneste</button> ` : ''}${ui._optOrig && ui._optOrig.at !== undo?.at ? `⏮ <button data-act="optOrig">Tilbage til før første optimering (${fmtTs(ui._optOrig.at)})</button> ` : ''}<button class="small" data-act="optUndoForget">Glem</button><br><span class="small">Begge sætter alt tilbage – også det du har ændret bagefter.</span></div>` : ''}
     ${!st?.lat ? '<div class="warnbox">⚠️ Sæt startadressen (med koordinater) under Admin først – ellers kan kørslen ikke beregnes.</div>' : ''}
     <h3>1. Backup</h3>
     <div class="row"><button data-act="backup">⬇ Download backup</button><label class="btn">Kontrollér backup-filen…<input type="file" id="optBk" accept=".json" hidden></label>${o.backupOk ? '<span class="pill ok">✓ Backup kontrolleret – den svarer præcis til data nu</span>' : '<span class="pill warn">Ikke kontrolleret</span>'}</div>
     <h3>2. Indstillinger</h3>
     <div class="row"><label>Første dag der må ændres <input type="date" id="optStart" value="${o.start}"></label><label>Dag mindst <input type="number" id="optMin" value="${o.minH}" step="0.5" min="0" style="width:70px"> t</label><label>højst <input type="number" id="optMax" value="${o.maxH}" step="0.25" style="width:70px"> t (inkl. kørsel)</label></div>
-    <p class="small mute">Dage under minimum (og tomme dage) undgås, så længe der ligger arbejde de næste dage, der kan trækkes frem – tomme dage kommer først, når alt er taget. Jo højere minimum, jo mere kørsel kan det koste. Kunderne må lægges på enhver hverdag i vinduet – også dage uden ruter.</p>
+    <div class="row"><label><input type="checkbox" id="optFree" ${o.free ? 'checked' : ''}> <b>Rutefri</b> – bland ruterne frit (anbefalet; nye ruter bygges bagefter i trin 4)</label>
+      <label>Kunden må flyttes højst <input type="number" id="optBack" value="${o.back}" min="0" max="14" style="width:56px"> dage før og <input type="number" id="optFwd" value="${o.fwd}" min="0" max="21" style="width:56px"> dage efter sit næste besøg</label></div>
+    <div class="small" style="background:var(--soft);border-radius:10px;padding:8px 10px;margin:6px 0"><b>Regler i beregningen:</b> hver kunde flyttes højst ${o.back} dage før / ${o.fwd} dage efter sin oprindelige dato – også samlet, hvis du optimerer flere gange – og rytmen bevares (4-ugers forbliver 4-ugers, 8-ugers bliver i deres omgang) · dagen må højst være <b>${o.maxH} t inkl. kørsel</b>${o.free ? ' (hård grænse, når der er plads – se tabellen)' : ''} · derefter så lidt kørsel som muligt · hellere flere lidt kortere dage end lange dage med tomme dage imellem, og hellere tidligt end sent${o.ign.size ? ` · ${[...o.ign].map((id) => esc(route(id)?.name)).filter(Boolean).join(', ')} tæller ikke med` : ''}. Helligdage og ferie skubber planen bagefter (udjævning til ${o.maxH} t).</div>
+    ${(() => { const cap = optCapacity(o); if (!cap) return ''; const drv = (b) => res ? Object.entries(ev.perDate).filter(([d]) => d >= b.from && d <= b.to).reduce((s2, [, x]) => s2 + x.drive, 0) : null;
+      return `<table class="small"><tr><th>Periode</th><th style="text-align:right">Arbejde</th><th style="text-align:right">Heraf 8+ ugers</th><th style="text-align:right">Plads (${o.maxH} t × dage)</th><th style="text-align:right">Tilbage til kørsel</th>${res ? '<th style="text-align:right">Kørsel i forslaget</th>' : ''}</tr>
+        ${cap.map((b) => { const left = b.cap - b.work; const pd = b.days ? left / b.days : 0; const dv = drv(b); const bad = pd < 60 || (dv != null && dv > left);
+          return `<tr><td>${fmt(b.from)}–${fmt(b.to)}</td><td style="text-align:right">${h(b.work)}</td><td style="text-align:right">${h(b.w8)}</td><td style="text-align:right">${h(b.cap)} (${b.days} d)</td><td style="text-align:right;${bad ? 'color:var(--bad);font-weight:700' : ''}">${h(left)} · ${D.hm(Math.round(Math.max(0, pd)))}/dag</td>${res ? `<td style="text-align:right">${dv != null ? h(dv) : ''}</td>` : ''}</tr>`; }).join('')}</table>
+        <p class="small mute">Rødt = der er ikke plads nok til kørslen inden for ${o.maxH} t/dag i de uger. Så kan dage over ${o.maxH} t ikke undgås ved kun at flytte kunderne inden for vinduet – udjævningen skubber overskuddet til de næste dage i stedet (hele planen rykker, højst 5 hverdage). I de uger gør forslaget ikke kørslen længere for at presse dagene.</p>`; })()}
     <div class="row small">Udføres af en anden (flyttes ikke og tæller ikke med): ${db.routes.map((r) => `<label><input type="checkbox" data-optign="${r.id}" ${o.ign.has(r.id) ? 'checked' : ''}> ${esc(r.name)}</label>`).join(' ')}</div>
     <div class="row small">Flyttes ikke (tiden tæller med): ${db.routes.filter((r) => !o.ign.has(r.id)).map((r) => `<label><input type="checkbox" data-optexcl="${r.id}" ${o.excl.has(r.id) ? 'checked' : ''}> ${esc(r.name)}</label>`).join(' ')}</div>
     <div class="row"><span class="small">Kørsels-skøn: luftlinje × 1,3 ved 50 km/t × <b>${o.factor.toFixed(2)}</b>${o.calib ? ` <span class="mute">(målt mod Google på ${o.calib.n} dage: ${o.calib.txt})</span>` : ''}</span>${hasG ? `<button data-act="optCalib" ${o.busy ? 'disabled' : ''}>📏 Kalibrér mod Google</button>` : '<span class="small mute">(sæt Google-nøgle for at kalibrere)</span>'}</div>
@@ -1439,10 +1453,10 @@ function optimView() {
     <div class="row"><label>Beregningstid <select id="optMin2">${[[0.25, '15 sek.'], [1, '1 min'], [5, '5 min'], [20, '20 min'], [60, '1 time'], [180, '3 timer']].map(([m, t]) => `<option value="${m}" ${(o.minutes || 1) === m ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
       <button class="pri" data-act="optRun" ${o.busy || !st?.lat ? 'disabled' : ''}>${o.busy === 'run' ? 'Beregner …' : res ? '🔄 Beregn igen' : '✨ Beregn forslag'}</button>${o.busy === 'run' ? `<span class="small" id="optTick"></span><button class="small" data-act="optStop">Stop</button>` : ''}${o.busy && o.busy !== 'run' ? `<span class="small mute">${esc(o.busy)}</span>` : ''}</div>
     ${res ? `<div class="grid" style="margin-top:8px"><div class="card"><div class="mute">Nu (${O.DEFAULTS.horizonDays / 7} uger)</div><div>${kpi(res.before)}</div><div class="small mute">${nOver(res.before)} dage over ${o.maxH} t</div></div>
-      <div class="card"><div class="mute">Efter forslaget (${(o.routeMoves || []).filter((m) => !o.routeOff.has(m.key)).length} ruter + ${sel.length} af ${res.moves.length} kunder)</div><div><b>${kpi(ev)}</b></div><div class="small mute">${nOver(ev)} dage over ${o.maxH} t</div></div></div>` : ''}
+      <div class="card"><div class="mute">Efter forslaget (${o.routeMoves?.length ? `${o.routeMoves.filter((m) => !o.routeOff.has(m.key)).length} ruter + ` : ''}${sel.length} af ${res.moves.length} kunder flyttet)</div><div><b>${kpi(ev)}</b></div><div class="small mute">${nOver(ev)} dage over ${o.maxH} t${res.softBlocks?.length ? ` · ikke plads nok i ${res.softBlocks.map((d) => 'ugerne fra ' + fmt(d)).join(', ')} – udjævningen skubber dér` : ''}</div></div></div>` : ''}
   </div>
   ${res ? `<div class="card"><div class="row"><h3 class="sp">Dage</h3>${hasG ? `<button data-act="optGcheck" ${o.busy ? 'disabled' : ''}>🗺 Kontrollér ændrede dage med Google</button>` : ''}</div>
-    <div style="overflow-x:auto"><table><tr><th>Dato</th><th>Ruter</th><th style="text-align:right">Nu</th><th style="text-align:right">Efter</th><th style="text-align:right">Heraf kørsel</th>${hasG ? '<th style="text-align:right">Efter (Google)</th>' : ''}<th style="text-align:right">Stop</th></tr>
+    <div style="overflow-x:auto"><table><tr><th>Dato</th><th>${o.free ? 'Områder (efter)' : 'Ruter'}</th><th style="text-align:right">Nu</th><th style="text-align:right">Efter</th><th style="text-align:right">Heraf kørsel</th>${hasG ? '<th style="text-align:right">Efter (Google)</th>' : ''}<th style="text-align:right">Stop</th></tr>
     ${dates.map((d) => { const b = res.before.perDate[d], a = ev.perDate[d]; const g = o.g[d + '|' + o.evalFor];
       const pd = D.plannedFor(d, db.closedDays); return `<tr><td>${fmt(pd)} ${pd.slice(0, 4)}</td><td class="small">${esc(runs(d))}</td><td style="text-align:right;${cls(tot(b))}">${h(tot(b))}</td><td style="text-align:right;${cls(tot(a))}">${h(tot(a))}</td><td style="text-align:right" class="small">${a ? h(a.drive) : '–'}</td>${hasG ? `<td style="text-align:right;${g != null ? cls((a?.work || 0) + g) : ''}">${g != null ? h((a?.work || 0) + g) : ''}</td>` : ''}<td style="text-align:right">${b?.n || 0} → ${a?.n || 0}</td></tr>`; }).join('')}
     </table></div><p class="small mute">Rød = over ${o.maxH} t, gul = under ${o.minH} t. Tiden er arbejde + kørsel.</p></div>
@@ -1451,7 +1465,7 @@ function optimView() {
     ${o.routeMoves.map((m) => `<tr><td><input type="checkbox" data-optroute="${esc(m.key)}" ${o.routeOff.has(m.key) ? '' : 'checked'} ${o.busy ? 'disabled' : ''}></td><td><b>${esc(route(m.routeId)?.name)}</b></td><td>${fmt(D.plannedFor(m.fromDate, db.closedDays))}</td><td><b>${fmt(D.plannedFor(m.toDate, db.closedDays))}</b></td><td style="text-align:right">${m.shift > 0 ? '+' : ''}${m.shift}</td><td style="text-align:right">${m.n}</td></tr>`).join('')}</table></div>` : ''}
   <div class="card"><div class="row"><h3 class="sp">Enkeltkunder flyttes (${sel.length}/${res.moves.length})</h3><button class="small" data-act="optAll">Alle</button><button class="small" data-act="optNone">Ingen</button></div>
     <div style="overflow-x:auto"><table><tr><th></th><th>Kunde</th><th>Adresse</th><th>Fra</th><th>Til</th><th style="text-align:right">Dage</th></tr>
-    ${res.moves.map((m) => `<tr><td><input type="checkbox" data-optmove="${esc(m.key)}" ${o.off?.has(m.key) ? '' : 'checked'}></td><td>${esc(cust(m.customerId)?.name)}</td><td class="small">${esc(addr(m.addressId)?.street)}</td><td>${esc(route(m.fromRoute)?.name)} ${fmt(D.plannedFor(m.fromDate, db.closedDays))}</td><td><b>${esc(route(m.toRoute)?.name)} ${fmt(D.plannedFor(m.toDate, db.closedDays))}</b>${m.phase ? (() => { const iv = db.agreements.find((a) => a.id === m.agreementIds[0])?.intervalWeeks || 8; return ` <span class="pill warn" title="Kunden lægges på en anden af rutens omgange – derefter normal rytme">⇄ skifter uge: én gang ${Math.round((iv * 7 + m.shift) / 7)} uger efter forrige besøg</span>`; })() : ''}</td><td style="text-align:right">${m.shift > 0 ? '+' : ''}${m.shift}</td></tr>`).join('')}
+    ${res.moves.map((m) => `<tr><td><input type="checkbox" data-optmove="${esc(m.key)}" ${o.off?.has(m.key) ? '' : 'checked'}></td><td>${esc(cust(m.customerId)?.name)}</td><td class="small">${esc(addr(m.addressId)?.street)}</td><td>${o.free ? '' : esc(route(m.fromRoute)?.name) + ' '}${fmt(D.plannedFor(m.fromDate, db.closedDays))}</td><td><b>${o.free ? '' : esc(route(m.toRoute)?.name) + ' '}${fmt(D.plannedFor(m.toDate, db.closedDays))}</b>${m.phase ? (() => { const iv = db.agreements.find((a) => a.id === m.agreementIds[0])?.intervalWeeks || 8; return ` <span class="pill warn" title="Kunden lægges på en anden af rutens omgange – derefter normal rytme">⇄ skifter uge: én gang ${Math.round((iv * 7 + m.shift) / 7)} uger efter forrige besøg</span>`; })() : ''}</td><td style="text-align:right">${m.shift > 0 ? '+' : ''}${m.shift}</td></tr>`).join('')}
     </table></div>
     <div class="row" style="margin-top:10px"><span class="sp small mute">${o.backupOk ? 'Gennemfør flytter de markerede kunder permanent. Kan fortrydes her bagefter, og backup-filen kan altid gendannes.' : 'Kontrollér backup-filen (trin 1) før du kan gennemføre.'}</span><button class="pri" data-act="optApply" ${!o.backupOk || !(sel.length || o.routeMoves?.some((m) => !o.routeOff.has(m.key))) || o.busy ? 'disabled' : ''}>✅ Gennemfør</button></div></div>` : ''}
   ${optWhyCard(o, sel)}
@@ -1462,6 +1476,8 @@ function optimView() {
   const wq = document.getElementById('optWhyQ'); if (wq) wq.oninput = () => { o.whyQ = wq.value; render(); const n = document.getElementById('optWhyQ'); n.focus(); n.setSelectionRange(n.value.length, n.value.length); };
   const ch = (id, fn) => { const el = document.getElementById(id); if (el) el.onchange = () => { fn(el.value); o.res = null; o._wP = null; render(); }; };
   ch('optStart', (v) => { if (v) o.start = v; });
+  ch('optBack', (v) => (o.back = Math.max(0, Math.min(14, Math.round(Number(v) || 0))))); ch('optFwd', (v) => (o.fwd = Math.max(0, Math.min(21, Math.round(Number(v) || 0)))));
+  for (const [id, f] of [['optFree', 'free']]) { const el = document.getElementById(id); if (el) el.onchange = () => { o[f] = el.checked; o.res = null; o._wP = null; render(); }; }
   ch('optMin', (v) => (o.minH = Math.max(0, Number(v) || 0))); const m2 = document.getElementById('optMin2'); if (m2) m2.onchange = () => { o.minutes = Number(m2.value) || 1; };
   clearInterval(ui._optTickT); if (o.busy === 'run') { const tick = () => { const el = document.getElementById('optTick'); if (!el) return clearInterval(ui._optTickT); const left = Math.max(0, Math.round((o.tEnd - Date.now()) / 1000)); el.textContent = `ca. ${left >= 60 ? Math.ceil(left / 60) + ' min' : left + ' sek.'} tilbage – du kan bruge resten af appen imens`; }; tick(); ui._optTickT = setInterval(tick, 1000); } ch('optMax', (v) => (o.maxH = Number(v) || 8));
 }
@@ -2099,7 +2115,7 @@ document.addEventListener('click', async (e) => {
       case 'optApply': { const o = optState(); const sel = o.res.moves.filter((m) => !o.off?.has(m.key));
         if (!o.backupOk) return toast('Kontrollér backup først');
         const fm = O.finalMoves(o.P, sel); const nR = o.routeMoves.filter((m) => !o.routeOff.has(m.key)).length;
-        if (!confirm(`Flyt ${nR} hele ruter og ${sel.length} enkeltkunder permanent (${fm.moves.length} kunder i alt) fra ${fmt(o.start)}?\n\nDet kan fortrydes bagefter med "Fortryd optimering", og backup-filen kan altid gendannes.`)) return;
+        if (!confirm(`${o.free ? `Flyt ${fm.moves.length} kunder til nye dage permanent fra ${fmt(o.start)}? Bagefter bygges nye ruter ud fra kalenderen.` : `Flyt ${nR} hele ruter og ${sel.length} enkeltkunder permanent (${fm.moves.length} kunder i alt) fra ${fmt(o.start)}?`}\n\nDet kan fortrydes bagefter med "Fortryd optimering", og backup-filen kan altid gendannes.`)) return;
         { const snap = { at: new Date().toISOString(), db: JSON.parse(JSON.stringify(db)) }; await KV.set('vindue-optundo', snap); if (!(await KV.get('vindue-optorig'))?.db) await KV.set('vindue-optorig', snap); }
         const until = db.visits.reduce((m, v) => (v.plannedDate > m ? v.plannedDate : m), D.addDays(o.start, 180));
         const r = S.applyRouteMoves(db, ui.user, fm.moves, o.start, until, fm.routeAnchors);
