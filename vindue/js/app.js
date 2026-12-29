@@ -16,7 +16,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-29 #100';
+export const VERSION = '2026-12-29 #101';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -1552,13 +1552,47 @@ function payCard() {
     <table><tr><th>Medarbejder</th><th style="text-align:right">Nye besøg</th><th style="text-align:right">Timer</th><th style="text-align:right">Grundlag</th><th style="text-align:right">Rettelser</th><th style="text-align:right">Provision</th></tr>${empRows(tot, hrs) || '<tr><td colspan="6" class="mute">Intet at afregne 👍</td></tr>'}</table>
     <div class="row" style="margin-top:8px"><span class="sp small mute">Alle udførte besøg, der ikke er afregnet endnu – også dem, der er registreret for sent. Er et afregnet besøg rettet bagefter (pris, ekstra opgave, aflyst), kommer forskellen med som rettelse.</span><button class="pri" data-act="paySettle" ${lines.length ? '' : 'disabled'}>✅ Afregn og hent løngrundlag</button></div>`}
     ${runs.length ? `<details style="margin-top:8px"><summary>Tidligere afregninger (${runs.length})</summary><table><tr><th>Afregnet</th><th>Til og med</th><th>Medarbejdere</th><th style="text-align:right">Provision</th><th></th></tr>
-      ${runs.map((r) => `<tr><td>${fmtTs(r.at)}</td><td>${fmt(r.to)}</td><td class="small">${Object.entries(r.totals).map(([e, x]) => `${esc(emp(e)?.name || e)} ${kr(x.com)}`).join(' · ')}</td><td style="text-align:right">${kr(Math.round(Object.values(r.totals).reduce((a, x) => a + x.com, 0) * 100) / 100)}</td><td><button class="small" data-act="payCsv" data-id="${r.id}">⬇ CSV</button></td></tr>`).join('')}</table></details>` : ''}
+      ${runs.map((r) => `<tr><td>${fmtTs(r.at)}</td><td>${fmt(r.to)}</td><td class="small">${Object.entries(r.totals).map(([e, x]) => `${esc(emp(e)?.name || e)} ${kr(x.com)}`).join(' · ')}</td><td style="text-align:right">${kr(Math.round(Object.values(r.totals).reduce((a, x) => a + x.com, 0) * 100) / 100)}</td><td><button class="small" data-act="payDanlon" data-id="${r.id}">Til Danløn</button> <button class="small" data-act="payCsv" data-id="${r.id}">⬇ CSV</button></td></tr>`).join('')}</table></details>` : ''}
     <p class="small mute">Grundlag${db.settings.commissionInclVat ? ' inkl.' : ' ekskl.'} moms, satser under Admin. Timer = arbejdstid + ekstra tid pr. adresse (uden kørsel). Feriepenge mv. beregnes i lønsystemet.</p></div>`;
+}
+/** Til Danløn: beløbene der tastes ind (én linje pr. medarbejder med provision). */
+function danlonDialog(r) {
+  const all = S.payrollRuns(db); const i = all.findIndex((x) => x.id === r.id); const prev = i >= 0 ? all[i + 1] : all[0];
+  const from = prev && prev.id !== r.id ? D.addDays(prev.to, 1) : db.settings.payrollFrom || '';
+  const n2 = (x) => (Math.round(x * 100) / 100).toFixed(2).replace('.', ',');
+  const rows = Object.entries(r.totals).filter(([, x]) => Math.abs(x.com) >= 0.01).map(([e, x]) => ({ e: emp(e), id: e, x, h: mins(db.visits.filter((v) => r.lines.some((l) => l.e === e && l.kind === 'ny' && l.visitId === v.id))) / 60 }));
+  openDlg(`<h2>Til Danløn</h2><p class="small">Periode: <b>${from ? fmt(from) + ' ' + from.slice(0, 4) : 'start'} – ${fmt(r.to)} ${r.to.slice(0, 4)}</b>. Tast provisionen ind i Danløn for hver medarbejder under lønarten
+      <input id="dlType" value="${esc(db.settings.danlonPayType || 'Provision')}" style="width:140px"> (navnet på lønarten i Danløn). Feriepenge, ATP, pension og skat beregner Danløn.</p>
+    ${rows.length ? `<table><tr><th>Medarbejder</th><th>Danløn-nr.</th><th style="text-align:right">Timer*</th><th style="text-align:right">Provision</th><th></th></tr>${rows.map((x) => `<tr><td>${esc(x.e?.name || x.id)}</td><td>${x.e?.danlonNo ? esc(x.e.danlonNo) : '<span class="small warn-t">mangler (Admin → Detaljer)</span>'}</td><td style="text-align:right">${n2(x.h)}</td><td style="text-align:right"><b>${kr(Math.round(x.x.com * 100) / 100)}</b>${x.x.fix ? `<div class="small mute">heraf rettelser ${kr(x.x.fix)}</div>` : ''}</td><td><button type="button" class="small" data-copy="${n2(x.x.com)}">Kopiér beløb</button></td></tr>`).join('')}</table>` : '<p class="mute">Ingen provision i denne afregning.</p>'}
+    <p class="small mute">* Arbejdstid hos kunderne inkl. ekstra tid pr. adresse, uden kørsel. Ejer/medarbejdere med 0 % vises ikke. Detaljer pr. besøg ligger i CSV-filen.</p>`, null, 'Luk');
+  const body = document.getElementById('dlgBody');
+  body.querySelectorAll('[data-copy]').forEach((b) => (b.onclick = () => navigator.clipboard?.writeText(b.dataset.copy).then(() => { b.textContent = '✓ Kopieret'; }).catch(() => toast(b.dataset.copy))));
+  const t = document.getElementById('dlType'); t.onchange = () => { db.settings.danlonPayType = t.value.trim(); save(); };
+}
+/** Medarbejderkort: kun det appen bruger. CPR, bankkonto, skattekort og pension ligger kun i Danløn. */
+function empDialog(id) {
+  const isNew = !id; const e = isNew ? { role: 'medarbejder', commissionRate: db.settings.commissionRate } : emp(id);
+  const admins = db.employees.filter((x) => !x.inactive && x.role === 'admin').length;
+  openDlg(`<h2>${isNew ? 'Ny medarbejder' : esc(e.name)}</h2>
+    <div class="grid"><label><span>Navn</span><input name="name" required value="${esc(e.name || '')}"></label>
+      <label><span>Rolle</span><select name="role"><option value="medarbejder" ${e.role !== 'admin' ? 'selected' : ''}>Medarbejder</option><option value="admin" ${e.role === 'admin' ? 'selected' : ''}>Ejer/admin</option></select></label>
+      <label><span>Provision %</span><input name="pct" type="number" min="0" max="100" step="0.5" value="${Math.round((e.commissionRate ?? db.settings.commissionRate) * 1000) / 10}"></label>
+      <label><span>Telefon</span><input name="phone" type="tel" value="${esc(e.phone || '')}"></label>
+      <label><span>E-mail</span><input name="email" type="email" value="${esc(e.email || '')}"></label>
+      <label><span>Danløn-medarbejdernr.</span><input name="danlonNo" value="${esc(e.danlonNo || '')}" placeholder="fx 3"></label>
+      <label><span>Ansat fra</span><input name="startDate" type="date" value="${esc(e.startDate || '')}"></label>
+      <label><span>Fratrådt</span><input name="endDate" type="date" value="${esc(e.endDate || '')}"></label></div>
+    <p class="small mute">CPR-nr., bankkonto, skattekort, pension og feriepenge ligger kun i Danløn – ikke i appen. Login: invitationskode under "Fælles database og login".</p>`,
+  (f) => { if (!f.name.trim()) return 'Skriv et navn';
+    if (!isNew && e.role === 'admin' && f.role !== 'admin' && admins === 1) return 'Der skal være mindst én admin';
+    const vals = { name: f.name.trim(), role: f.role, commissionRate: Math.min(100, Math.max(0, Number(f.pct) || 0)) / 100, phone: f.phone.trim(), email: f.email.trim(), danlonNo: f.danlonNo.trim(), startDate: f.startDate || null, endDate: f.endDate || null };
+    if (isNew) db.employees.push({ id: S.uid('e'), ...vals }); else Object.assign(e, vals);
+    S.audit(db, ui.user.id, isNew ? 'employee.add' : 'employee.edit', isNew ? vals.name : e.id, { ...vals }); });
 }
 function runCsv(r) {
   const n2 = (x) => (Math.round(x * 100) / 100).toFixed(2).replace('.', ',');
-  const rows = [['Afregnet', 'Til og med', 'Medarbejder', 'Nye besøg', 'Timer', 'Grundlag', 'Rettelser', 'Provision']];
-  for (const [e, x] of Object.entries(r.totals)) rows.push([r.at.slice(0, 10), r.to, emp(e)?.name || e, x.n, n2(mins(db.visits.filter((v) => r.lines.some((l) => l.e === e && l.kind === 'ny' && l.visitId === v.id))) / 60), n2(x.base), n2(x.fix), n2(x.com)]);
+  const rows = [['Afregnet', 'Til og med', 'Medarbejder', 'Danløn-nr.', 'Nye besøg', 'Timer', 'Grundlag', 'Rettelser', 'Provision']];
+  for (const [e, x] of Object.entries(r.totals)) rows.push([r.at.slice(0, 10), r.to, emp(e)?.name || e, emp(e)?.danlonNo || '', x.n, n2(mins(db.visits.filter((v) => r.lines.some((l) => l.e === e && l.kind === 'ny' && l.visitId === v.id))) / 60), n2(x.base), n2(x.fix), n2(x.com)]);
   const detail = [['Dato', 'Medarbejder', 'Kunde', 'Adresse', 'Ydelse', 'Type', 'Grundlag', 'Andel %', 'Provision']];
   for (const l of [...r.lines].sort((a, b) => (a.date < b.date ? -1 : 1))) { const v = db.visits.find((x) => x.id === l.visitId);
     detail.push([l.date, emp(l.e)?.name || l.e, cust(v?.customerId)?.name, addr(v?.addressId)?.street, v?.service, l.kind === 'ny' ? 'Udført' : 'Rettelse', n2(l.base), n2(l.pct), n2(l.com)]); }
@@ -1845,7 +1879,7 @@ function admin() {
     <table><tr><th>Navn</th><th>Rolle</th><th>Provision %</th><th>Ruter</th><th></th></tr>${db.employees.filter((e) => !e.inactive).map((e) => `<tr><td><input data-ef="name" data-e="${e.id}" value="${esc(e.name)}"></td>
       <td><select data-ef="role" data-e="${e.id}"><option value="admin" ${e.role === 'admin' ? 'selected' : ''}>Ejer/admin</option><option value="medarbejder" ${e.role !== 'admin' ? 'selected' : ''}>Medarbejder</option></select></td>
       <td><input type="number" min="0" max="100" step="0.5" data-ef="commissionRate" data-e="${e.id}" value="${Math.round((e.commissionRate ?? db.settings.commissionRate) * 1000) / 10}" style="width:70px"></td>
-      <td class="small">${db.routes.filter((r) => r.employeeId === e.id).map((r) => esc(r.name)).join(', ') || '–'}</td><td><button class="bad" data-act="empDel" data-id="${e.id}">Fjern</button></td></tr>`).join('')}</table>
+      <td class="small">${db.routes.filter((r) => r.employeeId === e.id).map((r) => esc(r.name)).join(', ') || '–'}</td><td style="white-space:nowrap"><button class="small" data-act="empEdit" data-id="${e.id}">Detaljer</button> <button class="bad" data-act="empDel" data-id="${e.id}">Fjern</button>${e.danlonNo || e.phone ? `<div class="small mute">${[e.danlonNo ? 'Danløn-nr. ' + esc(e.danlonNo) : '', esc(e.phone || '')].filter(Boolean).join(' · ')}</div>` : ''}</td></tr>`).join('')}</table>
     <button data-act="empAdd" style="margin-top:8px">+ Medarbejder</button>
     <p class="small mute">Prototypen har ikke login endnu – brugeren vælges i topbjælken. Medarbejdere ser kun egne ruter og ingen økonomi.</p></div>
   <div class="card"><div class="row"><h2 class="sp">Prisregulering</h2><button data-act="priceAdj">💰 Regulér priser …</button></div><p class="small mute">Hæv eller sænk prisen på alle aftaler, en kundegruppe eller en rute fra en bestemt dato – med forhåndsvisning og SMS til kunderne.</p></div>
@@ -1949,7 +1983,7 @@ document.addEventListener('click', async (e) => {
       case 'payFromSet': { const v = document.getElementById('payFrom').value; if (!v) return toast('Vælg en dato'); db.settings.payrollFrom = v; S.audit(db, ui.user.id, 'payroll.from', v); break; }
       case 'paySettle': { const to = ui.payTo || todayIso(); const n = S.payrollPending(db, to).length;
         if (!confirm(`Afregn provision til og med ${fmt(to)} (${n} linjer)?\n\nBesøgene markeres som afregnet og kommer ikke med igen. Løngrundlaget hentes som CSV.`)) return;
-        const r = S.settlePayroll(db, ui.user, to); runCsv(r); toast('Afregnet – løngrundlag hentet'); break; }
+        const r = S.settlePayroll(db, ui.user, to); runCsv(r); toast('Afregnet – løngrundlag hentet'); render(); return danlonDialog(r); }
       case 'payCsv': { const r = S.payrollRuns(db).find((x) => x.id === id); if (r) runCsv(r); return; }
       case 'odAll': { const t = todayIso(); ui.odSel = new Set(liveLinks().filter((l) => l.status === 'bogført' && l.payment !== 'betalt' && l.dueDate && l.dueDate < t).map((l) => l.id)); break; }
       case 'remindSel': return remindDialog();
@@ -2212,10 +2246,12 @@ document.addEventListener('click', async (e) => {
       case 'dblCancel': { const v = db.visits.find((x) => x.id === id); if (!confirm(`Aflys ${v.service} ${fmt(v.plannedDate)}?`)) return; S.registerVisit(db, ui.user, id, { result: 'aflyst', opId: 'dbl:' + id, note: 'Dobbeltbooking' }); save(); document.getElementById('dlg').close(); render(); return dblDialog(); }
       case 'showIssues': return issuesDialog(id);
       case 'issueDone': { const [bid, k] = b.dataset.k.split(':'); const it = db.imports.find((x) => x.batchId === bid).issues[+k]; it.done = !it.done; save(); b.textContent = it.done ? '✓ Løst' : 'Markér løst'; b.closest('tr').style.opacity = it.done ? .45 : 1; return; }
-      case 'empAdd': db.employees.push({ id: S.uid('e'), name: 'Ny medarbejder', role: 'medarbejder', commissionRate: db.settings.commissionRate }); break;
+      case 'empAdd': return empDialog(null);
+      case 'empEdit': return empDialog(id);
+      case 'payDanlon': { const r = S.payrollRuns(db).find((x) => x.id === id); if (r) danlonDialog(r); return; }
       case 'empDel': { const e = emp(id); if (e.role === 'admin' && db.employees.filter((x) => !x.inactive && x.role === 'admin').length === 1) return toast('Der skal være mindst én admin');
         const rs = db.routes.filter((r) => r.employeeId === id); if (!confirm(`Fjern ${e.name}?${rs.length ? ` ${rs.length} ruter flyttes til dig.` : ''} Historik og provision bevares.`)) return;
-        rs.forEach((r) => (r.employeeId = ui.user.employeeId)); e.inactive = true; S.audit(db, ui.user.id, 'employee.remove', id); break; }
+        rs.forEach((r) => (r.employeeId = ui.user.employeeId)); e.inactive = true; e.endDate ||= todayIso(); S.audit(db, ui.user.id, 'employee.remove', id); break; }
       case 'defEmpAll': { const e = emp(defaultEmp()); const rs = db.routes.filter((r) => !/tagrende/i.test(r.name) && r.employeeId !== e.id); if (!rs.length) return toast('Alle ruter har allerede ' + e.name);
         if (!confirm(`Sæt ${e.name} på ${rs.length} ruter? (Tagrenderens røres ikke.)`)) return; for (const r of rs) r.employeeId = e.id; S.audit(db, ui.user.id, 'route.employeeAll', e.id, { n: rs.length }); toast(`${e.name} er sat på ${rs.length} ruter`); break; }
       case 'addRoute': db.routes.push({ id: S.uid('r'), name: `Ny rute ${db.routes.length + 1}`, employeeId: defaultEmp(), intervalWeeks: 4, anchorDate: D.nextWorkday(todayIso()) }); break;
