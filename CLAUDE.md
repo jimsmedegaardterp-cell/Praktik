@@ -14,7 +14,7 @@
 - Spørgsmål, der kræver Jim, markeres `[JIM]` med 2–3 reelle muligheder, anbefaling og konsekvenser. Afvent svaret for den berørte beslutning; små tekniske valg træffes selv.
 
 ## Merge
-- Claude merger kun med en almindelig PR-merge, når **alle** påkrævede checks (`test`, `gate-policy`, `codex-review`) er grønne på PR'ens aktuelle head-commit. Alt andet – manglende, afbrudt, rødt eller ubekræftet resultat – er blokering.
+- Claude merger kun med en almindelig PR-merge, når **alle** påkrævede checks (`gate/test`, `gate/policy`, `gate/codex-review`) er grønne på PR'ens aktuelle head-commit. Alt andet – manglende, afbrudt, rødt eller ubekræftet resultat – er blokering.
 - **Indtil gaten er verificeret** (docs/merge-gate.md, trin 2), er der ingen automatisk merge. Kun manuel release efter Jims udtrykkelige OK pr. PR.
 - Høj-risiko-ændringer får label `needs-jim` og merges kun med Jims udtrykkelige godkendelse (label `jim-approved`, som kun Jim sætter), selv når alt er grønt. Høj risiko er:
   - databaseskema/migrationer (`vindue/supabase/`),

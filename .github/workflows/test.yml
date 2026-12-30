@@ -1,4 +1,4 @@
-# Påkrævet check "test": alle tests skal være grønne (kører på PR'ens merge-commit).
+# Hurtig feedback og kørsel på main. Den PÅKRÆVEDE teststatus er gate/test fra merge-gate.yml (sat af gate-appen).
 name: test
 on:
   pull_request:

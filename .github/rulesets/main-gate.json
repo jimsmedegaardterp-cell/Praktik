@@ -2,11 +2,22 @@
   "name": "main-gate",
   "target": "branch",
   "enforcement": "active",
-  "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
+  "conditions": {
+    "ref_name": {
+      "include": [
+        "~DEFAULT_BRANCH"
+      ],
+      "exclude": []
+    }
+  },
   "bypass_actors": [],
   "rules": [
-    { "type": "deletion" },
-    { "type": "non_fast_forward" },
+    {
+      "type": "deletion"
+    },
+    {
+      "type": "non_fast_forward"
+    },
     {
       "type": "pull_request",
       "parameters": {
@@ -23,9 +34,18 @@
         "strict_required_status_checks_policy": true,
         "do_not_enforce_on_create": false,
         "required_status_checks": [
-          { "context": "test", "integration_id": 15368 },
-          { "context": "gate-policy", "integration_id": 15368 },
-          { "context": "codex-review", "integration_id": 15368 }
+          {
+            "context": "gate/test",
+            "integration_id": "__GATE_APP_ID__"
+          },
+          {
+            "context": "gate/policy",
+            "integration_id": "__GATE_APP_ID__"
+          },
+          {
+            "context": "gate/codex-review",
+            "integration_id": "__GATE_APP_ID__"
+          }
         ]
       }
     }

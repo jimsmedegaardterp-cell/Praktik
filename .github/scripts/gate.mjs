@@ -58,14 +58,19 @@ export function buildPrompt(tpl, { pr, headSha, baseSha, title, body, labels, fi
 }
 
 // ---------------- CLI ----------------
-async function gh(path, { method = 'GET', body, ok404 = false } = {}) {
-  const res = await fetch(`https://api.github.com${path}`, { method, headers: { authorization: `Bearer ${process.env.GITHUB_TOKEN}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+export const CTX = { test: 'gate/test', policy: 'gate/policy', review: 'gate/codex-review' };
+async function gh(path, { method = 'GET', body, ok404 = false, token = process.env.GITHUB_TOKEN } = {}) {
+  const res = await fetch(`https://api.github.com${path}`, { method, headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
   if (ok404 && res.status === 404) return null;
   if (!res.ok) throw new Error(`${method} ${path}: ${res.status} ${await res.text()}`);
   return res.status === 204 ? null : res.json();
 }
 async function all(path) { const out = []; for (let p = 1; p < 50; p++) { const x = await gh(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${p}`); out.push(...x); if (x.length < 100) break; } return out; }
-const setStatus = (repo, sha, context, s, url) => gh(`/repos/${repo}/statuses/${sha}`, { method: 'POST', body: { state: s.state, context, description: cut(s.description), target_url: url } });
+// Statusser sættes KUN med gate-appens token (rulesettet kræver netop den app som kilde).
+const setStatus = (repo, sha, context, s, url) => { if (!process.env.STATUS_TOKEN) throw new Error('STATUS_TOKEN mangler (gate-appen er ikke sat op)');
+  return gh(`/repos/${repo}/statuses/${sha}`, { method: 'POST', token: process.env.STATUS_TOKEN, body: { state: s.state, context, description: cut(s.description), target_url: url } }); };
+/** Resultatet af tests-jobbet → status. Kun "success" er grøn. */
+export const testsState = (result) => (result === 'success' ? { state: 'success', description: 'Alle tests grønne' } : { state: 'failure', description: `Tests: ${result || 'intet resultat'}` });
 
 async function main(mode) {
   const E = process.env; const repo = E.REPO, pr = E.PR, sha = E.HEAD_SHA;
@@ -75,18 +80,22 @@ async function main(mode) {
     const labels = (await gh(`/repos/${repo}/issues/${pr}/labels`)).map((l) => l.name);
     const events = labels.includes('jim-approved') ? await all(`/repos/${repo}/issues/${pr}/events`) : [];
     const s = policyState({ files, labels, approved: approvalValid(labels, events, E.JIM_LOGIN) });
-    await setStatus(repo, sha, 'gate-policy', s, E.RUN_URL); console.log('gate-policy:', s.state, s.description);
+    await setStatus(repo, sha, CTX.policy, s, E.RUN_URL); console.log(CTX.policy, s.state, s.description);
     if (s.state !== 'success') process.exitCode = 1;
   } else if (mode === 'prompt') {
     const files = readFileSync('pr-files.txt', 'utf8').split('\n').filter(Boolean);
     process.stdout.write(buildPrompt(readFileSync('.github/codex/review-prompt.md', 'utf8'), { pr, headSha: sha, baseSha: E.BASE_SHA, title: E.PR_TITLE, body: E.PR_BODY, labels: JSON.parse(E.PR_LABELS || '[]'), files }));
   } else if (mode === 'verdict') {
-    if (E.DRAFT === 'true') { await setStatus(repo, sha, 'codex-review', { state: 'pending', description: 'Draft – review starter ved "klar til review"' }, E.RUN_URL); return; }
+    let bad = false;
+    if (E.TESTS_RESULT && E.TESTS_RESULT !== 'skipped') { const t = testsState(E.TESTS_RESULT); await setStatus(repo, sha, CTX.test, t, E.RUN_URL); console.log(CTX.test, t.state, t.description); bad = t.state !== 'success'; }
+    if (E.REVIEW_RESULT === 'skipped') { // draft (eller label-hændelse): reviewet er ikke kørt for denne commit
+      if (E.DRAFT === 'true') await setStatus(repo, sha, CTX.review, { state: 'pending', description: 'Draft – review starter ved "klar til review"' }, E.RUN_URL);
+      if (bad) process.exitCode = 1; return; }
     const res = E.REVIEW_RESULT !== 'success' ? { state: 'failure', description: `Codex-kørslen endte som "${E.REVIEW_RESULT}" (fejl/timeout/afbrudt)`, review: null } : parseReview(E.CODEX_OUT, sha);
     if (res.review || E.REVIEW_RESULT !== 'success') await gh(`/repos/${repo}/issues/${pr}/comments`, { method: 'POST', body: { body: formatComment(res, sha, E.RUN_URL) } });
-    await setStatus(repo, sha, 'codex-review', res, E.RUN_URL); console.log('codex-review:', res.state, res.description);
+    await setStatus(repo, sha, CTX.review, res, E.RUN_URL); console.log(CTX.review, res.state, res.description);
     if (E.GITHUB_STEP_SUMMARY) appendFileSync(E.GITHUB_STEP_SUMMARY, formatComment(res, sha, E.RUN_URL));
-    if (res.state !== 'success') process.exitCode = 1;
+    if (res.state !== 'success' || bad) process.exitCode = 1;
   } else throw new Error('ukendt tilstand: ' + mode);
 }
 if (import.meta.url === pathToFileURL(process.argv[1] || '').href) main(process.argv[2]).catch((e) => { console.error(e.message); process.exit(1); });
