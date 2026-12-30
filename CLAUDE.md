@@ -1,8 +1,42 @@
 # Arbejdsregler (Sindal Vinduespolering-appen i vindue/)
 
+## Kommunikation
 - Svar på dansk, kort og præcist.
 - Spørgsmål stilles i chatten som nummererede lister med bogstav-svarmuligheder (1a, 1b, 2a …), så brugeren kan svare frit og tilføje/rette – brug ikke klik-dialogen (AskUserQuestion).
-- Claude merger selv sine PR'er, når tests er grønne – brugeren merger ikke.
-  Undtagelse: kræver PR'en at `vindue/supabase/schema.sql` køres i Supabase, så skal brugeren køre SQL'en FØR merge (medmindre ændringen er bagudkompatibel – skriv det).
-- Brug aldrig service_role/secret-nøgler. Læg aldrig rigtige kundedata/PDF'er i repoet.
+- Jim vil være så hands-off som muligt: inddrag ham kun ved væsentlige beslutninger, alvorlige problemer eller betydelige forbedringer.
+
+## Samarbejde med ChatGPT/Codex (se AGENTS.md og docs/merge-gate.md)
+- Claude udvikler, skriver kode og tester. ChatGPT/Codex er uafhængig kontrollant og skriver ikke app-kode.
+- Arbejd i **draft PR'er**. Markér PR'en "klar til review", når arbejdet er færdigt (så kører Codex-reviewet). Skub samlet – hver push på en klar PR koster et nyt review.
+- PR'ens kommentarfelt er den fælles kanal. GitHub vækker ikke sessionen: hent selv kommentarer, reviewfund og nye issues under arbejdet.
+- Behandl hvert fund: ret og test, eller begrund uenighed i PR'en. Efter en rettelse af P0/P1 skal Codex kontrollere den nye commit.
+- Højst 3 fix-runder på blokerende fund. Er P0/P1 stadig åbne derefter: stop og opsummér til Jim.
+- Spørgsmål, der kræver Jim, markeres `[JIM]` med 2–3 reelle muligheder, anbefaling og konsekvenser. Afvent svaret for den berørte beslutning; små tekniske valg træffes selv.
+
+## Merge
+- Claude merger kun med en almindelig PR-merge, når **alle** påkrævede checks (`test`, `gate-policy`, `codex-review`) er grønne på PR'ens aktuelle head-commit. Alt andet – manglende, afbrudt, rødt eller ubekræftet resultat – er blokering.
+- **Indtil gaten er verificeret** (docs/merge-gate.md, trin 2), er der ingen automatisk merge. Kun manuel release efter Jims udtrykkelige OK pr. PR.
+- Høj-risiko-ændringer får label `needs-jim` og merges kun med Jims udtrykkelige godkendelse (label `jim-approved`, som kun Jim sætter), selv når alt er grønt. Høj risiko er:
+  - databaseskema/migrationer (`vindue/supabase/`),
+  - kundedata,
+  - fakturering/e-conomic og betaling,
+  - credentials/nøgler,
+  - rettigheder/RLS,
+  - CI/workflows/branch-regler/gaten,
+  - CLAUDE.md og AGENTS.md.
+- Kræver PR'en, at `vindue/supabase/schema.sql` køres i Supabase, kører Jim SQL'en FØR merge (medmindre ændringen er bagudkompatibel – skriv det).
+- Claude arbejder på GitHub med Jims konto og dermed admin-rettigheder. Claude må alligevel **aldrig**:
+  - ændre rulesets, branch protection, secrets, environments eller Actions-indstillinger,
+  - sætte `jim-approved`,
+  - poste statusser/checks i hånden,
+  - deaktivere, omgå eller svække checks og tests,
+  - force-pushe, pushe direkte til main eller slette main.
+
+## Sikkerhed og data
+- Brug aldrig service_role/secret-nøgler. Læg aldrig rigtige kundedata/PDF'er i repoet. Test kun med syntetiske data.
+- Hemmeligheder ligger kun i Supabase/GitHub secrets – aldrig i chat, repo, logs, PR'er eller testdata.
+- Bogførte e-conomic-fakturaer kan ikke fortrydes. Fakturering i det rigtige regnskab er slået fra indtil skiftedagen.
+
+## Kode
 - Bump `?v=N` i vindue/index.html og `VERSION` i vindue/js/app.js ved hver ændring.
+- Tests: `node --test vindue/tests/*.mjs .github/scripts/*.test.mjs`

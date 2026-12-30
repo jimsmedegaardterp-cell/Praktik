@@ -1,0 +1,110 @@
+# Merge-gate (docs/merge-gate.md). pull_request_target = workflowet og scripts køres altid fra main,
+# så en PR ikke kan ændre sin egen kontrol. PR'ens kode læses kun (i ./pr) – den køres aldrig her.
+# Resultatet sættes som commit-statusser på PR'ens head-commit: "gate-policy" og "codex-review" (påkrævede checks).
+name: codex-review
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled, unlabeled]
+permissions: {}
+concurrency:
+  group: gate-${{ github.event.pull_request.number }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && 'label' || 'code' }}
+  cancel-in-progress: true
+jobs:
+  policy:
+    name: policy-runner
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write # fjerne jim-approved ved ny commit
+      issues: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (main)
+        with:
+          persist-credentials: false
+      - name: Beskyttede filer
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_ACTION: ${{ github.event.action }}
+          JIM_LOGIN: ${{ vars.JIM_LOGIN || github.repository_owner }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node .github/scripts/gate.mjs policy
+
+  review:
+    name: codex-run
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft &&
+      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'needs-jim')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: codex-review # OPENAI_API_KEY ligger her; miljøet må kun bruges fra main
+    permissions:
+      contents: read
+    outputs:
+      final_message: ${{ steps.codex.outputs.final-message }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (main: regler, prompt, skema)
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (PR'ens kode – kun til læsning)
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Diff og prompt
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          git -C pr diff "$BASE_SHA...$HEAD_SHA" > pr.diff
+          git -C pr diff --name-only "$BASE_SHA...$HEAD_SHA" > pr-files.txt
+          node .github/scripts/gate.mjs prompt > codex-prompt.md
+          wc -l pr.diff pr-files.txt codex-prompt.md
+      - name: Codex (read-only)
+        id: codex
+        uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          prompt-file: codex-prompt.md
+          output-schema-file: .github/codex/review-schema.json
+          permission-profile: ":read-only"
+          safety-strategy: drop-sudo
+
+  verdict:
+    name: verdict-runner
+    needs: review
+    if: >-
+      always() && github.event.pull_request.head.repo.full_name == github.repository &&
+      (needs.review.result != 'skipped' || (github.event.pull_request.draft && github.event.action != 'labeled' && github.event.action != 'unlabeled'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write # kommentar med fundene
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (main)
+        with:
+          persist-credentials: false
+      - name: Afgørelse (deterministisk)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          REVIEW_RESULT: ${{ needs.review.result }}
+          CODEX_OUT: ${{ needs.review.outputs.final_message }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node .github/scripts/gate.mjs verdict

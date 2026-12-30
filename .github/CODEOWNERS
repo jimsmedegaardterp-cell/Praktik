@@ -1,0 +1,8 @@
+# Beskyttede filer (samme liste som PROTECTED i .github/scripts/gate.mjs).
+# Har kun effekt, hvis rulesettet kræver code owner review (model A i docs/merge-gate.md).
+/.github/                  @jimsmedegaardterp-cell
+/AGENTS.md                 @jimsmedegaardterp-cell
+/CLAUDE.md                 @jimsmedegaardterp-cell
+/docs/merge-gate.md        @jimsmedegaardterp-cell
+/vindue/supabase/          @jimsmedegaardterp-cell
+/vindue/js/config.js       @jimsmedegaardterp-cell
