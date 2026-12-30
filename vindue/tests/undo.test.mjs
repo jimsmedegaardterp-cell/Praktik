@@ -43,12 +43,39 @@ test('P1.1: nye besøg på en uberørt aftale og en ny rute bevares (ingen konfl
   assert.deepEqual(r.conflicts, []);
 });
 
-test('P1.1: besøg dannet bagefter ud fra optimeringens rytme (Planlæg mere) dannes igen ud fra den gamle rytme', () => {
-  const db = base(); const orig = clone(db); const a = ag4(db); const o1 = optimize(db, a);
+for (const optUntil of [180, 250]) test(`Planlæg mere efter optimeringen (horisont ${optUntil} → 300 dage): fortryd giver straks den gamle serie til samme horisont – uden ekstra planlægning`, () => {
+  const db = base(); const orig = clone(db); const a = ag4(db); const o1 = optimize(db, a, 7, D.addDays(T, optUntil));
   S.planAhead(db, D.addDays(T, 300), T); // "Planlæg mere" efter optimeringen – nye besøg i optimeringens rytme
+  const lastAfter = db.visits.filter((v) => v.agreementId === a.id).reduce((m, v) => (v.rhythmDate > m ? v.rhythmDate : m), '');
   const r = S.undoOps(db, admin, [o1], T); assert.ok(r.regenerated > 0); assert.deepEqual(r.conflicts, []);
-  S.planAhead(db, D.addDays(T, 300), T); S.planAhead(orig, D.addDays(T, 300), T);
-  assert.deepEqual(openOf(db, a.id), openOf(orig, a.id), 'samme serie, som hvis optimeringen aldrig var sket');
+  const want = clone(orig); S.planAhead(want, D.addDays(lastAfter, 0), T); // den gamle serie frem til den horisont, der fandtes
+  assert.deepEqual(openOf(db, a.id), openOf(want, a.id), 'direkte efter fortryd: fuldt antal, gamle rytmedatoer');
+  assert.deepEqual(db.visits.filter((v) => v.agreementId === a.id).map((v) => v.id).sort(), want.visits.filter((v) => v.agreementId === a.id).map((v) => v.id).sort(), 'og den gamle rækkes id\'er');
+  S.planAhead(db, D.addDays(T, 120)); // appens normale genindlæsning
+  assert.deepEqual(openOf(db, a.id), openOf(want, a.id), 'uændret efter genindlæsning');
+});
+
+test('slettet kunde efter optimeringen: fortryd genindsætter hverken aftale eller besøg (heller ikke uparret kantbesøg)', () => {
+  const db = base(); const a = ag4(db); const o1 = optimize(db, a, 7, D.addDays(T, 120)); // kortere horisont → gamle kantbesøg er uparrede
+  const unpaired = o1.delta.visits.filter((e) => e.del).length - o1.delta.visits.filter((e) => e.add).length; assert.ok(unpaired >= 1, 'der findes uparrede gamle besøg');
+  S.deleteCustomer(db, admin, a.customerId);
+  const r = S.undoOps(db, admin, [o1], T);
+  assert.equal(db.agreements.find((x) => x.id === a.id).active, false); assert.equal(db.customers.find((c) => c.id === a.customerId).deleted, true);
+  assert.equal(db.visits.filter((v) => v.agreementId === a.id && v.status === 'planlagt').length, 0, 'ingen planlagte besøg genopstår');
+  assert.equal(db.agreements.find((x) => x.id === a.id).anchorDate, o1.delta.agreements.find((e) => e.id === a.id).a.anchorDate, 'aftalen er ikke ført tilbage');
+  assert.ok(r.conflicts.some((c) => c.kind === 'aftale' && /slettet|stoppet/.test(c.why)));
+});
+
+test('stoppet aftale eller flyttet adresse efter optimeringen: ikke ført tilbage', () => {
+  for (const change of ['stop', 'adresse']) {
+    const db = base(); const a = ag4(db); const o1 = optimize(db, a);
+    const ag = db.agreements.find((x) => x.id === a.id);
+    if (change === 'stop') { ag.active = false; db.visits = db.visits.filter((v) => v.agreementId !== a.id || v.status !== 'planlagt'); }
+    else db.addresses.find((x) => x.id === a.addressId).customerId = 'andenKunde';
+    const r = S.undoOps(db, admin, [o1], T);
+    assert.ok(!db.visits.some((v) => v.agreementId === a.id && v.status === 'planlagt' && o1.delta.visits.some((e) => e.del?.id === v.id)), change + ': gamle besøg kommer ikke igen');
+    assert.ok(r.conflicts.some((c) => c.kind === 'aftale'), change);
+  }
 });
 
 test('P1.2: fortryd alt bevarer manuel ændring mellem to optimeringer', () => {

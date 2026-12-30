@@ -462,7 +462,16 @@ export function undoDelta(db, delta, todayIso, out = { reverted: 0, restored: 0,
   // 1) aftaler: felt for felt med efter-værdien som forudsætning
   const agBlocked = new Set(); const agPrefix = new Map(); // aftaler hvis rytme ikke kunne føres tilbage → deres besøg røres ikke
   const agById = new Map(db.agreements.map((a) => [a.id, a]));
+  // en nyere sletning/stop er autoritativ: aftaler, hvis kunde er slettet, aftale stoppet/slettet eller adresse væk, føres ikke tilbage,
+  // og deres gamle besøg kommer ikke igen
+  const custById = new Map((db.customers || []).map((c) => [c.id, c])); const addrById = new Map((db.addresses || []).map((a) => [a.id, a]));
+  const gone = (agId) => { const a = agById.get(agId); if (!a || a.active === false) return 'aftalen er stoppet/slettet siden';
+    const c = custById.get(a.customerId); if (!c || c.deleted) return 'kunden er slettet siden';
+    const ad = addrById.get(a.addressId); if (!ad || ad.customerId !== a.customerId) return 'adressen er ændret/slettet siden'; return null; };
+  const agIdsInDelta = new Set([...delta.agreements.map((e) => e.id), ...delta.visits.map((e) => (e.add || e.del)?.agreementId).filter(Boolean)]);
+  for (const id of agIdsInDelta) { const why = gone(id); if (why) { conflict('aftale', id, why); agBlocked.add(id); } }
   for (const e of delta.agreements) {
+    if (agBlocked.has(e.id) && !e.add && !e.del) continue;
     const cur = agById.get(e.id);
     if (e.add) { if (cur && same(cur, e.add)) { db.agreements = db.agreements.filter((x) => x !== cur); out.reverted++; } else if (cur) { conflict('aftale', e.id, 'ændret siden'); agBlocked.add(e.id); } continue; }
     if (e.del) { if (!cur) { db.agreements.push(cp(e.del)); out.reverted++; } continue; }
@@ -520,9 +529,19 @@ export function undoDelta(db, delta, todayIso, out = { reverted: 0, restored: 0,
   for (const v of db.visits) { const pre = agPrefix.get(v.agreementId); if (!pre || drop.has(v.id) || inDelta.has(v.id) || !v.id.startsWith(pre + '#')) continue;
     const a = ags.get(v.agreementId); const gen = new Set(['id', 'agreementId', 'customerId', 'addressId', 'routeId', 'seriesIndex', 'rhythmDate', 'plannedDate', 'status', 'price', 'service', 'durationMin', 'completion', 'history', 'lvl']);
     const pristine = v.status === 'planlagt' && !v.manual && !v.completion && !(v.history || []).length && Object.keys(v).every((k) => gen.has(k)) && v.price === a?.price && v.service === a?.service && v.durationMin === (a?.durationMin ?? 15);
-    if (pristine) { drop.add(v.id); out.regenerated++; } else conflict('besøg', v.id, 'dannet efter optimeringen og ændret siden');
+    if (pristine) { drop.add(v.id); out.removed++; } else conflict('besøg', v.id, 'dannet efter optimeringen og ændret siden');
   }
+  // horisonten, der fandtes for hver aftale (også besøg dannet bagefter), før de fjernes – genskabes nedenfor i den gamle rytme
+  const horizon = new Map(); for (const v of db.visits) if (drop.has(v.id) && v.agreementId && !agBlocked.has(v.agreementId)) { const h = horizon.get(v.agreementId); if (!h || v.rhythmDate > h) horizon.set(v.agreementId, v.rhythmDate); }
   db.visits = db.visits.filter((v) => !drop.has(v.id)).concat(push);
+  // samme undo: aftalens serie dannes i den tilbageførte rytme frem til den horisont, der fandtes (som "Planlæg mere" ville),
+  // så der hverken mangler eller står dobbelte gange efter fortryd eller efter genindlæsning
+  for (const [agId, until] of horizon) {
+    const a = db.agreements.find((x) => x.id === agId); if (!a?.active || !a.intervalWeeks) continue;
+    const mine = db.visits.filter((v) => v.agreementId === agId); const last = mine.reduce((m, v) => (v.rhythmDate && v.rhythmDate > m ? v.rhythmDate : m), '');
+    const from = last ? D.addDays(last, 1) : a.anchorDate; const nv = D.generateVisits(a, from < a.anchorDate ? a.anchorDate : from, until, mine, db.closedDays);
+    db.visits.push(...nv); out.regenerated += nv.length;
+  }
   // 3) ruter: felt for felt; ruter oprettet af operationen fjernes kun, hvis de er urørte og intet bruger dem
   const used = (id) => db.agreements.some((a) => a.routeId === id) || db.visits.some((v) => v.routeId === id);
   const rById = new Map(db.routes.map((r) => [r.id, r]));
