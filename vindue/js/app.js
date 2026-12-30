@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-30 #107';
+export const VERSION = '2026-12-30 #110';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -1402,9 +1402,9 @@ function optWorkerRun(opts, extra) {
 async function optCompute(o, keepRoutes) {
   const shifts = keepRoutes ? Object.fromEntries(o.routeMoves.filter((m) => !o.routeOff.has(m.key)).map((m) => [m.key, m.shift])) : undefined;
   const budget = (o.minutes || 1) * 60000 * (keepRoutes ? 0.25 : 1);
-  o.t0 = Date.now(); o.tEnd = o.t0 + budget;
+  o.t0 = Date.now(); o.tEnd = o.t0 + budget; const fp = S.planFingerprint(db); // forslaget gælder kun for præcis disse data
   const all = await optWorkerRun({ ...optOpts(), saMs: Math.round(budget * 0.75) }, shifts ? { routeShifts: shifts } : {});
-  o.P = all.P; o.res = { moves: all.moves, before: keepRoutes ? o.res.before : all.before, after: all.after };
+  o.P = all.P; o.fp = fp; o.res = { moves: all.moves, before: keepRoutes ? o.res.before : all.before, after: all.after };
   if (!keepRoutes) { o.routeMoves = all.routeMoves; o.routeOff = new Set(); }
   o._wP = null; o.off = new Set(); o.g = {}; o.evalFor = null;
 }
@@ -2114,6 +2114,7 @@ document.addEventListener('click', async (e) => {
         S.audit(db, ui.user.id, 'google.routes', 'optimize', { days: ds.length }); break; }
       case 'optApply': { const o = optState(); const sel = o.res.moves.filter((m) => !o.off?.has(m.key));
         if (!o.backupOk) return toast('Kontrollér backup først');
+        if (o.fp !== S.planFingerprint(db)) return alert('Kalenderen er ændret, siden forslaget blev beregnet (fx synk fra en anden enhed, et udført besøg eller en ny fridag).\n\nBeregn forslaget igen, før det gennemføres.');
         const fm = O.finalMoves(o.P, sel); const nR = o.routeMoves.filter((m) => !o.routeOff.has(m.key)).length;
         const overD = Object.values(O.evaluate(o.P, sel).perDate).filter((x) => x.work + x.drive > o.maxH * 60).length;
         if (overD && !confirm(`OBS: forslaget har ${overD} dage over ${o.maxH} t – der er ikke plads nok inden for reglerne (se kapacitetstabellen). Udjævningen skubber overskuddet frem.\n\nVil du alligevel fortsætte?`)) return;
@@ -2127,11 +2128,11 @@ document.addEventListener('click', async (e) => {
         // kunderne har stadig deres gamle rutenavn på de nye dage → byg ruter, så hver dag bliver én rute
         return rebuildDialog(true); }
       case 'optUndo': { const u = await KV.get('vindue-optundo'); if (!u?.db) return toast('Intet at fortryde');
-        if (!confirm(`Sæt alt tilbage som før optimeringen ${fmtTs(u.at)}?\n\nÆndringer lavet efter optimeringen (fx udførte besøg) går også tabt.`)) return;
-        db = u.db; S.audit(db, ui.user.id, 'routes.optimize.undo', '-', { at: u.at }); await save(); await KV.del('vindue-optundo'); if ((await KV.get('vindue-optorig'))?.at === u.at) await KV.del('vindue-optorig'); location.reload(); return; }
+        if (!confirm(`Sæt planlægningen tilbage som før optimeringen ${fmtTs(u.at)}?\n\nKun ruter, aftalernes datoer og planlagte besøg føres tilbage. Udførte besøg, noter, nye kunder og andre ændringer siden bevares.`)) return;
+        { const r = S.undoPlan(db, u.db, ui.user, todayIso()); S.audit(db, ui.user.id, 'routes.optimize.undo', '-', { at: u.at, restored: r.restored, keptDone: r.keptDone }); } await save(); await KV.del('vindue-optundo'); if ((await KV.get('vindue-optorig'))?.at === u.at) await KV.del('vindue-optorig'); location.reload(); return; }
       case 'optOrig': { const u = await KV.get('vindue-optorig'); if (!u?.db) return toast('Ingen kopi fra før første optimering');
-        if (!confirm(`Sæt alt tilbage som før den FØRSTE optimering ${fmtTs(u.at)}?\n\nAlt ændret siden (også udførte besøg, noter og rettelser) går tabt.`)) return;
-        db = u.db; S.audit(db, ui.user.id, 'routes.optimize.undoAll', '-', { at: u.at }); await save(); await KV.del('vindue-optundo'); await KV.del('vindue-optorig'); location.reload(); return; }
+        if (!confirm(`Sæt planlægningen tilbage som før den FØRSTE optimering ${fmtTs(u.at)}?\n\nKun ruter, aftalernes datoer og planlagte besøg føres tilbage. Udførte besøg, noter, nye kunder og andre ændringer siden bevares.`)) return;
+        { const r = S.undoPlan(db, u.db, ui.user, todayIso()); S.audit(db, ui.user.id, 'routes.optimize.undoAll', '-', { at: u.at, restored: r.restored, keptDone: r.keptDone }); } await save(); await KV.del('vindue-optundo'); await KV.del('vindue-optorig'); location.reload(); return; }
       case 'optUndoForget': if (!confirm('Glem muligheden for at fortryde? (Backup-filen kan stadig gendannes.)')) return; await KV.del('vindue-optundo'); await KV.del('vindue-optorig'); ui._optUndo = null; ui._optOrig = null; break;
       case 'newCustomer': return customerForm();
       case 'fitCustomer': return fitDialog();

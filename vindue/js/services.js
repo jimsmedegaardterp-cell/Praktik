@@ -418,6 +418,63 @@ export function applyRouteMoves(db, user, moves, startIso, untilIso, routeAnchor
   return { moved, visits };
 }
 
+/* --------- Fortryd optimering/rutebygning uden at miste nyere data (plan-delta) ---------
+ * Kun planlægningen føres tilbage til kopien fra før: aftalers rute og dato, ruterne og de besøg, der stadig er planlagte.
+ * Alt der er sket siden bevares: udførte/betalte/udsatte/aflyste besøg, nye kunder, aftaler og manuelle besøg, noter,
+ * fakturaer og indstillinger. Et planlagt besøg fra kopien genskabes ikke, hvis samme aftale allerede har et besøg med en
+ * anden status end planlagt (udført, betalt, udsat, aflyst …) inden for et halvt interval – den gang er håndteret –
+ * eller hvis aftalen er slettet/stoppet siden.
+ */
+const AG_PLAN = ['routeId', 'anchorDate', 'optBase', 'idPrefix'];
+const ROUTE_PLAN = ['name', 'intervalWeeks', 'anchorDate', 'anchorUnknown', 'order', 'employeeId'];
+const VISIT_PLAN = ['plannedDate', 'routeId', 'rhythmDate', 'lvl'];
+const cp = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+const setFields = (to, from, keys) => { for (const k of keys) { if (from[k] === undefined) delete to[k]; else to[k] = cp(from[k]); } };
+export function undoPlan(db, snap, user, todayIso) {
+  require_(user, 'agreement.edit');
+  const out = { agreements: 0, routes: 0, restored: 0, dropped: 0, keptDone: 0, skipped: [] };
+  const sAg = new Map(snap.agreements.map((a) => [a.id, a])); const sR = new Map(snap.routes.map((r) => [r.id, r]));
+  for (const a of db.agreements) { const s = sAg.get(a.id); if (s) { setFields(a, s, AG_PLAN); out.agreements++; } }
+  for (const r of db.routes) { const s = sR.get(r.id); if (s) { setFields(r, s, ROUTE_PLAN); out.routes++; } }
+  const ags = new Map(db.agreements.map((a) => [a.id, a])); const sV = new Map(snap.visits.map((v) => [v.id, v]));
+  const open = (v) => v.status === 'planlagt';
+  const visits = [];
+  for (const v of db.visits) {
+    const s = sV.get(v.id);
+    if (!open(v)) { visits.push(v); if (s && open(s)) out.keptDone++; continue; } // fakta bevares altid
+    if (s) { if (open(s)) setFields(v, s, VISIT_PLAN); visits.push(v); continue; } // fandtes før: tilbage til den gamle plan (øvrige rettelser bevares)
+    if (!v.manual && sAg.has(v.agreementId)) { out.dropped++; continue; } // dannet af optimeringen/omplanlægningen → erstattes af kopiens besøg
+    visits.push(v); // nyt manuelt besøg eller ny aftale siden kopien
+  }
+  const have = new Set(visits.map((v) => v.id));
+  for (const s of snap.visits) {
+    if (!open(s) || have.has(s.id) || s.plannedDate < todayIso) continue;
+    const a = ags.get(s.agreementId); if (s.agreementId && (!a || a.active === false)) continue;
+    const half = Math.max(1, Math.round(((a?.intervalWeeks || 0) * 7) / 2));
+    const done = visits.find((v) => v.agreementId === s.agreementId && !open(v) && Math.abs(D.diffDays(v.plannedDate, s.plannedDate)) <= half);
+    if (done) { out.skipped.push({ visitId: s.id, date: s.plannedDate, doneId: done.id }); continue; }
+    visits.push(cp(s)); have.add(s.id); out.restored++;
+  }
+  db.visits = visits;
+  // ruter, som aftalerne peger på igen, men som er slettet siden → genskabes; ruter oprettet siden, som intet bruger → fjernes
+  for (const a of db.agreements) if (a.routeId && !db.routes.some((r) => r.id === a.routeId) && sR.has(a.routeId)) db.routes.push(cp(sR.get(a.routeId)));
+  db.routes = db.routes.filter((r) => sR.has(r.id) || db.agreements.some((a) => a.routeId === r.id) || db.visits.some((v) => v.routeId === r.id));
+  for (const [d, p] of Object.entries(snap.dayPlans || {})) if (d >= todayIso && !db.dayPlans?.[d]) (db.dayPlans ||= {})[d] = cp(p);
+  audit(db, user.id, 'routes.optimize.undoPlan', '-', { ...out, skipped: out.skipped.length });
+  return out;
+}
+
+/** Fingeraftryk af det, en optimering bygger på. Ændrer det sig mellem beregning og Gennemfør (synk fra en anden enhed,
+ *  et udført besøg, en ny lukkedag …), er forslaget beregnet på forældede data og må ikke gennemføres. */
+export function planFingerprint(db) {
+  const by = (xs) => xs.sort((a, b) => (String(a[0]) < String(b[0]) ? -1 : 1));
+  return fnv(JSON.stringify([
+    by(db.agreements.map((a) => [a.id, a.active, a.routeId, a.anchorDate, a.intervalWeeks, a.durationMin, a.addressId, a.seasonMonths, a.optBase])),
+    by(db.visits.filter((v) => v.status === 'planlagt' || v.status === 'udsat').map((v) => [v.id, v.status, v.plannedDate, v.routeId, v.durationMin, v.manual, v.addressId])),
+    by(db.routes.map((r) => [r.id, r.anchorDate, r.intervalWeeks])), by(db.addresses.map((a) => [a.id, a.lat, a.lng])), [...(db.closedDays || [])].sort(),
+  ]));
+}
+
 /**
  * Hent kunderne igen fra SkvizBiz: alt om kunder ryddes (kunder, adresser, aftaler, ruter, besøg, noter, SMS-log, fakturaer, dagsplaner),
  * men opsætningen bevares (medarbejdere og logins, indstillinger, e-conomic, Google, startadresse, skabeloner, lukkedage, auditlog).
