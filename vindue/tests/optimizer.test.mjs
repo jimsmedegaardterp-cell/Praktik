@@ -370,3 +370,17 @@ test('audit: to halve dage i samme område bliver til én fuld dag (og flytninge
   assert.equal(used(r.before), 2); assert.equal(used(O.evaluate(r.P, r.moves)), 1, 'to dage á ca. 4½ t → én dag');
   assert.ok(r.moves.every((m) => m.toRoute === null && m.shift >= -4 && m.shift <= 10));
 });
+
+test('fri optimering: intern tilstand = frisk genopbygning (arbejde og stop pr. dag) efter LNS', async () => {
+  const { gen } = await import('../bench/gen.mjs');
+  const db = gen({ scale: 0.3 });
+  for (const seed of [1, 2]) {
+    const r = O.optimizeAll(db, { mode: 'free', start: '2027-01-06', startPoint: { lat: 57.4705, lng: 10.2005 }, ignoreRouteIds: ['RT'], maxDay: 540, factor: 1, timeMs: 500, saMs: 1500, seed });
+    const ev = O.evaluate(r.P, r.moves);
+    for (const d of new Set([...Object.keys(ev.perDate), ...Object.keys(r.after.perDate)])) {
+      const a = r.after.perDate[d] || { work: 0, n: 0 }, b = ev.perDate[d] || { work: 0, n: 0 };
+      assert.deepEqual([a.work, a.n], [b.work, b.n], `${d} (seed ${seed})`);
+    }
+    assert.equal(ev.over, 0, 'ingen dage over maks. på testdata');
+  }
+});

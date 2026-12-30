@@ -305,7 +305,7 @@ export function runOptimizer(P, { seed = 1, now = () => Date.now() } = {}) {
       // hver på sin bedste dag i vinduet. Eller flyt en hel dag til en anden dato. Midlertidigt dårligere løsninger accepteres (annealing).
       const inPool = new Set(pool.map((x) => x.key));
       const near = new Map(pool.map((a) => [a.key, pool.filter((b) => b !== a).map((b) => [S.dist(a.pt, b.pt), b]).sort((x, y) => x[0] - y[0]).slice(0, 30).map((x) => x[1])]));
-      let udC = null, udN = 0; const usedDates = () => { if (udC && udN++ < 25) return udC; udN = 0; udC = []; for (const [d, dy] of S.days) if (dy.tour.some((x) => inPool.has(x.item))) udC.push(d); return udC; };
+      const usedDates = () => { const out = []; for (const [d, dy] of S.days) if (dy.tour.some((x) => inPool.has(x.item))) out.push(d); return out; }; // ingen cache: en forældet liste gav målbart dårligere planer (vindue/bench/regress.mjs)
       const itemsOn = (d) => [...new Set((S.days.get(d)?.tour || []).map((x) => x.item).filter((k) => inPool.has(k)))].map((k) => byKey.get(k));
       const occOf = (it, c) => (c ? c.occ : it.cur);
       const insertBest = (it, forced, ban) => { let best = null, bc = Infinity, bs = Infinity;
