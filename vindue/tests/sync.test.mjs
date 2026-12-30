@@ -197,7 +197,7 @@ test('sletning slår ikke en ændring fra en anden enhed; to forskellige færdig
   assert.equal(r1.take, 'server');
   const done = (by) => ({ id: 'v', status: 'udfoert', completion: { by, at: '2026-11-03' }, history: [] });
   const r2 = SY.resolveConflict({ kind: 'visit', id: 'v', data: done('e2') }, { kind: 'visit', id: 'v', data: done('e3'), deleted: false });
-  assert.equal(r2.take, 'server'); assert.match(r2.note, /to forskellige færdigmeldinger/);
+  assert.equal(r2.take, 'server'); assert.match(r2.note, /to forskellige registreringer/);
   const r3 = SY.resolveConflict({ kind: 'visit', id: 'v', data: { id: 'v', status: 'planlagt', plannedDate: 'x', history: [{ at: '2', action: 'flyttet' }] } }, { kind: 'visit', id: 'v', data: { id: 'v', status: 'planlagt', plannedDate: 'y', history: [{ at: '1', action: 'husk' }] } });
   assert.equal(r3.take, 'local'); assert.deepEqual(r3.data.history.map((h) => h.action), ['husk', 'flyttet'], 'historik flettes');
 });
@@ -221,13 +221,68 @@ test('ny post med et id, der allerede findes (to enheder opretter samme kladde) 
   const c = bS.s.conflicts.find((x) => x.kind === 'vdraft'); assert.ok(c); assert.equal(c.server.by, 'A');
 });
 
-test('medarbejder skriver til et besøg, der ikke længere er på egne ruter → afvist (RLS) og afstemt bagefter (som før)', async () => {
-  const { pc, pcS, ph, phS } = await twoDevices();
+test('adgang reelt mistet (ruten flyttet til en anden) med usynket færdigmelding → ikke kasseret uset: gemt fuldt i loggen, fjernet fra enheden', async () => {
+  const { pc, pcS, ph, phS, server } = await twoDevices();
   const v = ph.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt');
   pc.routes.find((r) => r.id === 'r1').employeeId = 'e3'; await pcS.sync(pc); // admin flytter ruten til en anden
   complete(ph, v.id);
-  await assert.rejects(phS.sync(ph), /row-level security/);
-  await phS.sync(ph); assert.ok(!ph.visits.some((x) => x.id === v.id), 'besøget er fjernet lokalt ved afstemningen');
+  await phS.sync(ph); await phS.sync(ph);
+  assert.ok(!ph.visits.some((x) => x.id === v.id), 'besøget er fjernet fra telefonen');
+  const c = phS.s.conflicts.find((x) => x.id === v.id); assert.ok(c, 'konflikten er logget'); assert.equal(c.local.status, 'udfoert'); assert.ok(c.local.completion, 'med hele færdigmeldingen');
+  assert.equal(Object.values(server.store.rows).find((r) => r.kind === 'visit' && r.id === v.id).data.status, 'planlagt', 'serveren er uændret (admin afgør)');
+});
+
+test('netværksfejl før skrivning → næste (fulde) synk bevarer og skriver den usynkede færdigmelding', async () => {
+  const { pc, pcS, ph, phS, server } = await twoDevices();
+  const v = ph.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt'); complete(ph, v.id);
+  const real = phS.b.pushCas.bind(phS.b); let fail = true; phS.b.pushCas = async (o, rows) => { if (fail) { fail = false; throw new Error('netværk'); } return real(o, rows); };
+  await assert.rejects(phS.sync(ph), /netværk/);
+  await phS.sync(ph); // fuld afstemning først (efter fejl), derefter skrivning
+  assert.equal(ph.visits.find((x) => x.id === v.id)?.status, 'udfoert', 'telefonen har stadig færdigmeldingen');
+  assert.equal(Object.values(server.store.rows).find((r) => r.kind === 'visit' && r.id === v.id).data.status, 'udfoert', 'og serveren har den');
+  await pcS.sync(pc); assert.equal(pc.visits.find((x) => x.id === v.id).status, 'udfoert');
+});
+
+test('medarbejder-enhed fra før denne version (ingen versioner) med usynket færdigmelding → bevaret og skrevet', async () => {
+  const { server, org, ph, phS } = await twoDevices();
+  const v = ph.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt'); complete(ph, v.id);
+  const st = JSON.parse(JSON.stringify(phS.s)); delete st.ver; delete st.conflicts;
+  const up = new SY.SyncEngine({ backend: server.as('medarbejder', 'e2'), state: st, role: 'medarbejder' }); await up.sync(ph);
+  assert.equal(ph.visits.find((x) => x.id === v.id)?.status, 'udfoert');
+  assert.equal(Object.values(server.store.rows).find((r) => r.kind === 'visit' && r.id === v.id).data.status, 'udfoert'); void org;
+});
+
+for (const [other, order] of [['udsat', 'medarbejder sidst'], ['udsat', 'medarbejder først'], ['aflyst', 'medarbejder sidst'], ['aflyst', 'medarbejder først']]) test(`faktisk udførelse vinder over "${other}" (${order}); registreringen bevares overalt`, async () => {
+  const { pc, pcS, ph, phS, server } = await twoDevices();
+  const v = ph.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt');
+  complete(ph, v.id);
+  if (other === 'udsat') S.registerVisit(pc, adm, v.id, { result: 'udsat', opId: 'a1', note: 'regn' }); else Object.assign(pc.visits.find((x) => x.id === v.id), { status: 'aflyst' });
+  if (order === 'medarbejder sidst') { await pcS.sync(pc); await phS.sync(ph); await pcS.sync(pc); } else { await phS.sync(ph); await pcS.sync(pc); await phS.sync(ph); }
+  for (const [n, d] of [['admin', pc], ['telefon', ph], ['server', { visits: [Object.values(server.store.rows).find((r) => r.kind === 'visit' && r.id === v.id).data] }]]) {
+    const x = d.visits.find((y) => y.id === v.id); assert.equal(x.status, 'udfoert', n); assert.ok(x.completion?.by, n + ': færdigmeldingen (grundlag for faktura/provision) er bevaret');
+    if (other === 'udsat') assert.ok(x.history.some((h) => h.action === 'udsat'), n + ': udsættelsen står i historikken');
+  }
+});
+
+test('to forskellige registreringer (udført mod delvis) → den første beholdes, den anden gemmes fuldt', async () => {
+  const { pc, pcS, ph, phS } = await twoDevices();
+  const v = ph.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt');
+  S.registerVisit(pc, adm, v.id, { result: 'delvis', opId: 'a1' }); await pcS.sync(pc);
+  complete(ph, v.id); await phS.sync(ph);
+  assert.equal(ph.visits.find((x) => x.id === v.id).status, 'delvis');
+  const c = phS.s.conflicts.find((x) => x.id === v.id); assert.equal(c.local.status, 'udfoert'); assert.ok(c.local.completion);
+});
+
+test('adgangsliste: medarbejder skriver med serverens aktuelle adgang – admins ændring rulles ikke tilbage ved konflikt/genforsøg', async () => {
+  const { pc, pcS, ph, phS, server } = await twoDevices();
+  const v = ph.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt');
+  // e2 har en fordeling på besøget → beholder adgangen, når admin flytter ruten til e3 (data uændret, adgang ændret)
+  pc.visits.find((x) => x.id === v.id).split = [{ employeeId: 'e2', pct: 100 }]; await pcS.sync(pc); await phS.sync(ph);
+  pc.routes.find((r) => r.id === 'r1').employeeId = 'e3'; await pcS.sync(pc);
+  const row = () => Object.values(server.store.rows).find((r) => r.kind === 'visit' && r.id === v.id);
+  assert.deepEqual(row().emps, ['e2', 'e3'], 'admin har givet e3 adgang');
+  complete(ph, v.id); await phS.sync(ph);
+  assert.equal(row().data.status, 'udfoert'); assert.ok(row().emps.includes('e3'), 'e3 har stadig adgang efter medarbejderens skrivning');
 });
 
 test('opgradering (ingen kendte versioner endnu) med usynkede lokale ændringer → hentningen overskriver dem ikke; konflikt flettes', async () => {

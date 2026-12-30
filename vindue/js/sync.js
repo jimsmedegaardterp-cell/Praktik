@@ -1,8 +1,8 @@
 // Synkronisering mellem appens lokale data (db) og den fælles database (records-tabellen).
 // Appen virker lokalt (også offline); ændringer skubbes op, og andres ændringer hentes ned.
 // Konflikt: hver skrivning er betinget af den version (updated_at), enheden sidst så (compare-and-swap). Er posten ændret på
-// serveren imens, flettes den efter faste regler (fx: en endelig status på et besøg overskrives aldrig af planlægning), og
-// konflikten logges (state.conflicts + auditlog i appen). Intet overskrives uset.
+// serveren imens, flettes den efter faste regler (fx: en faktisk udførelse overskrives aldrig af planlægning eller udsættelse),
+// og konflikten logges med begge versioner (state.conflicts på enheden; appen skriver dem også i auditloggen på serveren).
 
 // Samlinger der er lister med id
 const LISTS = { customers: 'customer', addresses: 'address', agreements: 'agreement', routes: 'route', employees: 'employee', visits: 'visit',
@@ -93,10 +93,14 @@ const rhash = (data, emps) => hash(data) + '|' + (emps == null ? '*' : emps.join
 
 /* ---------------- Konflikter: fletteregler ----------------
  * local = { kind, id, data, deleted } (enhedens ændring), server = rækken som den står nu.
- * Besøg: en endelig status (udført, delvis, forgæves, udsat, aflyst) slår planlægning og sletning – fra begge sider. To forskellige
- * færdigmeldinger: serverens (første) beholdes, enhedens gemmes i konfliktloggen. Historik flettes. Ellers vinder enhedens ændring.
- * Alle typer: en sletning slår ikke en ændring fra en anden enhed (posten beholdes).
+ * Besøg rangordnes: udført/delvis (faktisk udførelse, grundlag for faktura og provision) > forgæves > aflyst > udsat > planlagt >
+ * slettet. Den højeste vinder uanset rækkefølge – fx vinder en udførelse over en udsættelse eller aflysning, og en registrering
+ * over planlægning og sletning. Samme rang (to forskellige registreringer): serverens (den første) beholdes, den anden logges.
+ * Historik flettes altid. Alle typer: en sletning slår ikke en ændring fra en anden enhed (posten beholdes).
+ * Den tabende version gemmes fuldt i konfliktloggen (og af appen i auditloggen på serveren).
  */
+const RANK = { planlagt: 0, udsat: 1, aflyst: 2, forgaeves: 3, delvis: 4, udfoert: 4 };
+const rank = (v) => (v ? RANK[v.status] ?? 0 : -1);
 const isFinal = (v) => !!v && v.status !== 'planlagt';
 const mergeHistory = (a = [], b = []) => { const seen = new Set(); const out = []; for (const h of [...a, ...b]) { const k = canon(h); if (!seen.has(k)) { seen.add(k); out.push(h); } }
   return out.sort((x, y) => (String(x.at) < String(y.at) ? -1 : String(x.at) > String(y.at) ? 1 : 0)); };
@@ -104,12 +108,15 @@ export function resolveConflict(local, server) {
   const L = local.deleted ? null : local.data; const Sv = !server || server.deleted ? null : server.data;
   if (!Sv && !L) return { take: 'server', note: 'slettet begge steder' };
   if (local.kind === 'visit') {
-    if (isFinal(Sv) && isFinal(L)) return canon(Sv.completion) === canon(L.completion) && Sv.status === L.status
-      ? { take: 'local', data: { ...L, history: mergeHistory(Sv.history, L.history) }, deleted: false, note: 'samme færdigmelding' }
-      : { take: 'server', note: 'to forskellige færdigmeldinger – den første er beholdt, den anden ligger i konfliktloggen' };
-    if (isFinal(Sv)) return { take: 'server', note: L ? 'besøget er færdigmeldt – planlægningen er ikke skrevet' : 'besøget er færdigmeldt – ikke slettet' };
-    if (isFinal(L)) return { take: 'local', data: { ...L, history: mergeHistory(Sv?.history, L.history) }, deleted: false, note: Sv ? 'færdigmeldingen vinder over planlægningen' : 'færdigmeldt besøg genskabt (var slettet/omplanlagt)' };
-    if (Sv && L) return { take: 'local', data: { ...L, history: mergeHistory(Sv.history, L.history) }, deleted: false, note: 'begge planlagt – enhedens plan vinder' };
+    const rl = rank(L), rs = rank(Sv);
+    const withHist = (win, other) => ({ ...win, history: mergeHistory(other?.history, win.history) });
+    if (rl === rs && rl >= 2) return canon(Sv.completion) === canon(L.completion) && Sv.status === L.status
+      ? { take: 'local', data: withHist(L, Sv), deleted: false, note: 'samme registrering' }
+      : { take: 'server', note: 'to forskellige registreringer – den første er beholdt, den anden er gemt i loggen' };
+    if (rs > rl) { const d = withHist(Sv, L); const note = !L ? 'besøget er registreret – ikke slettet' : `"${Sv.status}" vinder over "${L.status}"`;
+      return canon(d.history) === canon(Sv.history || []) ? { take: 'server', note } : { take: 'merge', data: d, deleted: false, note: note + ' (historik flettet)' }; }
+    if (rl > rs) return { take: 'local', data: withHist(L, Sv), deleted: false, note: !Sv ? 'registreret besøg genskabt (var slettet/omplanlagt)' : `"${L.status}" vinder over "${Sv.status}"` };
+    return { take: 'local', data: withHist(L, Sv), deleted: false, note: `begge "${L.status}" – enhedens ændring vinder` };
   }
   if (!L) return { take: 'server', note: 'ændret på en anden enhed – ikke slettet' };
   return { take: 'local', data: L, deleted: false, note: Sv ? 'ændret begge steder – enhedens ændring vinder' : 'slettet på en anden enhed – genskabt' };
@@ -195,17 +202,21 @@ export class SyncEngine {
           const x = res[j]; const k = key(r);
           if (x.ok) { if (r.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = r._h; this.s.ver[k] = x.updated_at; pushed++; return; }
           if (!x.server) {
-            // usynlig for denne bruger (adgang ændret) → som før: afvist, afstem ved næste synk. Admin: rækken findes ikke → indsæt.
-            if (this.role !== 'admin') throw new Error('new row violates row-level security policy');
-            delete this.s.ver[k]; retry.push({ ...r, ver: null }); return;
+            if (this.role === 'admin') { delete this.s.ver[k]; retry.push({ ...r, ver: null }); return; } // rækken findes ikke → indsæt
+            // medarbejder: posten ses ikke længere (adgang ændret af admin). Ændringen kasseres ikke uset: den gemmes fuldt i
+            // konfliktloggen (appen lægger den i auditloggen, som admin ser), og posten fjernes fra enheden.
+            this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: 'server', note: 'adgangen er ændret – den usynkede ændring er gemt i loggen', local: r.deleted ? null : r.data, server: null });
+            applyRecords(db, [{ kind: r.kind, id: r.id, deleted: true }]); delete this.s.hashes[k]; delete this.s.ver[k]; return;
           }
           const sv = x.server;
+          // adgangen styres af admin: en medarbejder skriver altid med serverens aktuelle adgangsliste (aldrig en forældet lokal)
+          const emps = this.role === 'admin' ? r.emps ?? null : sv.emps ?? null;
           // svaret på en tidligere skrivning gik tabt: serveren har allerede præcis enhedens version → ingen konflikt
-          if (!!sv.deleted === !!r.deleted && (r.deleted || hash(sv.data) === hash(r.data)) && canon(sv.emps ?? null) === canon(r.emps ?? null)) {
-            if (r.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = r._h; this.s.ver[k] = sv.updated_at; pushed++; return; }
+          if (!!sv.deleted === !!r.deleted && (r.deleted || hash(sv.data) === hash(r.data)) && (this.role !== 'admin' || canon(sv.emps ?? null) === canon(r.emps ?? null))) {
+            if (r.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = rhash(sv.data, sv.emps ?? null); this.s.ver[k] = sv.updated_at; pushed++; return; }
           // serverens data er uændret siden enheden sidst så posten (kun versionen/adgangen er ny) → skriv igen uden konflikt
           const base = this.s.hashes[k]?.split('|')[0];
-          if (base && !sv.deleted && hash(sv.data) === base) { retry.push({ ...r, ver: sv.updated_at }); return; }
+          if (base && !sv.deleted && hash(sv.data) === base) { retry.push({ ...r, emps, _h: r.deleted ? r._h : rhash(r.data, emps), ver: sv.updated_at }); return; }
           const m = resolveConflict(r, sv);
           this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: m.take, note: m.note, local: r.deleted ? null : r.data, server: sv.deleted ? null : sv.data });
           if (m.take === 'server') {
@@ -215,7 +226,7 @@ export class SyncEngine {
             return;
           }
           applyRecords(db, [{ kind: r.kind, id: r.id, data: m.data, deleted: m.deleted }]);
-          retry.push({ ...r, data: m.data, deleted: m.deleted, _h: rhash(m.data, r.emps ?? null), ver: sv.updated_at });
+          retry.push({ ...r, data: m.data, deleted: m.deleted, emps, _h: rhash(m.data, emps), ver: sv.updated_at });
         });
       }
       queue = retry;
@@ -239,9 +250,10 @@ export class SyncEngine {
     // indstillinger flettes med lokale felter → kun "ny" hvis fletningen faktisk ændrer noget
     const incoming = rows.filter((r) => (r.deleted ? local.has(key(r)) : r.kind === 'settings' ? settingsAfter(r.data) !== local.get(key(r)) : local.get(key(r)) !== hash(r.data)));
     if (full && this.role !== 'admin') {
-      // afstemning: alt lokalt som serveren ikke (længere) viser denne medarbejder, fjernes
-      const there = new Set(rows.map(key));
-      for (const k of local.keys()) if (!there.has(k) && !k.startsWith('settings/')) { const [kind, ...rest] = k.split('/'); incoming.push({ kind, id: rest.join('/'), deleted: true }); delete this.s.hashes[k]; }
+      // afstemning: alt lokalt som serveren ikke (længere) viser denne medarbejder, fjernes – men usynkede ændringer og nye poster
+      // (pending) bliver: de skrives bagefter; ses en post reelt ikke længere, gemmes ændringen i loggen ved skrivningen (pushCas)
+      const there = new Set(rows0.map(key));
+      for (const k of local.keys()) if (!there.has(k) && !pend.has(k) && !k.startsWith('settings/')) { const [kind, ...rest] = k.split('/'); incoming.push({ kind, id: rest.join('/'), deleted: true }); delete this.s.hashes[k]; }
       this.reconciled = true;
     }
     // færdigmeldte besøg fra en ældre rytme, som enheden ikke havde (slettet ved optimering): deres afløser i den nye rytme fjernes
