@@ -49,7 +49,16 @@ GitHub vurderer påkrævede checks på commit-SHA'en, så to PR'er med samme hea
 - **Rest-risiko (accepteret):**
   - En ny commit giver et nyt review. En kosmetisk commit uden reel rettelse kan i princippet slippe igennem. Alle blokerende fund står i PR-tråden, hvor ChatGPT ser dem og kan sætte `needs-jim`. Grænsen på 3 runder er en procesregel.
   - `needs-jim` følger PR'en, ikke indholdet. Lukker en udvikler PR'en og genopretter ændringen i en ny commit i en ny PR, skal labelen sættes igen. Det kan kun ske bevidst og ses i historikken. **Reel håndhævelse af høj risiko ligger i de beskyttede filer** (GitHubs code owner-regel), som gælder enhver PR.
+  - Skal fakturalogikken også håndhæves teknisk, er den enkleste vej at flytte den fra `services.js` til en egen beskyttet fil (fx `billing.js`). Så kræver GitHub selv Jims review. Det er en senere, separat ændring.
   - Fra Jims tilbagekaldelse til policy-kørslen er færdig, går der sekunder til minutter. For beskyttede filer håndhæver GitHub straks.
+
+### Fail-closed ved fejl og afbrydelse
+- **Start-jobbet** (`gate-start`) sætter `gate/test` og `gate/codex-review` til `pending` på head-SHA'en, før tests og review kører. Et gammelt grønt resultat på samme commit (fx ved omkørsel eller "klar til review" igen) er derfor væk, før et nyt review kan finde noget.
+- **Afgørelsen skrives først.** Verdict-jobbet sætter `gate/codex-review` (også rød) før kommentaren og opsummeringen. Fejler kommentaren, giver det kun en advarsel i kørslen, ikke et manglende resultat.
+- **Status-skrivning** prøves op til 3 gange ved netværks- og serverfejl. Lykkes det ikke, fejler kørslen, og `pending` bliver stående.
+- **Fejler eller afbrydes noget** efter start-jobbet (review, timeout, annullering, API-fejl), står statusserne som `pending` eller rød, aldrig som et gammelt grønt.
+- **Fejler selve start-jobbet**, kører hverken tests eller review. Så findes der intet nyt resultat, der kunne gå tabt. En ny commit har ingen statusser og kan ikke merges.
+- **Tilbage står:** når status-skrivningen af et blokerende fund fejler alle 3 gange, er fundet ikke klæbende. Statussen er `pending`, og kørslen er rød i Actions, så en ny kørsel er nødvendig og synlig.
 
 ### Hvorfor statusserne ikke kan forfalskes
 - **Gate-appen** er en lille GitHub App, som Jim ejer, med kun "Commit statuses: write". Rulesettet kræver, at de tre statusser kommer fra netop den.

@@ -89,3 +89,32 @@ test('gate: blokerende fund er klæbende pr. commit – kun statusser fra gate-a
   assert.equal(stickyBlocked([st(app, block.description, 'success')], app), false);
   assert.equal(stickyBlocked([st('x', block.description)], ''), true, 'uden app-login: fail-closed');
 });
+
+test('gate: afgørelsen skrives før kommentaren – en fejlende kommentar kan ikke efterlade grønt (review P1.6)', async () => {
+  const { main } = await import('./gate.mjs');
+  const APP = 'sindal-merge-gate[bot]'; const posts = [];
+  const statuses = ['gate/test', 'gate/policy', 'gate/codex-review'].map((context) => ({ context, state: 'success', description: 'tidligere grøn', creator: { login: APP } }));
+  const fetch0 = globalThis.fetch; const keep = {};
+  globalThis.fetch = async (url, o = {}) => {
+    const u = new URL(url); const path = u.pathname;
+    if (o.method === 'POST' && path.endsWith('/comments')) { posts.push('kommentar'); return { ok: false, status: 422, text: async () => 'Validation Failed' }; }
+    if (o.method === 'POST' && path.includes('/statuses/')) { const b = JSON.parse(o.body); posts.push(`${b.context}:${b.state}`); statuses.unshift({ ...b, creator: { login: APP } }); return { ok: true, status: 201, json: async () => ({}) }; }
+    if (path === `/repos/o/r/commits/${SHA}/statuses`) return { ok: true, status: 200, json: async () => (u.searchParams.get('page') === '1' ? statuses : []) };
+    throw new Error('uventet kald ' + path);
+  };
+  const env = { REPO: 'o/r', PR: '7', HEAD_SHA: SHA, STATUS_TOKEN: 'x', GITHUB_TOKEN: 'y', APP_LOGIN: APP, RUN_URL: 'u', DRAFT: 'false', TESTS_RESULT: 'success', REVIEW_RESULT: 'success', CODEX_OUT: rv({ verdict: 'block', findings: [f('P1')] }) };
+  for (const k of Object.keys(env)) { keep[k] = process.env[k]; process.env[k] = env[k]; }
+  const log0 = console.log; console.log = () => {};
+  try {
+    await main('start');
+    assert.deepEqual(posts.splice(0), ['gate/test:pending', 'gate/codex-review:pending'], 'start-jobbet ophæver gamle grønne resultater på samme commit');
+    await main('verdict');
+    assert.deepEqual(posts.splice(0), ['gate/test:success', 'gate/codex-review:failure', 'kommentar'], 'rød status skrives før kommentaren, som fejler (422)');
+    assert.equal(process.exitCode, 1);
+    process.env.CODEX_OUT = rv(); await main('verdict');
+    assert.ok(posts.includes('gate/codex-review:failure') && !posts.includes('gate/codex-review:success'), 'omkørsel med et "pass" på samme commit giver stadig rødt');
+  } finally {
+    globalThis.fetch = fetch0; console.log = log0; process.exitCode = 0;
+    for (const k of Object.keys(env)) { if (keep[k] === undefined) delete process.env[k]; else process.env[k] = keep[k]; }
+  }
+});
