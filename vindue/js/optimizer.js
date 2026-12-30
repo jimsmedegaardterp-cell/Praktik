@@ -24,22 +24,12 @@ export const DEFAULTS = { horizonDays: 112, phase: 'off', phaseCost: 15, windowB
 const legMin = (a, b, f) => { const k = km(a, b); return k == null ? 0 : (k * 1.3) / 50 * 60 * f; };
 /** Strafpoint for en dags samlede minutter (0 = fridag, ingen straf). */
 export function dayPenalty(T, o = DEFAULTS) {
-  if (T <= 0) return o.emptyDay ?? 0; // tom hverdag: hellere flere, lidt kortere dage end tomme dage ved siden af fulde
+  if (T <= 0) return o.emptyDay ?? 0; // tom hverdag
   const over = Math.max(0, T - o.maxDay), under = Math.max(0, o.minDay - T);
-  return over * (o.overW ?? 10) + over * over * (o.overQ ?? 0.2) + under * (o.underW ?? 0.02); // over målet straffes hårdt; korte dage næsten ikke (kørslen hjem tæller i forvejen)
+  return (o.dayFix ?? 0) + over * (o.overW ?? 10) + over * over * (o.overQ ?? 0.2) + under * (o.underW ?? 0.02); // over målet straffes hårdt; korte dage næsten ikke (kørslen hjem tæller i forvejen)
 }
 /** Dagens samlede straf: kørsel betales særskilt; her længde + "tidlighed" (arbejde senere i perioden koster lidt, så alt rykker frem mod startdatoen). */
-const dayCost = (dy, work, drive, o) => dayPenalty(work + drive, dy.soft && o.softO ? o.softO : o) + (o.early ?? 0) * work * dy.idx;
-/** Uger uden plads nok (arbejde + nuværende kørsel > dage × maks.) kan ikke holdes under maksimum ved at flytte inden for vinduet.
- *  Dér gælder maksimum ikke som hård grænse (det koster bare kørsel) – udjævningen skubber i stedet overskuddet frem bagefter. */
-function markSoft(S, P) {
-  const o = P.opts; if (!o.capSoft) return []; o.softO = { ...o, overW: 0, overQ: 0.002 }; const bl = new Map();
-  for (const [d, dy] of S.days) { if (d < P.start || d > P.end) continue; const b = Math.floor(D.diffDays(P.start, d) / 28); const x = bl.get(b) || { load: 0, n: 0, days: [] };
-    x.load += dy.work + dy.drive * 0.95; x.days.push(dy); bl.set(b, x); }
-  for (const b of bl.keys()) bl.get(b).n = P.dates.filter((d) => Math.floor(D.diffDays(P.start, d) / 28) === b).length;
-  const soft = []; for (const [b, x] of bl) if (x.load > x.n * o.maxDay) { for (const dy of x.days) dy.soft = true; soft.push(D.addDays(P.start, b * 28)); }
-  return soft;
-}
+const dayCost = (dy, work, drive, o) => (dy.tail ? (work + drive > 0 ? Math.max(0, work + drive - o.maxDay) * (o.overW ?? 10) : 0) : dayPenalty(work + drive, o)) + (o.early ?? 0) * work * dy.idx;
 /** Hvor mange dage kunden allerede er flyttet af tidligere optimeringer (a.optBase = { orig, at }); 0 hvis aftalens dato er ændret siden. */
 export function movedSoFar(a) {
   const b = a.optBase; if (!b?.orig || b.at !== a.anchorDate || !a.intervalWeeks) return 0;
@@ -63,7 +53,9 @@ function occN(a, anchor, n, end, slack, wrap = (p) => p) {
  */
 export function buildProblem(db, opts = {}) {
   const o = { ...DEFAULTS, ...opts }; const free = o.mode === 'free'; const start = o.start; const H = Math.max(28, Math.round(o.horizonDays / 28) * 28); const end = D.addDays(start, H - 1); const closed = db.closedDays || [];
-  const wrap = (p) => { while (p > end) p = D.addDays(p, -H); return p; }; // ring: efter slutningen → starten (H er hele uger, så ugedagen bevares)
+  // ring: efter slutningen → starten (H er hele uger, så ugedagen bevares). Fri tilstand: lineær (som den rigtige kalender) – besøg efter
+  // slutningen lander på "hale-dage", der kun tæller kørsel/overtid; ellers ville ringen fylde de første dage med besøg, der i virkeligheden kommer efter perioden.
+  const wrap = free && o.linear !== false ? (p) => p : (p) => { while (p > end) p = D.addDays(p, -H); return p; };
   const ign = new Set(o.ignoreRouteIds || []); const excl = new Set([...(o.excludeRouteIds || []), ...ign]);
   const addrById = new Map(db.addresses.map((a) => [a.id, a]));
   const pts = [o.startPoint?.lat != null ? o.startPoint : null]; const ptIdx = new Map();
@@ -98,7 +90,8 @@ export function buildProblem(db, opts = {}) {
   const items = [];
   for (const [key, ags] of groups) {
     const pt = ptOf(ags[0].addressId); const from = routeById.get(ags[0].routeId); const addressId = ags[0].addressId;
-    const mk = (date, a) => ({ date, min: (a.durationMin ?? 15) + (o.stopMin || 0), pt, addressId });
+    const mk = (date, a) => ({ date, min: (a.durationMin ?? 15) + (free ? 0 : (o.stopMin || 0)), pt, addressId });
+    const merge = (occ) => { if (!free) return occ; const m = new Map(); for (const c of occ) { const x = m.get(c.date); if (x) x.min += c.min; else m.set(c.date, { ...c, min: c.min + (o.stopMin || 0) }); } return [...m.values()]; };
     // reference = kundens næste planlagte besøg (ellers næste rytmedato)
     const d0 = new Map(ags.map((a) => { const v = firstPlanned(a);
       return [a.id, v ? rd(v) : wkday(nextRhythm(a, start))]; }));
@@ -107,18 +100,18 @@ export function buildProblem(db, opts = {}) {
     // antal besøg i perioden (normale uger, i sæson) – samme antal for alle muligheder
     const nOf = new Map(ags.map((a) => { let n = 0; for (let r = d0.get(a.id); r <= end; r = D.addDays(r, a.intervalWeeks * 7)) if (D.inSeason(a, r)) n++; return [a.id, n]; }));
     const occFor = (a, anchor, slack = o.windowFwd) => occN(a, anchor, nOf.get(a.id), end, slack, wrap);
-    const cur = ags.flatMap((a) => (occFor(a, D.addDays(d0.get(a.id), sh)) || occN(a, D.addDays(d0.get(a.id), sh), nOf.get(a.id), end, 400, wrap) || []).map((d) => mk(d, a)));
+    const cur = merge(ags.flatMap((a) => (occFor(a, D.addDays(d0.get(a.id), sh)) || occN(a, D.addDays(d0.get(a.id), sh), nOf.get(a.id), end, 400, wrap) || []).map((d) => mk(d, a))));
     const cands = []; const why = [];
     if (pt < 0) { items.push({ key, agreementIds: ags.map((a) => a.id), addressId, customerId: ags[0].customerId, routeId: ags[0].routeId, rcls, pt, ref, d0, nOf, curShift: sh, cur, cands, why, whyAll: 'adressen mangler koordinater (Admin → Manglende koordinater)' }); continue; }
     if (o.mode === 'free') { // fri: enhver hverdag i vinduet – ruterne er ligegyldige (nye ruter bygges bagefter ud fra kalenderen)
-      const rid = ags[0].routeId || null;
+      const rid = null; // kun ny dato – rutetilknytningen røres ikke (nye ruter bygges bagefter ud fra kalenderen)
       // vinduet gælder fra kundens OPRINDELIGE dato: er kunden allerede flyttet af en tidligere optimering, tæller det med
       const lo = -o.windowBack - Math.min(...ags.map(movedSoFar)), hi = o.windowFwd - Math.max(...ags.map(movedSoFar));
       for (let s = lo; s <= hi; s++) {
         if (!s) continue; const anchors = new Map(ags.map((a) => [a.id, D.addDays(d0.get(a.id), s)]));
         if ([...anchors.values()].some((d) => d < start || isOff(d))) continue;
         const os = ags.map((a) => occFor(a, anchors.get(a.id), Math.max(o.windowFwd, hi))); if (os.some((x) => !x)) continue;
-        cands.push({ routeId: rid, shift: s, anchors, occ: ags.flatMap((a, i) => os[i].map((date) => mk(date, a))) });
+        cands.push({ routeId: rid, shift: s, anchors, occ: merge(ags.flatMap((a, i) => os[i].map((date) => mk(date, a)))) });
       }
       // 8-ugers kunder bliver i deres omgang (ingen 'skift uge' i fri tilstand – vinduet gælder for alle)
     } else for (const r of routes) {
@@ -181,7 +174,7 @@ function makeState(P) {
   const dist = (i, j) => (i < 0 || j < 0 || (i === 0 && !P.pts[0]) || (j === 0 && !P.pts[0]) ? 0 : M[i * n + j]);
   const idx = new Map(P.dates.map((d, i) => [d, i])); const ix = (d) => idx.get(d) ?? Math.round(D.diffDays(P.start, d) * 5 / 7);
   const days = new Map(P.dates.map((d) => [d, { tour: [], work: 0, drive: 0, idx: ix(d) }]));
-  const day = (d) => { if (!days.has(d)) days.set(d, { tour: [], work: 0, drive: 0, idx: ix(d) }); return days.get(d); };
+  const day = (d) => { if (!days.has(d)) days.set(d, { tour: [], work: 0, drive: 0, idx: ix(d), tail: d > P.end }); return days.get(d); };
   // "huller": en tom hverdag med fulde dage lige efter (inden for gapDays hverdage) koster o.gap
   const list = [...P.dates].sort(); const pos = new Map(list.map((d, i) => [d, i])); const o = P.opts; const K = o.gapDays ?? 5; const minD = o.minDay ?? 300;
   const Tof = (d, ov) => (ov && ov.has(d) ? ov.get(d) : (days.get(d) ? days.get(d).work + days.get(d).drive : 0));
@@ -223,7 +216,7 @@ export function runOptimizer(P, { seed = 1, now = () => Date.now() } = {}) {
   const choice = new Map(); // item.key → kandidat (ingen = bliver)
   for (const it of P.items) for (const c of it.cur) { const dy = S.day(c.date); dy.tour.push({ pt: c.pt, min: c.min, item: it.key }); dy.work += c.min; }
   for (const dy of S.days.values()) reorder(S, dy);
-  const before = summary(S, o); const softBlocks = markSoft(S, P);
+  const before = summary(S, o);
   let rnd = seed >>> 0 || 1; const rand = () => ((rnd = (rnd * 1664525 + 1013904223) >>> 0) / 4294967296);
   /** Fjern alle stop for nøglerne (husk positioner, så genindsættelse giver præcis samme ture). */
   const removeKeys = (keys) => { const removed = []; let delta = 0;
@@ -301,6 +294,50 @@ export function runOptimizer(P, { seed = 1, now = () => Date.now() } = {}) {
       for (const it of P.items) for (const c of (ch.get(it.key)?.occ || it.cur)) { const dy = S.day(c.date); dy.tour.push({ pt: c.pt, min: c.min, item: it.key }); dy.work += c.min; }
       for (const dy of S.days.values()) reorder(S, dy); choice.clear(); for (const [k, v] of ch) choice.set(k, v); };
     const pool = P.items.filter((it) => it.cands.length);
+    if (o.lns && pool.length) {
+      // LNS ("ødelæg og genopbyg"): fjern en hel dag, en geografisk klynge eller den dyreste omvej (med naboer) og sæt kunderne ind igen,
+      // hver på sin bedste dag i vinduet. Eller flyt en hel dag til en anden dato. Midlertidigt dårligere løsninger accepteres (annealing).
+      const inPool = new Set(pool.map((x) => x.key));
+      const near = new Map(pool.map((a) => [a.key, pool.filter((b) => b !== a).map((b) => [S.dist(a.pt, b.pt), b]).sort((x, y) => x[0] - y[0]).slice(0, 30).map((x) => x[1])]));
+      const usedDates = () => { const out = []; for (const [d, dy] of S.days) if (dy.tour.some((x) => inPool.has(x.item))) out.push(d); return out; };
+      const itemsOn = (d) => [...new Set((S.days.get(d)?.tour || []).map((x) => x.item).filter((k) => inPool.has(k)))].map((k) => byKey.get(k));
+      const occOf = (it, c) => (c ? c.occ : it.cur);
+      const insertBest = (it, forced, ban) => { let best = null, bc = Infinity, bs = Infinity;
+        const all = forced !== undefined ? [forced] : [null, ...it.cands];
+        const ok = ban ? all.filter((c) => !occOf(it, c).some((x) => ban.has(x.date))) : all; // luk dag: helst ikke tilbage på den lukkede dato
+        for (const c of ok.length ? ok : all) { const v = costOf(occOf(it, c)) + extra(it, c); const vs = v + (rand() < 0.08 ? rand() * 6 : 0); if (vs < bs) { bs = vs; bc = v; best = c; } }
+        place(it.key, occOf(it, best)); if (best) choice.set(it.key, best); else choice.delete(it.key); return bc; };
+      const pick = (a) => a[Math.floor(rand() * a.length)];
+      const ruin = () => { const r = rand(); const ds = usedDates(); if (!ds.length) return null;
+        if (r < 0.25) { let d = pick(ds); for (let k = 0; k < 2; k++) { const d2 = pick(ds); if (total(S.days.get(d2)) < total(S.days.get(d))) d = d2; } // luk en kort dag (den korteste af tre)
+          const its = itemsOn(d); if (rand() < 0.5) return { its, ban: new Set([d]) };
+          const d3 = ds.filter((x) => x !== d && Math.abs(D.diffDays(d, x)) <= 7 && total(S.days.get(x)) < o.maxDay * 0.8); // ompak to korte dage i nærheden
+          return { its: d3.length ? [...its, ...itemsOn(pick(d3))] : its, ban: rand() < 0.5 ? new Set([d]) : null }; }
+        if (r < 0.55) { const a = pick(pool); return { its: [a, ...near.get(a.key).slice(0, 3 + Math.floor(rand() * 20))] }; } // klynge
+        if (r < 0.72) { let bk = null, bg = -1; // dyreste omvej (udligger) blandt seks tilfældige dage
+          for (let k = 0; k < 6; k++) { const t = S.days.get(pick(ds)).tour; for (let i = 0; i < t.length; i++) { if (!inPool.has(t[i].item)) continue; const g = removeGain(S, t, i) / Math.sqrt(1 + t[i].min / 30); if (g > bg) { bg = g; bk = t[i].item; } } }
+          if (!bk) return null; const a = byKey.get(bk); return { its: [a, ...near.get(a.key).slice(0, 1 + Math.floor(rand() * 8))] }; }
+        // hel dag flyttes: alle kunder på dagen får samme forskydning – helst over på en nærliggende dag med plads (to halve dage → én)
+        const d = pick(ds); const T0d = total(S.days.get(d));
+        const room = ds.filter((x) => x !== d && Math.abs(D.diffDays(d, x)) <= 10 && total(S.days.get(x)) + T0d * 0.8 <= o.maxDay + 20);
+        const delta = room.length && rand() < 0.6 ? D.diffDays(d, pick(room)) : (rand() < 0.65 ? -1 : 1) * (1 + Math.floor(rand() * 5));
+        const its = itemsOn(d); const forced = new Map();
+        for (const it of its) { const cs = (choice.get(it.key)?.shift ?? 0) + delta; const c = cs === 0 ? null : it.cands.find((k) => k.shift === cs); if (c !== undefined) forced.set(it.key, c); }
+        return { its, forced }; };
+      let obj = exact(), best = obj, bestCh = new Map(choice); const t1 = now(); const T0 = o.lnsT0 ?? 8; let tRe = now();
+      while (now() - t1 < o.saMs) {
+        const T = T0 * Math.pow(0.02, (now() - t1) / o.saMs);
+        const R = ruin(); if (!R || !R.its.length) continue;
+        const its = [...new Set(R.its)]; const keys = new Set(its.map((x) => x.key)); const old = new Map(its.map((x) => [x.key, choice.get(x.key) || null]));
+        const { removed, delta } = removeKeys(keys); let d = delta; for (const x of its) { d -= extra(x, old.get(x.key)); choice.delete(x.key); }
+        const order = its.map((x) => [R.forced?.has(x.key) ? -1 : rand(), x]).sort((a, b) => a[0] - b[0]).map((y) => y[1]);
+        for (const x of order) d += insertBest(x, R.forced?.has(x.key) ? R.forced.get(x.key) : undefined, R.ban);
+        if (d < -1e-9 || rand() < Math.exp(-d / T)) { obj += d; if (obj < best - 1e-6) { best = obj; bestCh = new Map(choice); } }
+        else { removeKeys(keys); restore(removed); for (const [k, c] of old) { if (c) choice.set(k, c); else choice.delete(k); } }
+        if (now() - tRe > 1500) { tRe = now(); for (const dy of S.days.values()) reorder(S, dy); obj = exact(); if (obj < best - 1e-6) { best = obj; bestCh = new Map(choice); } }
+      }
+      rebuild(bestCh); greedy(o.timeMs);
+    } else {
     let obj = exact(), best = obj, bestCh = new Map(choice); const t1 = now(); const T0 = o.saT0 ?? 15; let iter = 0;
     // overRamp: overtid er først billig og bliver gradvist hård (første del af tiden) – så søgningen kan finde kort kørsel og derefter rette dagene ind under maksimum
     const W = o.overW ?? 10, Q = o.overQ ?? 0.2, ramp = o.overRamp ? o.saMs * o.overRamp : 0; let ramping = ramp > 0;
@@ -326,12 +363,13 @@ export function runOptimizer(P, { seed = 1, now = () => Date.now() } = {}) {
     }
     if (ramp) { setW(1); if (ramping) bestCh = new Map(choice); } // tiden løb ud under optrapningen: tag den nuværende og lad greedy rette op
     rebuild(bestCh); greedy(o.timeMs);
+    }
   }
   const after = summary(S, o);
   const moves = P.items.filter((it) => choice.has(it.key)).map((it) => { const c = choice.get(it.key);
     return { key: it.key, isRoute: !!it.isRoute, n: it.n, phase: !!c.phase, agreementIds: it.agreementIds, addressId: it.addressId, customerId: it.customerId, fromRoute: it.routeId, toRoute: c.routeId, shift: c.shift,
       anchors: c.anchors ? Object.fromEntries(c.anchors) : null, fromDate: it.ref, toDate: D.addDays(it.ref, c.shift), fromDates: it.cur.map((x) => x.date), toDates: c.occ.map((x) => x.date) }; });
-  return { moves, before, after, passes: pass, softBlocks };
+  return { moves, before, after, passes: pass };
 }
 function summary(S, o) {
   const perDate = {}; let drive = 0, over = 0, under = 0, work = 0;
@@ -391,11 +429,14 @@ export function capacity(P) {
   for (const it of P.items) for (const c of it.cur) { const bl = at(c.date); if (!bl) continue; bl.work += c.min; if (it.nOf && [...it.nOf.values()].every((n) => n * 2 <= Math.ceil(blocks.length))) bl.w8 += c.min; }
   return blocks.map((b) => ({ ...b, cap: b.days * o.maxDay }));
 }
+/** Standard for fri optimering (målt på syntetiske data, se tests): fast pris pr. brugt dag, tidlighed, ingen hul-straf, lineær periode på 48 uger
+ *  (4/8/12/16 uger går op), LNS-søgning. margin = planlægningsbuffer i min. under maks. (appens dagsskøn er lidt grovere end motorens). */
+export const FREE = { lns: true, overW: 400, overRamp: 0, dayFix: 60, early: 0.06, gap: 0, moveCost: 2, horizonDays: 336, margin: 10 };
 /** Fri optimering: ruterne ignoreres – hver kunde må lægges på enhver hverdag i sit vindue (højst windowBack dage før / windowFwd efter
  *  næste besøg, rytmen bevares). Dagens maksimum (arbejde + kørsel) er en hård grænse. Nye ruter bygges bagefter ud fra kalenderen. */
 export function optimizeFree(db, opts, { now } = {}) {
-  const P = buildProblem(db, { overW: 400, overRamp: 0.6, capSoft: true, ...opts, mode: 'free' }); const r = runOptimizer(P, { now });
-  return { P, routeShifts: {}, routeMoves: [], moves: r.moves, before: r.before, after: r.after, softBlocks: r.softBlocks };
+  const P = buildProblem(db, { ...FREE, ...opts, maxDay: opts.maxDay - (opts.margin ?? FREE.margin), mode: 'free' }); const r = runOptimizer(P, { now, seed: opts.seed ?? 1 });
+  return { P, routeShifts: {}, routeMoves: [], moves: r.moves, before: r.before, after: r.after };
 }
 export function optimizeAll(db, opts, { routeShifts, now } = {}) {
   if (opts.mode === 'free') return optimizeFree(db, opts, { now });

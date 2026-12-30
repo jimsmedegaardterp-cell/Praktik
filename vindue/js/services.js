@@ -398,7 +398,8 @@ export function applyRouteMoves(db, user, moves, startIso, untilIso, routeAnchor
     for (const a of ags) {
       const anchor = m.anchors[a.id]; if (!anchor) continue;
       // husk kundens oprindelige dato, så en senere optimering ikke kan flytte kunden længere end vinduet i alt
-      const orig = a.optBase?.at === a.anchorDate ? a.optBase.orig : a.anchorDate; a.optBase = { orig, at: anchor };
+      // (hverdagsnormaliseret: en lørdagsrytme køres om mandagen – vinduet regnes fra den faktiske hverdag)
+      const orig = a.optBase?.at === a.anchorDate ? a.optBase.orig : wkdayOf(a.anchorDate); a.optBase = { orig, at: anchor };
       if (r) a.routeId = r.id; a.anchorDate = anchor; a.idPrefix = `${a.id}~${anchor}`;
       db.visits = db.visits.filter((v) => !(v.agreementId === a.id && v.status === 'planlagt' && !v.manual && v.plannedDate >= startIso));
       const nv = D.generateVisits(a, startIso, untilIso, db.visits.filter((v) => v.agreementId === a.id), db.closedDays); db.visits.push(...nv); visits += nv.length;
@@ -551,17 +552,19 @@ export function removePhrase(db, user, phrase, onlyIds) {
  */
 const cityOf = (street) => ((String(street || '').match(/\b\d{4}\s+([^,]+)$/) || [])[1] || '').trim();
 export function cycleFor(intervalWeeks) { const i = intervalWeeks; return i % 4 === 0 ? 4 : i % 2 === 0 ? 2 : i; }
+const wkdayOf = (d) => { const w = D.weekday(d); return w === 5 ? D.addDays(d, 2) : w === 6 ? D.addDays(d, 1) : d; }; // lør/søn → mandag (som plannedFor)
 export function planRoutesFromCalendar(db, { fromIso, excludeRouteIds = [], startPoint = null, defaultEmployeeId = null } = {}) {
   const excl = new Set([...excludeRouteIds, ...db.routes.filter(freeRoute).map((r) => r.id)]); const BASE = '2000-01-03';
   const addrOf = (id) => db.addresses.find((a) => a.id === id);
   const groups = new Map(); let untouched = 0;
   for (const a of db.agreements) {
-    if (!a.active || !a.intervalWeeks || !a.routeId || excl.has(a.routeId)) continue;
+    if (!a.active || !a.intervalWeeks || (a.routeId && excl.has(a.routeId))) continue; // også aftaler uden rute (fri optimering kan have flyttet dem)
     const v = db.visits.filter((x) => x.agreementId === a.id && !x.manual && (x.status === 'planlagt' || x.status === 'udsat') && x.plannedDate >= fromIso).sort((x, y) => (x.plannedDate < y.plannedDate ? -1 : 1))[0];
     if (!v) { untouched++; continue; }
-    const C = cycleFor(a.intervalWeeks); const P = C * 7; const slot = ((D.diffDays(BASE, v.rhythmDate) % P) + P) % P;
-    const k = C + '@' + slot; if (!groups.has(k)) groups.set(k, { key: k, C, anchor: v.rhythmDate, agreementIds: [], from: {} });
-    const g = groups.get(k); g.agreementIds.push(a.id); if (v.rhythmDate < g.anchor) g.anchor = v.rhythmDate; g.from[a.routeId] = (g.from[a.routeId] || 0) + 1;
+    const rd = wkdayOf(v.rhythmDate); // den hverdag besøget faktisk køres (weekend-rytme → mandag), ikke en egen weekend-rute
+    const C = cycleFor(a.intervalWeeks); const P = C * 7; const slot = ((D.diffDays(BASE, rd) % P) + P) % P;
+    const k = C + '@' + slot; if (!groups.has(k)) groups.set(k, { key: k, C, anchor: rd, agreementIds: [], from: {} });
+    const g = groups.get(k); g.agreementIds.push(a.id); if (rd < g.anchor) g.anchor = rd; if (a.routeId) g.from[a.routeId] = (g.from[a.routeId] || 0) + 1;
   }
   const list = [...groups.values()].sort((x, y) => (x.anchor < y.anchor ? -1 : x.anchor > y.anchor ? 1 : x.C - y.C));
   // genbrug ruter: størst overlap først
