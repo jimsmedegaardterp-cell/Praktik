@@ -1,20 +1,20 @@
 # Merge-gate (docs/merge-gate.md). pull_request_target = workflowet og scripts køres altid fra main,
 # så en PR ikke kan ændre sin egen kontrol. Resultaterne sættes som commit-statusser på PR'ens head-SHA
 # af gate-appen (GitHub App, nøgle i miljøet "merge-gate", som kun main må bruge):
-#   gate/test, gate/policy, gate/codex-review  – alle tre er påkrævede i rulesettet "main-gate".
+#   gate/test og gate/codex-review (gate/policy sættes af merge-gate-policy.yml) – alle tre er påkrævede i rulesettet "main-gate".
 # PR'ens kode køres kun i jobbet "tests-runner", som hverken har secrets eller skrive-rettigheder.
 name: merge-gate
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled, unlabeled]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
 permissions: {}
-concurrency:
-  group: gate-${{ github.event.pull_request.number }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && 'label' || 'code' }}
+concurrency: # en ny hændelse på samme PR afløser den gamle kørsel (resultater er bundet til head-SHA)
+  group: gate-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 jobs:
   tests:
     name: tests-runner
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.action != 'labeled' && github.event.action != 'unlabeled'
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions: {} # ingen token-rettigheder og ingen secrets: her køres PR'ens kode
@@ -28,43 +28,9 @@ jobs:
           node-version: 22
       - run: node --test vindue/tests/*.mjs .github/scripts/*.test.mjs
 
-  policy:
-    name: policy-runner
-    if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    environment: merge-gate
-    permissions:
-      contents: read
-      issues: write # fjerne jim-approved ved ny commit
-      pull-requests: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (main)
-        with:
-          persist-credentials: false
-      - id: app
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          client-id: ${{ vars.GATE_CLIENT_ID }}
-          private-key: ${{ secrets.GATE_APP_KEY }}
-          permission-statuses: write
-      - name: Beskyttede filer
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          STATUS_TOKEN: ${{ steps.app.outputs.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          EVENT_ACTION: ${{ github.event.action }}
-          JIM_LOGIN: ${{ vars.JIM_LOGIN || github.repository_owner }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: node .github/scripts/gate.mjs policy
-
   review:
     name: codex-run
-    if: >-
-      github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft &&
-      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'needs-jim')
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 25
     environment: merge-gate

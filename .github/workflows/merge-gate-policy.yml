@@ -1,0 +1,44 @@
+# gate/policy (docs/merge-gate.md): beskyttede filer og needs-jim kræver Jims godkendelse af PRÆCIS den aktuelle
+# head-SHA – en kommentar fra Jims login: /jim-approve <fuld SHA>. Kører fra main ved alle PR- og kommentarhændelser.
+# Status beregnes som en ren funktion af den aktuelle tilstand (filer, label-historik, kommentarer), og sættes til
+# "pending" før beregningen, så et gammelt grønt aldrig står tilbage efter en ændring.
+name: merge-gate-policy
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled, unlabeled]
+  issue_comment:
+    types: [created, edited, deleted]
+permissions: {}
+concurrency: # ingen afbrydelse midt i en kørsel; ventende kørsler afløses af den nyeste, som læser den nyeste tilstand
+  group: gate-policy-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false
+jobs:
+  policy:
+    name: policy-runner
+    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: merge-gate
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (main)
+        with:
+          persist-credentials: false
+      - id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.GATE_CLIENT_ID }}
+          private-key: ${{ secrets.GATE_APP_KEY }}
+          permission-statuses: write
+      - name: Beskyttede filer og Jims godkendelse
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          STATUS_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+          JIM_LOGIN: ${{ vars.JIM_LOGIN || github.repository_owner }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node .github/scripts/gate.mjs policy

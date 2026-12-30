@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseReview, policyState, approvalValid, protectedHits, formatComment, buildPrompt, testsState } from './gate.mjs';
+import { parseReview, policyState, approvalFor, needsJimEver, protectedHits, formatComment, buildPrompt, testsState } from './gate.mjs';
 
 const SHA = 'a'.repeat(40);
 const rv = (o = {}) => JSON.stringify({ reviewed_head_sha: SHA, verdict: 'pass', summary: 'ok', findings: [], ...o });
@@ -22,17 +22,30 @@ test('gate: manglende, ugyldigt eller forkert-commit resultat = rød', () => {
 });
 test('gate: beskyttede filer og needs-jim kræver Jims godkendelse', () => {
   assert.deepEqual(protectedHits(['vindue/js/app.js', '.github/workflows/x.yml', 'CLAUDE.md', 'vindue/supabase/schema.sql', 'AGENTS.md', 'docs/merge-gate.md', 'vindue/js/config.js']), ['.github/workflows/x.yml', 'CLAUDE.md', 'vindue/supabase/schema.sql', 'AGENTS.md', 'docs/merge-gate.md', 'vindue/js/config.js']);
-  assert.equal(policyState({ files: ['vindue/js/app.js'], labels: [], approved: false }).state, 'success');
-  assert.equal(policyState({ files: ['.github/workflows/test.yml'], labels: [], approved: false }).state, 'failure');
-  assert.equal(policyState({ files: ['vindue/js/app.js'], labels: ['needs-jim'], approved: false }).state, 'failure');
-  assert.equal(policyState({ files: ['vindue/supabase/schema.sql'], labels: ['jim-approved'], approved: true }).state, 'success');
+  assert.equal(policyState({ files: ['vindue/js/app.js'], needsJim: false, approved: false }).state, 'success');
+  assert.equal(policyState({ files: ['.github/workflows/test.yml'], needsJim: false, approved: false }).state, 'failure');
+  assert.equal(policyState({ files: ['vindue/js/app.js'], needsJim: true, approved: false }).state, 'failure');
+  assert.equal(policyState({ files: ['vindue/supabase/schema.sql'], needsJim: false, approved: true }).state, 'success');
 });
-test('gate: jim-approved gælder kun, når Jim selv satte den senest', () => {
-  const ev = (login) => ({ event: 'labeled', label: { name: 'jim-approved' }, actor: { login } });
-  assert.equal(approvalValid(['jim-approved'], [ev('Jim')], 'jim'), true);
-  assert.equal(approvalValid(['jim-approved'], [ev('jim'), ev('claude-bot')], 'jim'), false);
-  assert.equal(approvalValid([], [ev('jim')], 'jim'), false, 'fjernet label (ny commit) = ingen godkendelse');
-  assert.equal(approvalValid(['jim-approved'], [ev('jim')], ''), false);
+const A = 'a'.repeat(40), B = 'b'.repeat(40);
+const cm = (login, body) => ({ user: { login }, body });
+test('gate: godkendelse er bundet til præcis én commit (review P1.1)', () => {
+  assert.equal(approvalFor([cm('Jim', `/jim-approve ${A}`)], 'jim', A), true);
+  assert.equal(approvalFor([cm('jim', `/jim-approve ${A}`)], 'jim', B), false, 'godkendelse af SHA A gælder ikke SHA B – uanset hændelsesrækkefølge (fx annulleret synchronize + ready_for_review)');
+  assert.equal(approvalFor([cm('jim', `/jim-approve ${A.slice(0, 7)}`)], 'jim', A), false, 'kort SHA tæller ikke');
+  assert.equal(approvalFor([cm('claude-bot', `/jim-approve ${A}`)], 'jim', A), false, 'kun Jims login');
+  assert.equal(approvalFor([cm('jim', `Jeg skriver /jim-approve ${A} midt i en sætning`)], 'jim', A), false, 'kommandoen skal stå på sin egen linje');
+  assert.equal(approvalFor([cm('jim', `/jim-approve ${A}`)], '', A), false);
+});
+test('gate: tilbagekaldt godkendelse og fjernet needs-jim (review P1.1/P1.2)', () => {
+  assert.equal(approvalFor([cm('jim', `/jim-approve ${A}`), cm('jim', `/jim-revoke ${A}`)], 'jim', A), false, 'revoke efter approve');
+  assert.equal(approvalFor([cm('jim', `/jim-revoke ${A}`), cm('jim', `/jim-approve ${A}`)], 'jim', A), true, 'ny approve efter revoke');
+  assert.equal(approvalFor([], 'jim', A), false, 'slettet godkendelse = ingen godkendelse');
+  const lab = (event) => ({ event, label: { name: 'needs-jim' } });
+  assert.equal(needsJimEver([], [lab('labeled'), lab('unlabeled')]), true, 'at fjerne needs-jim ophæver ikke kravet');
+  assert.equal(needsJimEver([], []), false);
+  // tidligere grøn + tilbagekaldelse: en ny beregning giver rød, og policy-kørslen sætter "pending" før den regner (fail-closed)
+  assert.equal(policyState({ files: ['CLAUDE.md'], needsJim: false, approved: approvalFor([cm('jim', `/jim-approve ${A}`), cm('jim', `/jim-revoke ${A}`)], 'jim', A) }).state, 'failure');
 });
 test('gate: kommentar og prompt', () => {
   const c = formatComment(parseReview(rv({ findings: [f('P1')] }), SHA), SHA, 'https://x');

@@ -3,26 +3,33 @@
 import { readFileSync, appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-/** Filer, der kun må ændres med Jims udtrykkelige godkendelse (label `jim-approved` sat af Jim). */
+/** Filer, der kun må ændres med Jims udtrykkelige godkendelse af den aktuelle commit (`/jim-approve <sha>`). */
 export const PROTECTED = [/^\.github\//, /^AGENTS\.md$/, /^CLAUDE\.md$/, /^docs\/merge-gate\.md$/, /^vindue\/supabase\//, /^vindue\/js\/config\.js$/];
 export const protectedHits = (files) => files.filter((f) => PROTECTED.some((re) => re.test(f)));
 export const BLOCKING = new Set(['P0', 'P1']);
 const PRIOS = new Set(['P0', 'P1', 'P2', 'P3']);
 const cut = (s, n = 140) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
 
-/** Jims godkendelse gælder kun, hvis label `jim-approved` er på PR'en nu, og den seneste gang den blev sat, var det af Jim.
- *  Labelen fjernes automatisk ved hver ny commit (se policy), så en godkendelse gælder kun den commit, den blev givet til. */
-export function approvalValid(labels, events, jimLogin) {
-  if (!labels.includes('jim-approved') || !jimLogin) return false;
-  const last = events.filter((e) => e.event === 'labeled' && e.label?.name === 'jim-approved').pop();
-  return !!last && String(last.actor?.login).toLowerCase() === String(jimLogin).toLowerCase();
+/** Jims godkendelse er bundet til én commit: en kommentar fra Jims login med `/jim-approve <fuld head-SHA>`.
+ *  `/jim-revoke <SHA>` (eller at slette kommentaren) trækker den tilbage. Ren funktion af den aktuelle tilstand –
+ *  ingen hændelsesbestemte sideeffekter, så den kørsel, der kører sidst, altid beregner det rigtige. */
+export function approvalFor(comments, jimLogin, headSha) {
+  if (!jimLogin || !/^[0-9a-f]{40}$/.test(String(headSha))) return false;
+  let ok = false;
+  for (const c of comments) { // i oprettelsesrækkefølge
+    if (String(c.user?.login).toLowerCase() !== String(jimLogin).toLowerCase()) continue;
+    for (const m of String(c.body || '').matchAll(/^\s*\/jim-(approve|revoke)\s+([0-9a-f]{40})\b/gm)) if (m[2] === headSha) ok = m[1] === 'approve';
+  }
+  return ok;
 }
+/** needs-jim gælder, hvis labelen er på PR'en nu ELLER nogensinde har været det – at fjerne labelen ophæver ikke kravet. */
+export const needsJimEver = (labels, events) => labels.includes('needs-jim') || events.some((e) => e.event === 'labeled' && e.label?.name === 'needs-jim');
 
-export function policyState({ files, labels, approved }) {
-  const hits = protectedHits(files); const needsJim = labels.includes('needs-jim');
+export function policyState({ files, needsJim, approved }) {
+  const hits = protectedHits(files);
   if (!hits.length && !needsJim) return { state: 'success', description: 'Ingen beskyttede filer' };
-  if (approved) return { state: 'success', description: cut('Godkendt af Jim: ' + (hits.join(', ') || 'needs-jim')) };
-  return { state: 'failure', description: cut(`Kræver Jim (jim-approved): ${needsJim ? 'needs-jim ' : ''}${hits.slice(0, 4).join(', ')}${hits.length > 4 ? ' …' : ''}`.trim()) };
+  if (approved) return { state: 'success', description: cut('Godkendt af Jim for denne commit: ' + (hits.join(', ') || 'needs-jim')) };
+  return { state: 'failure', description: cut(`Kræver Jim (/jim-approve <sha>): ${needsJim ? 'needs-jim ' : ''}${hits.slice(0, 4).join(', ')}${hits.length > 4 ? ' …' : ''}`.trim()) };
 }
 
 /** Codex' svar → status. Alt andet end et gyldigt svar for præcis denne commit uden P0/P1 er rødt. */
@@ -75,12 +82,17 @@ export const testsState = (result) => (result === 'success' ? { state: 'success'
 async function main(mode) {
   const E = process.env; const repo = E.REPO, pr = E.PR, sha = E.HEAD_SHA;
   if (mode === 'policy') {
-    if (E.EVENT_ACTION === 'synchronize') await gh(`/repos/${repo}/issues/${pr}/labels/jim-approved`, { method: 'DELETE', ok404: true }); // ny commit → godkendelsen udløber
+    // Kører ved alle PR- og kommentarhændelser. Head-SHA hentes altid frisk (kommentarhændelser kender den ikke).
+    const p = await gh(`/repos/${repo}/pulls/${pr}`);
+    if (p.state !== 'open' || p.head.repo?.full_name !== repo) { console.log('springes over (lukket eller fork)'); return; }
+    const head = p.head.sha;
+    await setStatus(repo, head, CTX.policy, { state: 'pending', description: 'Kontrollerer …' }, E.RUN_URL); // fail-closed: gammelt grønt ophæves først
     const files = (await all(`/repos/${repo}/pulls/${pr}/files`)).flatMap((f) => [f.filename, f.previous_filename].filter(Boolean));
     const labels = (await gh(`/repos/${repo}/issues/${pr}/labels`)).map((l) => l.name);
-    const events = labels.includes('jim-approved') ? await all(`/repos/${repo}/issues/${pr}/events`) : [];
-    const s = policyState({ files, labels, approved: approvalValid(labels, events, E.JIM_LOGIN) });
-    await setStatus(repo, sha, CTX.policy, s, E.RUN_URL); console.log(CTX.policy, s.state, s.description);
+    const events = await all(`/repos/${repo}/issues/${pr}/events`);
+    const comments = await all(`/repos/${repo}/issues/${pr}/comments`);
+    const s = policyState({ files, needsJim: needsJimEver(labels, events), approved: approvalFor(comments, E.JIM_LOGIN, head) });
+    await setStatus(repo, head, CTX.policy, s, E.RUN_URL); console.log(CTX.policy, head.slice(0, 7), s.state, s.description);
     if (s.state !== 'success') process.exitCode = 1;
   } else if (mode === 'prompt') {
     const files = readFileSync('pr-files.txt', 'utf8').split('\n').filter(Boolean);

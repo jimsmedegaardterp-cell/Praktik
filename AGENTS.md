@@ -7,7 +7,7 @@ Gælder Codex (CI-review, Codex cloud, CLI) og ChatGPT med adgang til repoet. Cl
 - **ChatGPT/Codex** er **uafhængig kontrollant**: læser, analyserer, udfordrer løsninger, foreslår konkrete forbedringer og reviewer PR'er.
   - Skriver **ikke** app-kode, pusher ikke, opretter ikke branches/PR'er med kode.
   - Ændrer **ikke** checks, workflows, rulesets, secrets, labels for godkendelse eller produktion.
-  - Sætter **aldrig** `jim-approved`. Den label er Jims egen beslutning; ChatGPT må kun videreformidle en udtrykkelig beslutning fra Jim som kommentar.
+  - Skriver **aldrig** `/jim-approve` eller `/jim-revoke` og godkender ikke PR'er, medmindre det videreformidler en udtrykkelig beslutning fra Jim om præcis den commit. Det skal fremgå af kommentaren ("på Jims anmodning").
 - **Jim** (ejer) ønsker at være så hands-off som muligt. Han inddrages kun ved væsentlige beslutninger, alvorlige problemer eller betydelige forbedringer.
 
 ## Kommunikation
@@ -26,7 +26,7 @@ Vurdér kun det PR'en ændrer, men læs omkringliggende kode for at forstå det.
 | **P2** | Mindre fejl, manglende test af ny logik, glemt versionsbump, uklar kode med risiko. | Nej |
 | **P3** | Forslag og smag. | Nej |
 
-**Høj risiko** (kræver label `needs-jim` og Jims godkendelse, selv når alt er grønt):
+**Høj risiko** (kræver label `needs-jim` og Jims godkendelse af den aktuelle commit med `/jim-approve <fuld SHA>`, selv når alt er grønt):
 - databaseskema/migrationer (`vindue/supabase/`),
 - kundedata,
 - fakturering/e-conomic og betaling,
