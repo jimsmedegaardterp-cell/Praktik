@@ -398,25 +398,49 @@ test('regress --strict: målingen fanger selv et manglende besøg og et besøg p
   const a = await regress(['--inject', 'drop']); assert.equal(a.code, 1); assert.ok(a.out.violations.seriesWrong >= 1, JSON.stringify(a.out.violations));
   const b = await regress(['--inject', 'closed']); assert.equal(b.code, 1); assert.ok(b.out.violations.visitsOnClosedDays >= 1, JSON.stringify(b.out.violations));
 });
-test('#107: simuleret Gennemfør måler den færdige kalender – overbooket giver dage over maks., normal giver ingen', async () => {
-  const { gen } = await import('../bench/gen.mjs'); const ST = { lat: 57.4705, lng: 10.2005 }; const isOther = (v) => v.routeId === 'RT';
+// ---- #107: kontrol før Gennemfør (review #106: må ikke forværre fulde dage, hele horisonten, hård 9 t) ----
+import { freshDb } from '../js/seed.js';
+const ADM = { id: 'u', role: 'admin' }; const PT = { lat: 57.47, lng: 10.2 };
+/** Lille syntetisk kalender: én 60-min. 4-ugersaftale fra tirs. 5/1/2027 + faste (manuelle) besøg. Kørsel 0 (samme koordinat). */
+function tiny(fixed = []) {
+  const db = freshDb(); db.customers.push({ id: 'c', name: 'Kunde' }, { id: 'cf', name: 'Fast' }); db.addresses.push({ id: 'a', customerId: 'c', street: 'Vej 1', ...PT }, { id: 'af', customerId: 'cf', street: 'Vej 2', ...PT });
+  db.routes.push({ id: 'r', name: 'R', intervalWeeks: 4, anchorDate: '2027-01-05', order: ['a'] });
+  db.agreements.push({ id: 'g', customerId: 'c', addressId: 'a', routeId: 'r', service: 'Vinduesvask', price: 300, intervalWeeks: 4, durationMin: 60, anchorDate: '2027-01-05', seasonMonths: [], active: true });
+  S.planAhead(db, '2027-03-31', '2027-01-01');
+  fixed.forEach(([d, min], i) => db.visits.push({ id: 'f' + i, customerId: 'cf', addressId: 'af', routeId: 'r', plannedDate: d, status: 'planlagt', manual: true, durationMin: min, history: [], price: 0 }));
+  return db;
+}
+const moveTo = (anchor) => ({ moves: [{ agreementIds: ['g'], addressId: 'a', anchors: { g: anchor }, fromDates: [], toDates: [] }], routeAnchors: {} });
+const check = (db, fm, capMin = 540, level = null) => S.optApplyCheck(db, ADM, fm, { startIso: '2027-01-04', untilIso: '2027-03-31', todayIso: '2027-01-01', level, measure: { start: PT, factor: 1, stopMin: 0 }, capMin });
+
+test('#107: forslag, der lægger arbejde på en dag, som allerede er over 9 t (fast besøg 600 min), afvises', () => {
+  const db = tiny([['2027-01-04', 600]]); const r = check(db, moveTo('2027-01-04'));
+  assert.deepEqual(r.violations.map((x) => [x.d, x.total, x.base]), [['2027-01-04', 660, 600]]);
+  const r0 = check(db, moveTo('2027-01-06')); assert.deepEqual(r0.violations, [], 'uden at røre den fulde dag: ingen brud');
+  assert.deepEqual(r0.diag.map((x) => x.d), ['2027-01-04'], 'den fulde dag er en særskilt diagnose');
+});
+
+test('#107: hele horisonten måles – også efter beregningsperioden (fast 500 min 1/2, flyt til mandag)', () => {
+  const db = tiny([['2027-02-01', 500]]); const r = check(db, moveTo('2027-01-04'));
+  assert.ok(r.violations.some((x) => x.d === '2027-02-01' && x.total === 560 && x.base === 500), JSON.stringify(r.violations));
+  assert.ok(r.after['2027-03-01'], 'måler også marts');
+});
+
+test('#107: hård grænse 9 t, også hvis maks. er sat højere; lavere maks. gælder', () => {
+  assert.equal(S.hardCapMin(10), 540); assert.equal(S.hardCapMin(9), 540); assert.equal(S.hardCapMin(8), 480);
+  const db = tiny([['2027-01-04', 500]]); assert.ok(check(db, moveTo('2027-01-04'), S.hardCapMin(10)).violations.length, '560 > 540 selv med maks. 10 t');
+  assert.deepEqual(check(db, moveTo('2027-01-04'), S.hardCapMin(9.5) + 60).violations, [], '(kontrol: ved 600 er der plads)');
+});
+
+test('#107: syntetiske data – normal giver ingen brud, overbooket giver brud; den rigtige database ændres ikke', async () => {
+  const { gen } = await import('../bench/gen.mjs'); const isOther = (v) => v.routeId === 'RT';
   for (const [durMul, overExpected] of [[0.8, false], [4, true]]) {
-    D.setHolidayShift('2027-01-06'); const db = gen({ scale: 0.3, durMul });
-    const r = O.optimizeAll(db, { mode: 'free', start: '2027-01-06', startPoint: ST, ignoreRouteIds: ['RT'], maxDay: 540, factor: 1, timeMs: 500, saMs: 1500, seed: 1 });
-    const fm = O.finalMoves(r.P, r.moves); const lvl = { fromIso: '2027-01-06', capMin: 540, start: ST, isOther, factor: 1, stopMin: 0 };
-    const tot = S.simulateOptApply(db, { id: 'u', role: 'admin' }, fm, '2027-01-06', '2028-03-31', '2027-01-05', lvl, r.P.end, lvl);
-    const over = Object.values(tot).filter((x) => x.total > 540).length;
-    assert.equal(over > 0, overExpected, `durMul ${durMul}: ${over} dage over 540`);
-    if (!overExpected) { // en dag, der er fuld af manuelle besøg alene, tælles som fast (blokerer ikke forslaget)
-      const d0 = Object.keys(tot).sort()[3]; const v0 = db.visits.find((v) => v.plannedDate > '2027-02-01' && v.status === 'planlagt' && v.routeId !== 'RT');
-      db.visits.push({ ...v0, id: 'man1', manual: true, rhythmDate: null, plannedDate: d0, durationMin: 600 });
-      const t2 = S.simulateOptApply(db, { id: 'u', role: 'admin' }, fm, '2027-01-06', '2028-03-31', '2027-01-05', lvl, r.P.end, lvl);
-      assert.ok(t2[d0].total > 540 && t2[d0].fixed > 540, JSON.stringify(t2[d0]));
-      assert.equal(Object.values(t2).filter((x) => x.total > 540 && x.fixed <= 540).length, 0, 'kun den faste dag er over');
-      db.visits.pop();
-    }
-    assert.ok(!db.visits.some((v) => v.optBase), 'simuleringen ændrer ikke den rigtige database');
-    assert.ok(!db.agreements.some((a) => a.optBase));
+    D.setHolidayShift('2027-01-06'); const db = gen({ scale: 0.3, durMul }); const before = JSON.stringify(db);
+    const r = O.optimizeAll(db, { mode: 'free', start: '2027-01-06', startPoint: PT, ignoreRouteIds: ['RT'], maxDay: 540, factor: 1, timeMs: 500, saMs: 1500, seed: 1 });
+    const fm = O.finalMoves(r.P, r.moves); const lvl = { fromIso: '2027-01-06', capMin: 540, start: PT, isOther, factor: 1, stopMin: 0 };
+    const c = S.optApplyCheck(db, ADM, fm, { startIso: '2027-01-06', untilIso: '2028-03-31', todayIso: '2027-01-05', level: lvl, measure: lvl, capMin: 540 });
+    assert.equal(c.violations.length > 0, overExpected, `durMul ${durMul}: ${c.violations.length} brud`);
+    assert.equal(JSON.stringify(db), before, 'kontrollen ændrer ikke den rigtige database');
   }
   D.setHolidayShift(null);
 });

@@ -785,16 +785,25 @@ export function dayTotals(db, fromIso, toIso, { start = null, factor = 1, stopMi
   }
   return out;
 }
-/** Hvad Gennemfør vil give: flytningerne anvendes på en kopi, helligdagsbåndet og udjævningen køres, og den færdige kalender måles. */
-export function simulateOptApply(db, user, fm, startIso, untilIso, todayIso, level, toIso, measure = level || {}) {
-  const sim = JSON.parse(JSON.stringify(db));
-  applyRouteMoves(sim, user, fm.moves, startIso, untilIso, fm.routeAnchors);
-  replanHolidays(sim, todayIso, level);
-  const tot = dayTotals(sim, startIso, toIso, measure);
-  // dage, som faste besøg (udført, manuelle, flyttet i hånden) alene fylder over maks., skyldes ikke forslaget
-  const fixed = dayTotals(sim, startIso, toIso, { ...measure, only: (v) => !movableVisit(v) });
-  for (const [d, x] of Object.entries(tot)) x.fixed = fixed[d]?.total || 0;
-  return tot;
+/** Den hårde grænse pr. dag: aldrig over 9 t, heller ikke hvis en højere maks. er valgt (aftalt regel). */
+export const hardCapMin = (maxH) => Math.min(540, Math.round((Number(maxH) || 9) * 60));
+/**
+ * Kontrol før Gennemfør (#107): flytningerne anvendes på en KOPI, helligdagsbåndet og udjævningen køres, og hele den færdige
+ * kalender fra startdatoen måles (alle berørte datoer, også efter beregningsperioden og spillover). Det samme gøres uden
+ * flytningerne (grundlinje). En dag er et brud, hvis den er over grænsen OG forslaget gør den værre end i dag (ny dag over
+ * grænsen, eller mere arbejde på en dag, der allerede er over). Dage, der allerede er over uden forslaget, er en særskilt
+ * diagnose (fx fulde af manuelle besøg) – de blokerer ikke, så længe forslaget ikke lægger noget til.
+ */
+export function optApplyCheck(db, user, fm, { startIso, untilIso, todayIso, level, measure, capMin }) {
+  const run = (moves) => { const sim = JSON.parse(JSON.stringify(db)); if (moves) applyRouteMoves(sim, user, moves, startIso, untilIso, fm.routeAnchors); replanHolidays(sim, todayIso, level);
+    return dayTotals(sim, startIso, '9999-12-31', measure || level || {}); };
+  const after = run(fm.moves); const base = run(null);
+  const violations = []; const diag = [];
+  for (const [d, x] of Object.entries(after)) {
+    if (x.total <= capMin) continue; const b = base[d]?.total || 0;
+    if (b <= capMin || x.total > b) violations.push({ d, total: x.total, base: b }); else diag.push({ d, total: x.total });
+  }
+  return { violations: violations.sort((p, q) => (p.d < q.d ? -1 : 1)), diag: diag.sort((p, q) => (p.d < q.d ? -1 : 1)), after, base };
 }
 
 /** Perioder med lukkede hverdage (til visning). */

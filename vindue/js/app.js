@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-30 #111';
+export const VERSION = '2026-12-30 #115';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -2115,24 +2115,24 @@ document.addEventListener('click', async (e) => {
       case 'optApply': { const o = optState(); const sel = o.res.moves.filter((m) => !o.off?.has(m.key));
         if (!o.backupOk) return toast('Kontrollér backup først');
         const fm = O.finalMoves(o.P, sel); const nR = o.routeMoves.filter((m) => !o.routeOff.has(m.key)).length;
-        { // #107: den FÆRDIGE kalender (efter helligdagsbånd og udjævning) må ikke have dage over maks. – ellers afvises forslaget
-          const cap = o.maxH * 60; const until0 = db.visits.reduce((m, v) => (v.plannedDate > m ? v.plannedDate : m), D.addDays(o.start, 180));
-          const tot = S.simulateOptApply(db, ui.user, fm, o.start, until0, todayIso(), levelOpts(), o.P.end, { start: startPoint(), factor: db.settings.driveFactor || 1, stopMin: Number(db.settings.stopMin) || 0, isOther }); // = kalenderens dagsskøn
-          const over = Object.entries(tot).filter(([, x]) => x.total > cap && x.fixed <= cap).sort(); // dage, der er fulde af faste/manuelle besøg alene, vises i kalenderen som i dag
-          if (over.length) {
-            const ev = O.evaluate(o.P, sel); const blocks = O.capacity(o.P).map((b) => ({ ...b, drive: Object.entries(ev.perDate).filter(([d]) => d >= b.from && d <= b.to).reduce((s2, [, x]) => s2 + x.drive, 0) }));
-            const full = blocks.filter((b) => b.work + b.drive > b.cap); const ex = over.slice(0, 5).map(([d, x]) => `${fmt(d)} ${D.hm(x.total)}`).join(', ');
-            if (!full.length) return alert(`Forslaget giver ${over.length} dage over ${o.maxH} t i den færdige kalender (${ex}${over.length > 5 ? ' …' : ''}).\n\nDer er plads nok inden for reglerne, så forslaget gennemføres ikke. Beregn igen, gerne med længere tid.`);
-            const ok = prompt(`OVERTID: forslaget giver ${over.length} dage over ${o.maxH} t i den færdige kalender (${ex}${over.length > 5 ? ' …' : ''}).\n\nDer er mere arbejde end plads inden for reglerne i ${full.map((b) => `${fmt(b.from)}–${fmt(b.to)}`).join(', ')} (se kapacitetstabellen). Alternativer: længere vindue, flere arbejdsdage eller færre kunder i perioden.\n\nSkriv OVERTID for at gennemføre alligevel med overtid.`);
-            if ((ok || '').trim().toUpperCase() !== 'OVERTID') return toast('Ikke gennemført');
-            S.audit(db, ui.user.id, 'routes.optimize.overtime', '-', { days: over.length, max: Math.max(...over.map(([, x]) => x.total)) });
-          }
-        }
         if (!confirm(`${o.free ? `Flyt ${fm.moves.length} kunder til nye dage permanent fra ${fmt(o.start)}? Bagefter bygges nye ruter ud fra kalenderen.` : `Flyt ${nR} hele ruter og ${sel.length} enkeltkunder permanent (${fm.moves.length} kunder i alt) fra ${fmt(o.start)}?`}\n\nDet kan fortrydes bagefter med "Fortryd optimering", og backup-filen kan altid gendannes.`)) return;
-        { const snap = { at: new Date().toISOString(), db: JSON.parse(JSON.stringify(db)) }; await KV.set('vindue-optundo', snap); if (!(await KV.get('vindue-optorig'))?.db) await KV.set('vindue-optorig', snap); }
+        // #107: kontrollen kører LIGE FØR ændringen på de data, der er nu (ingen await mellem kontrol og ændring), og måler hele
+        // den færdige kalender (helligdagsbånd + udjævning). Forslag, der giver en ny dag over 9 t eller gør en fuld dag værre, gennemføres ikke.
         const until = db.visits.reduce((m, v) => (v.plannedDate > m ? v.plannedDate : m), D.addDays(o.start, 180));
+        const capMin = S.hardCapMin(o.maxH);
+        const chk = S.optApplyCheck(db, ui.user, fm, { startIso: o.start, untilIso: until, todayIso: todayIso(), level: levelOpts(), measure: { start: startPoint(), factor: db.settings.driveFactor || 1, stopMin: Number(db.settings.stopMin) || 0, isOther }, capMin });
+        if (chk.violations.length) {
+          const ev = O.evaluate(o.P, sel); const blocks = O.capacity(o.P).map((bl) => ({ ...bl, drive: Object.entries(ev.perDate).filter(([d]) => d >= bl.from && d <= bl.to).reduce((s2, [, x]) => s2 + x.drive, 0) }));
+          const full = blocks.filter((bl) => bl.work + bl.drive > Math.min(bl.cap, bl.days * capMin)); const ex = chk.violations.slice(0, 6).map((x) => `${fmt(x.d)} ${D.hm(x.total)}${x.base > capMin ? ` (i dag ${D.hm(x.base)})` : ''}`).join(', ');
+          S.audit(db, ui.user.id, 'routes.optimize.refused', '-', { days: chk.violations.length, max: Math.max(...chk.violations.map((x) => x.total)) });
+          return alert(`Forslaget gennemføres ikke: den færdige kalender (efter helligdagsflytning og udjævning) får ${chk.violations.length} dag(e) over ${D.hm(capMin)} eller gør en allerede fuld dag værre: ${ex}${chk.violations.length > 6 ? ' …' : ''}.\n\n`
+            + (full.length ? `Der er mere arbejde end plads inden for reglerne i ${full.map((bl) => `${fmt(bl.from)}–${fmt(bl.to)}`).join(', ')} (se kapacitetstabellen). Muligheder: længere vindue, flere arbejdsdage (færre lukkedage), færre kunder i perioden – eller en bevidst beslutning om overtid, som ikke kan træffes her.`
+              : 'Der burde være plads inden for reglerne. Beregn igen, gerne med længere tid.') + (chk.diag.length ? `\n\n(${chk.diag.length} dag(e) er allerede over grænsen i dag uden forslaget, fx fulde af manuelle besøg – de er ikke gjort værre.)` : ''));
+        }
+        const snap = { at: new Date().toISOString(), db: JSON.parse(JSON.stringify(db)) };
         const r = S.applyRouteMoves(db, ui.user, fm.moves, o.start, until, fm.routeAnchors);
         for (const d of new Set(fm.moves.flatMap((m) => [...m.fromDates, ...m.toDates]))) if (db.dayPlans?.[d]) delete db.dayPlans[d];
+        try { await KV.set('vindue-optundo', snap); if (!(await KV.get('vindue-optorig'))?.db) await KV.set('vindue-optorig', snap); } catch (er) { toast('Fortryd-punktet kunne ikke gemmes: ' + er.message); }
         optLoadUndo(); o.res = null; o.backupOk = false; ui._google = {}; KV.set('vindue-gcache', {}).catch(() => {});
         toast(`${r.moved} kunder flyttet (${r.visits} besøg planlagt)`); render();
         // kunderne har stadig deres gamle rutenavn på de nye dage → byg ruter, så hver dag bliver én rute
