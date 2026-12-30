@@ -198,9 +198,19 @@ export class SyncEngine {
       for (let i = 0; i < queue.length; i += 400) {
         const batch = queue.slice(i, i + 400);
         const res = await this.b.pushCas(this.s.orgId, batch.map(({ kind, id, data, deleted, emps, ver }) => ({ kind, id, data, deleted: !!deleted, emps: emps ?? null, ver })));
-        batch.forEach((r, j) => {
-          const x = res[j]; const k = key(r);
-          if (x.ok) { if (r.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = r._h; this.s.ver[k] = x.updated_at; pushed++; return; }
+        // Under ventetiden kan posten være ændret lokalt (fx færdigmeldt). En kvittering gælder kun det sendte øjebliksbillede (nyere
+        // lokale ændringer forbliver usynkede); alt andet – fletning, server-vinder, sletning – afgøres mod den AKTUELLE lokale post.
+        let nowMap = null; const current = (k) => { if (!nowMap) nowMap = new Map(this.pending(db).map((p) => [key(p), p])); return nowMap.get(k) || null; };
+        batch.forEach((s0, j) => {
+          const x = res[j]; const k = key(s0);
+          if (x.ok) { if (s0.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = s0._h; this.s.ver[k] = x.updated_at; pushed++; return; }
+          const cur = current(k); // null: ingen usynkede lokale ændringer (længere)
+          if (!cur) {
+            if (x.server) { const sv = x.server; applyRecords(db, [sv]); this.s.ver[k] = sv.updated_at; if (sv.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = rhash(sv.data, sv.emps ?? null); }
+            else if (this.role !== 'admin') { applyRecords(db, [{ kind: s0.kind, id: s0.id, deleted: true }]); delete this.s.hashes[k]; delete this.s.ver[k]; }
+            return;
+          }
+          const r = { ...cur, ver: s0.ver };
           if (!x.server) {
             if (this.role === 'admin') { delete this.s.ver[k]; retry.push({ ...r, ver: null }); return; } // rækken findes ikke → indsæt
             // medarbejder: posten ses ikke længere (adgang ændret af admin). Ændringen kasseres ikke uset: den gemmes fuldt i
@@ -222,7 +232,7 @@ export class SyncEngine {
           if (m.take === 'server') {
             const had = this.role === 'admin' && r.kind === 'visit' && r.deleted; applyRecords(db, [sv]); this.s.ver[k] = sv.updated_at;
             if (sv.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = rhash(sv.data, sv.emps ?? null);
-            if (had && !sv.deleted) { const gone = dropReplacedOccurrence(db, sv.data); if (gone) { this._dropped = true; this.logConflict({ at: new Date().toISOString(), kind: 'visit', id: gone, take: 'server', note: `planlagt gang fjernet – afløst af færdigmeldt besøg ${r.id}` }); } }
+            if (had && !sv.deleted) { const gone = dropReplacedOccurrence(db, sv.data); if (gone) { this._dropped = true; nowMap = null; this.logConflict({ at: new Date().toISOString(), kind: 'visit', id: gone, take: 'server', note: `planlagt gang fjernet – afløst af færdigmeldt besøg ${r.id}` }); } }
             return;
           }
           applyRecords(db, [{ kind: r.kind, id: r.id, data: m.data, deleted: m.deleted }]);

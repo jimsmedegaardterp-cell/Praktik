@@ -285,6 +285,65 @@ test('adgangsliste: medarbejder skriver med serverens aktuelle adgang – admins
   assert.equal(row().data.status, 'udfoert'); assert.ok(row().emps.includes('e3'), 'e3 har stadig adgang efter medarbejderens skrivning');
 });
 
+// ---- Ændring på enheden MENS en betinget skrivning venter på svar (review #110: svaret må ikke overskrive den nyere ændring) ----
+/** Holder svaret på næste pushCas tilbage, til release() kaldes (serveren har allerede behandlet skrivningen). */
+function holdNext(engine) { const real = engine.b.pushCas.bind(engine.b); let release; const gate = new Promise((r) => (release = r)); let armed = true; let started;
+  const begun = new Promise((r) => (started = r));
+  engine.b.pushCas = async (o, rows) => { const res = await real(o, rows); if (armed) { armed = false; started(); await gate; } return res; };
+  return { release: () => release(), begun }; }
+async function twoAdmins() {
+  const server = new SY.MemoryBackend(); const org = 'o';
+  const A = seedDb('2026-11-02'); const AS = new SY.SyncEngine({ backend: server.as('admin'), state: { orgId: org }, role: 'admin' }); await AS.sync(A);
+  const B = freshDb(); const BS = new SY.SyncEngine({ backend: server.as('admin'), state: { orgId: org }, role: 'admin' }); await BS.sync(B);
+  const row = (id) => Object.values(server.store.rows).find((r) => r.kind === 'visit' && r.id === id);
+  return { server, A, AS, B, BS, row };
+}
+const planned = (db) => db.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt' && !x.manual);
+const addDays = (iso, n) => new Date(Date.parse(iso + 'T00:00:00Z') + n * 864e5).toISOString().slice(0, 10);
+
+test('færdigmelding under ventende CAS-konflikt (A flyttede, B flytter og færdigmelder mens svaret venter) → udførelsen bevares overalt', async () => {
+  const { A, AS, B, BS, row } = await twoAdmins(); const v = planned(B); const d0 = v.plannedDate;
+  A.visits.find((x) => x.id === v.id).plannedDate = addDays(d0, 1); await AS.sync(A);
+  B.visits.find((x) => x.id === v.id).plannedDate = addDays(d0, 2);
+  const h = holdNext(BS); const p = BS.sync(B); await h.begun;
+  S.registerVisit(B, adm, v.id, { result: 'udfoert', opId: 'b1' }); // services erstatter objektet
+  h.release(); await p; await BS.sync(B); await AS.sync(A);
+  for (const [n, x] of [['B', B.visits.find((y) => y.id === v.id)], ['server', row(v.id).data], ['A', A.visits.find((y) => y.id === v.id)]]) {
+    assert.equal(x.status, 'udfoert', n); assert.equal(x.completion?.opId, 'b1', n + ': færdigmeldingen'); assert.ok(x.history.some((hh) => hh.action === 'udfoert'), n + ': historik'); }
+});
+
+test('server-vinder under ventende CAS: A færdigmeldte først, B færdigmelder anderledes mens svaret venter → B\'s færdigmelding står fuldt i loggen', async () => {
+  const { A, AS, B, BS, row } = await twoAdmins(); const v = planned(B);
+  S.registerVisit(A, adm, v.id, { result: 'delvis', opId: 'a1' }); await AS.sync(A);
+  B.visits.find((x) => x.id === v.id).plannedDate = addDays(v.plannedDate, 2);
+  const h = holdNext(BS); const p = BS.sync(B); await h.begun;
+  S.registerVisit(B, adm, v.id, { result: 'udfoert', opId: 'b1' });
+  h.release(); await p; await BS.sync(B);
+  assert.equal(row(v.id).data.completion.opId, 'a1', 'den første registrering er beholdt');
+  const c = BS.s.conflicts.find((x) => x.id === v.id && x.local?.completion); assert.ok(c, 'konflikten er logget med B\'s aktuelle version'); assert.equal(c.local.completion.opId, 'b1');
+});
+
+test('kvittering under ventetid: B flytter, synker; færdigmelder mens svaret (OK) venter → færdigmeldingen er stadig usynket og skrives bagefter', async () => {
+  const { A, AS, B, BS, row } = await twoAdmins(); const v = planned(B);
+  B.visits.find((x) => x.id === v.id).plannedDate = addDays(v.plannedDate, 2);
+  const h = holdNext(BS); const p = BS.sync(B); await h.begun;
+  S.registerVisit(B, adm, v.id, { result: 'udfoert', opId: 'b1' });
+  h.release(); await p;
+  assert.ok(BS.pending(B).some((r) => r.id === v.id), 'færdigmeldingen er ikke kvitteret som sendt');
+  await BS.sync(B); assert.equal(row(v.id).data.status, 'udfoert'); await AS.sync(A); assert.equal(A.visits.find((x) => x.id === v.id).status, 'udfoert');
+});
+
+test('adgangstab + ny lokal handling under ventetid: medarbejderens færdigmelding står fuldt i loggen (ikke den gamle version)', async () => {
+  const { pc, pcS, ph, phS } = await twoDevices(); const v = ph.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt');
+  pc.routes.find((r) => r.id === 'r1').employeeId = 'e3'; await pcS.sync(pc);
+  ph.visits.find((x) => x.id === v.id).note = 'kode 1234'; // en tidligere usynket ændring
+  const h = holdNext(phS); const p = phS.sync(ph).catch(() => {}); await h.begun;
+  complete(ph, v.id);
+  h.release(); await p; await phS.sync(ph).catch(() => {}); await phS.sync(ph);
+  const c = phS.s.conflicts.find((x) => x.id === v.id); assert.ok(c, 'logget'); assert.equal(c.local.status, 'udfoert'); assert.ok(c.local.completion);
+  assert.ok(!ph.visits.some((x) => x.id === v.id));
+});
+
 test('opgradering (ingen kendte versioner endnu) med usynkede lokale ændringer → hentningen overskriver dem ikke; konflikt flettes', async () => {
   const { pc, pcS, ph, phS, server, org } = await twoDevices();
   const v = ph.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt');
