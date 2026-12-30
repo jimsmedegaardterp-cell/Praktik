@@ -12,7 +12,7 @@ export class SupabaseCloud {
     const c = window.supabase.createClient(url, anonKey, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
     const sc = new SupabaseCloud(c); sc.conf = { url, anonKey }; return sc;
   }
-  constructor(c) { this.c = c; this.backend = { push: (o, rows) => this.push(o, rows), pull: (o, since) => this.pull(o, since) }; }
+  constructor(c) { this.c = c; this.backend = { push: (o, rows) => this.push(o, rows), pushCas: (o, rows) => this.pushCas(o, rows), pull: (o, since) => this.pull(o, since) }; }
   async session() { const { data, error } = await this.c.auth.getSession(); err(error); return data.session ? { user: { id: data.session.user.id, email: data.session.user.email } } : null; }
   onAuth(cb) { this.c.auth.onAuthStateChange((ev, s) => cb(ev, s ? { user: { id: s.user.id, email: s.user.email } } : null)); }
   async signIn(email, password) { const { error } = await this.c.auth.signInWithPassword({ email, password }); err(error); }
@@ -65,6 +65,30 @@ export class SupabaseCloud {
     const { error } = await this.c.from('records').upsert(rows.map((r) => ({ org_id: orgId, kind: r.kind, id: r.id, data: r.data, deleted: !!r.deleted, emps: r.emps ?? null })), { onConflict: 'org_id,kind,id' });
     err(error);
   }
+  /**
+   * Betinget skrivning (compare-and-swap) uden ændringer i databasen: kendt post → UPDATE … WHERE updated_at = ver (triggeren
+   * sætter ny updated_at); ny post → INSERT (aldrig overskriv). 0 rækker / findes allerede → serverens række hentes (null hvis
+   * den ikke findes eller ikke må ses). Flere poster ad gangen, men hver for sig atomisk.
+   */
+  async pushCas(orgId, rows) {
+    const sel = 'kind, id, data, deleted, emps, updated_at';
+    const one = async (r) => {
+      const body = { data: r.data, deleted: !!r.deleted, emps: r.emps ?? null };
+      if (r.ver) {
+        const { data, error } = await this.c.from('records').update(body).eq('org_id', orgId).eq('kind', r.kind).eq('id', r.id).eq('updated_at', r.ver).select('updated_at');
+        err(error); if (data?.length) return { ok: true, updated_at: data[0].updated_at };
+      } else {
+        const { data, error } = await this.c.from('records').insert({ org_id: orgId, kind: r.kind, id: r.id, ...body }).select('updated_at');
+        if (!error) return { ok: true, updated_at: data[0].updated_at };
+        if (error.code !== '23505') err(error); // 23505 = findes allerede → konflikt
+      }
+      const { data: cur, error: e2 } = await this.c.from('records').select(sel).eq('org_id', orgId).eq('kind', r.kind).eq('id', r.id).maybeSingle();
+      err(e2); return { ok: false, server: cur || null };
+    };
+    const out = new Array(rows.length); let next = 0;
+    await Promise.all(Array.from({ length: Math.min(8, rows.length) }, async () => { while (next < rows.length) { const i = next++; out[i] = await one(rows[i]); } }));
+    return out;
+  }
   async pull(orgId, since) {
     const out = []; const page = 1000;
     for (let from = 0; ; from += page) {
@@ -89,7 +113,7 @@ export async function totp(secret, t = Date.now()) {
 
 /** Test-/demoudgave uden server. Al "server"-data ligger i localStorage['vindue-memserver']. Adgangskoder er IKKE beskyttede – kun til test. */
 export class MemoryCloud {
-  constructor() { this.K = 'vindue-memserver'; this.cbs = []; this.backend = { push: (o, r) => this.mem().push(o, r), pull: (o, s) => this.mem().pull(o, s) }; }
+  constructor() { this.K = 'vindue-memserver'; this.cbs = []; this.backend = { push: (o, r) => this.mem().push(o, r), pushCas: (o, r) => this.mem().pushCas(o, r), pull: (o, s) => this.mem().pull(o, s) }; }
   st() { try { return JSON.parse(localStorage.getItem(this.K)) || { users: [], orgs: [], members: [], invites: [], rows: {}, clock: 0 }; } catch { return { users: [], orgs: [], members: [], invites: [], rows: {}, clock: 0 }; } }
   put(s) { localStorage.setItem(this.K, JSON.stringify(s)); }
   /** Kun til test: falsk e-conomic (slås til med localStorage 'vindue-fake-economic' = aftalenummer). */
@@ -98,7 +122,7 @@ export class MemoryCloud {
       if (op === 'options') { const l = (n) => [{ id: 1, name: n }]; return { layouts: l('Layout'), paymentTerms: l('Netto 8 dage'), vatZones: l('Indland'), customerGroups: l('Kunder'), products: [{ id: '1', name: 'Vinduespolering' }], journals: l('Kassekladde'), accounts: [{ id: 5800, name: 'Kasse', type: 'status' }] }; }
       throw new Error('Falsk e-conomic (test): ' + op); }; }
   mem() { const s = this.st(); const self = this; const m = new MemoryBackend(s); m.role = this.myRole || 'admin'; m.emp = this.myEmp || null;
-    return { push: async (o, rows) => { await m.push(o, rows); self.put(s); }, pull: (o, since) => m.pull(o, since) }; }
+    return { push: async (o, rows) => { await m.push(o, rows); self.put(s); }, pushCas: async (o, rows) => { const r = await m.pushCas(o, rows); self.put(s); return r; }, pull: (o, since) => m.pull(o, since) }; }
   uid() { return sessionStorage.getItem('vindue-memuser') || localStorage.getItem('vindue-memuser'); }
   async session() { const u = this.st().users.find((x) => x.id === this.uid()); return u ? { user: { id: u.id, email: u.email } } : null; }
   onAuth(cb) { this.cbs.push(cb); }

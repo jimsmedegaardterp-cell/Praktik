@@ -139,3 +139,107 @@ test('medarbejder: note til kunde og "meldt udsat" synkroniseres til admin (uden
   assert.equal(a.customerNotes.find((n) => n.id === 'n1').text, 'Ny kode 1234');
   const av = a.visits.find((x) => x.id === v.id); assert.equal(av.flag.note, 'Ikke hjemme'); assert.equal(av.status, 'planlagt'); assert.equal(av.plannedDate, v.plannedDate);
 });
+
+// ---------------- Konflikter (compare-and-swap) – review #103/#108: ingen tabt færdigmelding ----------------
+const adm = { id: 'u1', role: 'admin', employeeId: 'e1' }; const emp = { id: 'u2', role: 'medarbejder', employeeId: 'e2' };
+async function twoDevices() {
+  const server = new SY.MemoryBackend(); const org = 'o';
+  const pc = seedDb('2026-11-02'); const pcS = new SY.SyncEngine({ backend: server.as('admin'), state: { orgId: org }, role: 'admin' }); await pcS.sync(pc);
+  const ph = freshDb(); const phS = new SY.SyncEngine({ backend: server.as('medarbejder', 'e2'), state: { orgId: org }, role: 'medarbejder' }); await phS.sync(ph);
+  return { server, org, pc, pcS, ph, phS };
+}
+const complete = (ph, id) => { S.registerVisit(ph, emp, id, { result: 'udfoert', opId: 'p-' + id }); ph.audit.forEach((a) => (a.byEmp = 'e2')); };
+
+for (const order of ['medarbejder først', 'admin først']) test(`færdigmelding offline + admin flytter samme besøg offline (${order}) → færdigmeldingen bevares overalt`, async () => {
+  const { pc, pcS, ph, phS, server } = await twoDevices();
+  const v = ph.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt');
+  complete(ph, v.id); pc.visits.find((x) => x.id === v.id).plannedDate = '2026-11-20';
+  if (order === 'medarbejder først') { await phS.sync(ph); await pcS.sync(pc); } else { await pcS.sync(pc); await phS.sync(ph); await pcS.sync(pc); }
+  await phS.sync(ph);
+  assert.equal(pc.visits.find((x) => x.id === v.id).status, 'udfoert', 'admin');
+  assert.equal(ph.visits.find((x) => x.id === v.id).status, 'udfoert', 'telefon');
+  assert.equal(Object.values(server.store.rows).find((r) => r.kind === 'visit' && r.id === v.id).data.status, 'udfoert', 'server');
+  const c = [...pcS.s.conflicts, ...phS.s.conflicts].find((x) => x.id === v.id); assert.ok(c, 'konflikten er logget'); assert.ok(c.server || c.local);
+});
+
+test('færdigmelding af et besøg, som admin har optimeret væk (ny rytme) → besøget genskabes som udført, afløseren fjernes, ingen dobbelt gang', async () => {
+  for (const order of ['medarbejder først', 'admin først']) {
+    const { pc, pcS, ph, phS } = await twoDevices();
+    const a = pc.agreements.find((x) => x.routeId === 'r1' && x.intervalWeeks === 4);
+    const v = ph.visits.filter((x) => x.agreementId === a.id && x.status === 'planlagt' && x.plannedDate >= '2026-11-09').sort((x, y) => (x.plannedDate < y.plannedDate ? -1 : 1))[0];
+    complete(ph, v.id); // offline på telefonen
+    const anchor = new Date(Date.parse(a.anchorDate + 'T00:00:00Z') + 7 * 864e5).toISOString().slice(0, 10);
+    S.applyRouteMoves(pc, adm, [{ agreementIds: [a.id], addressId: a.addressId, anchors: { [a.id]: anchor } }], '2026-11-02', '2027-05-01', {}); // offline: optimering (+7 dage)
+    assert.ok(!pc.visits.some((x) => x.id === v.id), 'optimeringen har slettet det gamle besøg');
+    if (order === 'medarbejder først') { await phS.sync(ph); await pcS.sync(pc); } else { await pcS.sync(pc); await phS.sync(ph); await pcS.sync(pc); }
+    await phS.sync(ph); await pcS.sync(pc);
+    for (const [n, db] of [['admin', pc], ['telefon', ph]]) {
+      assert.equal(db.visits.find((x) => x.id === v.id)?.status, 'udfoert', `${order}/${n}: færdigmeldingen er bevaret`);
+      const near = db.visits.filter((x) => x.agreementId === a.id && x.id !== v.id && Math.abs(Date.parse(x.rhythmDate) - Date.parse(v.rhythmDate)) <= 14 * 864e5);
+      assert.deepEqual(near.map((x) => x.status), [], `${order}/${n}: ingen dobbelt gang`);
+    }
+    assert.ok(pcS.s.conflicts.some((c) => /afløst af færdigmeldt/.test(c.note)), 'fjernelsen er logget');
+  }
+});
+
+test('ændret på to admin-enheder → ingen overskrivning uset: konflikten logges med begge versioner', async () => {
+  const server = new SY.MemoryBackend(); const org = 'o';
+  const a = seedDb('2026-11-02'); const aS = new SY.SyncEngine({ backend: server.as('admin'), state: { orgId: org }, role: 'admin' }); await aS.sync(a);
+  const b = freshDb(); const bS = new SY.SyncEngine({ backend: server.as('admin'), state: { orgId: org }, role: 'admin' }); await bS.sync(b);
+  const id = a.customers[0].id; a.customers[0].notes = 'fra A'; b.customers.find((c) => c.id === id).notes = 'fra B';
+  await aS.sync(a); await bS.sync(b); await aS.sync(a);
+  const c = bS.s.conflicts.find((x) => x.id === id); assert.ok(c); assert.equal(c.server.notes, 'fra A'); assert.equal(c.local.notes, 'fra B');
+  assert.equal(a.customers.find((x) => x.id === id).notes, 'fra B'); assert.equal(b.customers.find((x) => x.id === id).notes, 'fra B');
+});
+
+test('sletning slår ikke en ændring fra en anden enhed; to forskellige færdigmeldinger → den første beholdes, den anden logges', async () => {
+  const r1 = SY.resolveConflict({ kind: 'customer', id: 'c', deleted: true, data: null }, { kind: 'customer', id: 'c', data: { id: 'c', notes: 'ny' }, deleted: false });
+  assert.equal(r1.take, 'server');
+  const done = (by) => ({ id: 'v', status: 'udfoert', completion: { by, at: '2026-11-03' }, history: [] });
+  const r2 = SY.resolveConflict({ kind: 'visit', id: 'v', data: done('e2') }, { kind: 'visit', id: 'v', data: done('e3'), deleted: false });
+  assert.equal(r2.take, 'server'); assert.match(r2.note, /to forskellige færdigmeldinger/);
+  const r3 = SY.resolveConflict({ kind: 'visit', id: 'v', data: { id: 'v', status: 'planlagt', plannedDate: 'x', history: [{ at: '2', action: 'flyttet' }] } }, { kind: 'visit', id: 'v', data: { id: 'v', status: 'planlagt', plannedDate: 'y', history: [{ at: '1', action: 'husk' }] } });
+  assert.equal(r3.take, 'local'); assert.deepEqual(r3.data.history.map((h) => h.action), ['husk', 'flyttet'], 'historik flettes');
+});
+
+test('tabt svar: skrivningen lykkedes, men svaret kom ikke → næste synk giver ingen konflikt og ingen dobbelt skrivning', async () => {
+  const server = new SY.MemoryBackend(); const org = 'o';
+  const pc = seedDb('2026-11-02'); const be = server.as('admin'); const pcS = new SY.SyncEngine({ backend: be, state: { orgId: org }, role: 'admin' }); await pcS.sync(pc);
+  pc.customers[0].notes = 'ny';
+  const real = be.pushCas.bind(be); let lose = true; be.pushCas = async (o, rows) => { const r = await real(o, rows); if (lose) { lose = false; throw new Error('netværk'); } return r; };
+  await assert.rejects(pcS.sync(pc), /netværk/);
+  const clock = server.store.clock; await pcS.sync(pc);
+  assert.equal(pcS.s.conflicts.length, 0); assert.equal(server.store.clock, clock, 'intet skrevet igen');
+});
+
+test('ny post med et id, der allerede findes (to enheder opretter samme kladde) → ikke overskrevet uset', async () => {
+  const server = new SY.MemoryBackend(); const org = 'o';
+  const a = seedDb('2026-11-02'); const aS = new SY.SyncEngine({ backend: server.as('admin'), state: { orgId: org }, role: 'admin' }); await aS.sync(a);
+  const b = freshDb(); const bS = new SY.SyncEngine({ backend: server.as('admin'), state: { orgId: org }, role: 'admin' }); await bS.sync(b);
+  a.vdraft = { vX: { result: 'udfoert', by: 'A' } }; b.vdraft = { vX: { result: 'udsat', by: 'B' } };
+  await aS.sync(a); await bS.sync(b);
+  const c = bS.s.conflicts.find((x) => x.kind === 'vdraft'); assert.ok(c); assert.equal(c.server.by, 'A');
+});
+
+test('medarbejder skriver til et besøg, der ikke længere er på egne ruter → afvist (RLS) og afstemt bagefter (som før)', async () => {
+  const { pc, pcS, ph, phS } = await twoDevices();
+  const v = ph.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt');
+  pc.routes.find((r) => r.id === 'r1').employeeId = 'e3'; await pcS.sync(pc); // admin flytter ruten til en anden
+  complete(ph, v.id);
+  await assert.rejects(phS.sync(ph), /row-level security/);
+  await phS.sync(ph); assert.ok(!ph.visits.some((x) => x.id === v.id), 'besøget er fjernet lokalt ved afstemningen');
+});
+
+test('opgradering (ingen kendte versioner endnu) med usynkede lokale ændringer → hentningen overskriver dem ikke; konflikt flettes', async () => {
+  const { pc, pcS, ph, phS, server, org } = await twoDevices();
+  const v = ph.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt');
+  complete(ph, v.id); await phS.sync(ph); // på serveren: udført
+  const c0 = pc.customers[0]; c0.notes = 'offline-note'; pc.visits.find((x) => x.id === v.id).plannedDate = '2026-12-01'; // admin offline
+  const st = JSON.parse(JSON.stringify(pcS.s)); delete st.ver; delete st.conflicts; // som en enhed fra før denne version
+  const up = new SY.SyncEngine({ backend: server.as('admin'), state: st, role: 'admin' }); await up.sync(pc);
+  assert.equal(pc.customers[0].notes, 'offline-note', 'den lokale note er ikke overskrevet');
+  assert.equal(Object.values(server.store.rows).find((r) => r.kind === 'customer' && r.id === c0.id).data.notes, 'offline-note', 'og er skrevet');
+  assert.equal(pc.visits.find((x) => x.id === v.id).status, 'udfoert', 'færdigmeldingen vinder over den lokale flytning');
+  assert.ok(up.s.conflicts.some((c) => c.id === v.id)); void org;
+  assert.ok(!up.s.conflicts.some((c) => c.id === c0.id), 'noten: serveren var uændret siden sidst → ingen falsk konflikt');
+});

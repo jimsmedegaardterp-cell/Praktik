@@ -1,6 +1,8 @@
 // Synkronisering mellem appens lokale data (db) og den fælles database (records-tabellen).
 // Appen virker lokalt (også offline); ændringer skubbes op, og andres ændringer hentes ned.
-// Konflikt: sidste skrivning vinder pr. post (kunde, besøg …) – tilstrækkeligt for få brugere; logges.
+// Konflikt: hver skrivning er betinget af den version (updated_at), enheden sidst så (compare-and-swap). Er posten ændret på
+// serveren imens, flettes den efter faste regler (fx: en endelig status på et besøg overskrives aldrig af planlægning), og
+// konflikten logges (state.conflicts + auditlog i appen). Intet overskrives uset.
 
 // Samlinger der er lister med id
 const LISTS = { customers: 'customer', addresses: 'address', agreements: 'agreement', routes: 'route', employees: 'employee', visits: 'visit',
@@ -88,12 +90,55 @@ export function hash(v) {
 const key = (r) => r.kind + '/' + r.id;
 
 const rhash = (data, emps) => hash(data) + '|' + (emps == null ? '*' : emps.join(','));
+
+/* ---------------- Konflikter: fletteregler ----------------
+ * local = { kind, id, data, deleted } (enhedens ændring), server = rækken som den står nu.
+ * Besøg: en endelig status (udført, delvis, forgæves, udsat, aflyst) slår planlægning og sletning – fra begge sider. To forskellige
+ * færdigmeldinger: serverens (første) beholdes, enhedens gemmes i konfliktloggen. Historik flettes. Ellers vinder enhedens ændring.
+ * Alle typer: en sletning slår ikke en ændring fra en anden enhed (posten beholdes).
+ */
+const isFinal = (v) => !!v && v.status !== 'planlagt';
+const mergeHistory = (a = [], b = []) => { const seen = new Set(); const out = []; for (const h of [...a, ...b]) { const k = canon(h); if (!seen.has(k)) { seen.add(k); out.push(h); } }
+  return out.sort((x, y) => (String(x.at) < String(y.at) ? -1 : String(x.at) > String(y.at) ? 1 : 0)); };
+export function resolveConflict(local, server) {
+  const L = local.deleted ? null : local.data; const Sv = !server || server.deleted ? null : server.data;
+  if (!Sv && !L) return { take: 'server', note: 'slettet begge steder' };
+  if (local.kind === 'visit') {
+    if (isFinal(Sv) && isFinal(L)) return canon(Sv.completion) === canon(L.completion) && Sv.status === L.status
+      ? { take: 'local', data: { ...L, history: mergeHistory(Sv.history, L.history) }, deleted: false, note: 'samme færdigmelding' }
+      : { take: 'server', note: 'to forskellige færdigmeldinger – den første er beholdt, den anden ligger i konfliktloggen' };
+    if (isFinal(Sv)) return { take: 'server', note: L ? 'besøget er færdigmeldt – planlægningen er ikke skrevet' : 'besøget er færdigmeldt – ikke slettet' };
+    if (isFinal(L)) return { take: 'local', data: { ...L, history: mergeHistory(Sv?.history, L.history) }, deleted: false, note: Sv ? 'færdigmeldingen vinder over planlægningen' : 'færdigmeldt besøg genskabt (var slettet/omplanlagt)' };
+    if (Sv && L) return { take: 'local', data: { ...L, history: mergeHistory(Sv.history, L.history) }, deleted: false, note: 'begge planlagt – enhedens plan vinder' };
+  }
+  if (!L) return { take: 'server', note: 'ændret på en anden enhed – ikke slettet' };
+  return { take: 'local', data: L, deleted: false, note: Sv ? 'ændret begge steder – enhedens ændring vinder' : 'slettet på en anden enhed – genskabt' };
+}
+const dayNo = (iso) => Math.round(Date.parse(iso + 'T00:00:00Z') / 864e5);
+/**
+ * Et færdigmeldt besøg fra en ældre rytme kommer tilbage (enheden havde det ikke længere, fx efter en optimering): den planlagte
+ * gang i den nye rytme for samme aftale (højst et halvt interval væk) er dets afløser og fjernes, så gangen ikke står dobbelt.
+ */
+export function dropReplacedOccurrence(db, v) {
+  if (!isFinal(v) || v.manual || !v.agreementId || !v.rhythmDate) return null;
+  const a = (db.agreements || []).find((x) => x.id === v.agreementId); if (!a?.intervalWeeks) return null;
+  const pre = a.idPrefix || a.id; if (String(v.id).startsWith(pre + '#')) return null; // samme rytme som nu → ingen afløser
+  const half = Math.max(1, Math.round((a.intervalWeeks * 7) / 2));
+  const twin = (db.visits || []).filter((w) => w.id !== v.id && w.agreementId === v.agreementId && w.status === 'planlagt' && !w.manual && String(w.id).startsWith(pre + '#')
+    && !(w.history || []).some((h) => h.action === 'flyttet') && w.rhythmDate && Math.abs(dayNo(w.rhythmDate) - dayNo(v.rhythmDate)) <= half)
+    .sort((x, y) => Math.abs(dayNo(x.rhythmDate) - dayNo(v.rhythmDate)) - Math.abs(dayNo(y.rhythmDate) - dayNo(v.rhythmDate)))[0];
+  if (!twin) return null;
+  db.visits = db.visits.filter((w) => w !== twin); return twin.id;
+}
 const STATE_V = 3; // v2: adgangsliste (emps); v3: hash uafhængig af nøglerækkefølge
+const MAX_CONFLICTS = 100;
 
 /**
  * SyncEngine
- *   backend: { pull(orgId, sinceIso) → rows[{kind,id,data,deleted,emps,updated_at}], push(orgId, rows[{kind,id,data,deleted,emps}]) }
- *   state:   { v, orgId, lastPull, hashes: { 'kind/id': hash } } – gemmes af kalderen
+ *   backend: { pull(orgId, sinceIso) → rows[{kind,id,data,deleted,emps,updated_at}],
+ *              pushCas(orgId, rows[{kind,id,data,deleted,emps,ver}]) → [{ ok, updated_at } | { ok:false, server: row|null }] }
+ *            ver = den updated_at, enheden sidst så (null = ny post → indsæt, aldrig overskriv). Uden pushCas: push (sidste vinder).
+ *   state:   { v, orgId, lastPull, hashes: { 'kind/id': hash }, ver: { 'kind/id': updated_at }, conflicts: [...] } – gemmes af kalderen
  *   role:    'admin' | 'medarbejder' (medarbejder skubber kun tilladte typer)
  * Første synk på en enhed (eller efter formatskift) henter FØR den skubber, så en ny/tom enhed ikke overskriver firmaets data.
  * Medarbejdere laver en fuld afstemning første gang pr. opstart: poster de ikke længere har adgang til, fjernes lokalt.
@@ -103,7 +148,11 @@ export class SyncEngine {
     this.b = backend; this.s = state; this.role = role;
     if (this.s.v !== STATE_V) { this.s.v = STATE_V; this.s.lastPull = null; this.s.hashes = {}; }
     this.s.hashes ||= {}; this.reconciled = false;
+    // versioner til betinget skrivning; mangler de (ældre version), hentes alt først, så de kendes, før der skrives
+    if (!this.s.ver) { this.s.ver = {}; if (this.s.lastPull) { this.s.lastPull = null; this.pullFirst = true; } }
+    this.s.conflicts ||= []; this.newConflicts = [];
   }
+  logConflict(c) { this.newConflicts.push(c); this.s.conflicts.push(c); if (this.s.conflicts.length > MAX_CONFLICTS) this.s.conflicts.splice(0, this.s.conflicts.length - MAX_CONFLICTS); }
   /** Hvad er ændret lokalt siden sidste synk? */
   pending(db) {
     const now = toRecords(db); const seen = new Set(); const changed = [];
@@ -123,6 +172,7 @@ export class SyncEngine {
     return admin ? changed : changed.filter((r) => EMPLOYEE_KINDS.has(r.kind));
   }
   async push(db) {
+    if (this.b.pushCas) return this.pushCas(db);
     const out = this.pending(db); let pushed = 0;
     for (let i = 0; i < out.length; i += 400) {
       const batch = out.slice(i, i + 400);
@@ -132,11 +182,57 @@ export class SyncEngine {
     }
     return pushed;
   }
+  /** Betinget skrivning pr. post; konflikter flettes (resolveConflict), skrives igen mod serverens nye version, og logges. */
+  async pushCas(db) {
+    let queue = this.pending(db).map((r) => ({ ...r, ver: this.s.ver[key(r)] ?? null })); let pushed = 0;
+    for (let round = 0; queue.length; round++) {
+      if (round >= 4) throw new Error(`Synk: ${queue.length} post(er) blev ved med at være i konflikt – prøv igen`);
+      const retry = [];
+      for (let i = 0; i < queue.length; i += 400) {
+        const batch = queue.slice(i, i + 400);
+        const res = await this.b.pushCas(this.s.orgId, batch.map(({ kind, id, data, deleted, emps, ver }) => ({ kind, id, data, deleted: !!deleted, emps: emps ?? null, ver })));
+        batch.forEach((r, j) => {
+          const x = res[j]; const k = key(r);
+          if (x.ok) { if (r.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = r._h; this.s.ver[k] = x.updated_at; pushed++; return; }
+          if (!x.server) {
+            // usynlig for denne bruger (adgang ændret) → som før: afvist, afstem ved næste synk. Admin: rækken findes ikke → indsæt.
+            if (this.role !== 'admin') throw new Error('new row violates row-level security policy');
+            delete this.s.ver[k]; retry.push({ ...r, ver: null }); return;
+          }
+          const sv = x.server;
+          // svaret på en tidligere skrivning gik tabt: serveren har allerede præcis enhedens version → ingen konflikt
+          if (!!sv.deleted === !!r.deleted && (r.deleted || hash(sv.data) === hash(r.data)) && canon(sv.emps ?? null) === canon(r.emps ?? null)) {
+            if (r.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = r._h; this.s.ver[k] = sv.updated_at; pushed++; return; }
+          // serverens data er uændret siden enheden sidst så posten (kun versionen/adgangen er ny) → skriv igen uden konflikt
+          const base = this.s.hashes[k]?.split('|')[0];
+          if (base && !sv.deleted && hash(sv.data) === base) { retry.push({ ...r, ver: sv.updated_at }); return; }
+          const m = resolveConflict(r, sv);
+          this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: m.take, note: m.note, local: r.deleted ? null : r.data, server: sv.deleted ? null : sv.data });
+          if (m.take === 'server') {
+            const had = this.role === 'admin' && r.kind === 'visit' && r.deleted; applyRecords(db, [sv]); this.s.ver[k] = sv.updated_at;
+            if (sv.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = rhash(sv.data, sv.emps ?? null);
+            if (had && !sv.deleted) { const gone = dropReplacedOccurrence(db, sv.data); if (gone) { this._dropped = true; this.logConflict({ at: new Date().toISOString(), kind: 'visit', id: gone, take: 'server', note: `planlagt gang fjernet – afløst af færdigmeldt besøg ${r.id}` }); } }
+            return;
+          }
+          applyRecords(db, [{ kind: r.kind, id: r.id, data: m.data, deleted: m.deleted }]);
+          retry.push({ ...r, data: m.data, deleted: m.deleted, _h: rhash(m.data, r.emps ?? null), ver: sv.updated_at });
+        });
+      }
+      queue = retry;
+    }
+    // en afløser er fjernet lokalt → fjernelsen skrives med det samme (ellers henter pull den straks igen)
+    if (this._dropped) { this._dropped = false; pushed += await this.pushCas(db); }
+    return pushed;
+  }
   async pull(db) {
     const full = !this.s.lastPull || (this.role !== 'admin' && !this.reconciled);
     // hent med lidt overlap, så samtidige skrivninger ikke tabes
     const since = full ? null : new Date(new Date(this.s.lastPull).getTime() - 60000).toISOString();
-    const rows = await this.b.pull(this.s.orgId, since);
+    const rows0 = await this.b.pull(this.s.orgId, since);
+    // lokale ændringer, der endnu ikke er skrevet, overskrives aldrig af en hentning: de skrives bagefter betinget (konflikt → fletning).
+    // Deres version opdateres heller ikke, så den betingede skrivning opdager serverens nyere ændring. (Kun på en enhed, der har synket før.)
+    const pend = this.b.pushCas && Object.keys(this.s.hashes).length ? new Set(this.pending(db).map(key)) : new Set();
+    const rows = rows0.filter((r) => !pend.has(key(r)));
     const local = new Map(toRecords(db).map((r) => [key(r), hash(r.data)]));
     const settingsAfter = (d) => { const t = applyRecords({ settings: db.settings, templates: db.templates, closedDays: db.closedDays, closedInfo: db.closedInfo }, [{ kind: 'settings', id: 'main', data: d }]);
       return hash({ settings: t.settings || {}, templates: t.templates || {}, closedDays: t.closedDays || [], closedInfo: t.closedInfo || {} }); };
@@ -148,9 +244,13 @@ export class SyncEngine {
       for (const k of local.keys()) if (!there.has(k) && !k.startsWith('settings/')) { const [kind, ...rest] = k.split('/'); incoming.push({ kind, id: rest.join('/'), deleted: true }); delete this.s.hashes[k]; }
       this.reconciled = true;
     }
+    // færdigmeldte besøg fra en ældre rytme, som enheden ikke havde (slettet ved optimering): deres afløser i den nye rytme fjernes
+    // (kun admin, og kun besøg admin har kendt og selv fjernet – ikke ved første hentning eller ændret adgang)
+    const back = this.role !== 'admin' ? [] : incoming.filter((r) => r.kind === 'visit' && !r.deleted && isFinal(r.data) && !local.has(key(r)) && this.s.ver[key(r)]);
     applyRecords(db, incoming);
-    for (const r of rows) { const k = key(r); if (r.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = rhash(r.data, r.emps ?? null); }
-    for (const r of rows) if (!this.s.lastPull || r.updated_at > this.s.lastPull) this.s.lastPull = r.updated_at;
+    for (const r of back) { const gone = dropReplacedOccurrence(db, r.data); if (gone) this._dropped = true; if (gone) this.logConflict({ at: new Date().toISOString(), kind: 'visit', id: gone, take: 'server', note: `planlagt gang fjernet – afløst af færdigmeldt besøg ${r.id}` }); }
+    for (const r of rows) { const k = key(r); this.s.ver[k] = r.updated_at; if (r.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = rhash(r.data, r.emps ?? null); }
+    for (const r of rows0) if (!this.s.lastPull || r.updated_at > this.s.lastPull) this.s.lastPull = r.updated_at;
     if (!this.s.lastPull) this.s.lastPull = new Date(0).toISOString();
     return incoming.length;
   }
@@ -165,6 +265,7 @@ export class SyncEngine {
       throw e;
     }
     const pulled = await this.pull(db);
+    if (this._dropped) { this._dropped = false; pushed += await this.push(db); } // afløsere fjernet ved hentningen → skriv fjernelsen
     return { pushed, pulled };
   }
 }
@@ -188,6 +289,20 @@ export class MemoryBackend {
       const t = new Date(Date.UTC(2026, 0, 1) + ++this.store.clock * 1000).toISOString();
       this.store.rows[k] = { ...JSON.parse(JSON.stringify(r)), data: jsonb(r.data), org_id: orgId, updated_at: t };
     }
+  }
+  /** Som Supabase: betinget opdatering (updated_at = ver), indsæt uden overskrivning; 0 rækker → serverens række (hvis synlig). */
+  async pushCas(orgId, rows) {
+    const out = [];
+    for (const r of rows) {
+      const k = orgId + '|' + r.kind + '/' + r.id; const old = this.store.rows[k];
+      if (old && !this.sees(old)) { out.push({ ok: false, server: null }); continue; } // RLS: rækken ses ikke → 0 rækker, intet at hente
+      if (old ? r.ver !== old.updated_at : r.ver) { out.push({ ok: false, server: old ? JSON.parse(JSON.stringify(old)) : null }); continue; }
+      if (this.role !== 'admin' && (!EMPLOYEE_KINDS.has(r.kind) || !(r.emps || []).includes(this.emp))) throw new Error('new row violates row-level security policy');
+      const t = new Date(Date.UTC(2026, 0, 1) + ++this.store.clock * 1000).toISOString();
+      const { ver, ...row } = r; this.store.rows[k] = { ...JSON.parse(JSON.stringify(row)), data: jsonb(r.data), org_id: orgId, updated_at: t };
+      out.push({ ok: true, updated_at: t });
+    }
+    return out;
   }
   async pull(orgId, since) {
     return Object.values(this.store.rows).filter((r) => r.org_id === orgId && (!since || r.updated_at > since) && this.sees(r)).map((r) => JSON.parse(JSON.stringify(r)));
