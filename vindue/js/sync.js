@@ -123,19 +123,33 @@ export function resolveConflict(local, server) {
 }
 const dayNo = (iso) => Math.round(Date.parse(iso + 'T00:00:00Z') / 864e5);
 /**
- * Et færdigmeldt besøg fra en ældre rytme kommer tilbage (enheden havde det ikke længere, fx efter en optimering): den planlagte
- * gang i den nye rytme for samme aftale (højst et halvt interval væk) er dets afløser og fjernes, så gangen ikke står dobbelt.
+ * Et registreret besøg fra en ældre rytme kommer tilbage (enheden havde det ikke længere, fx efter en optimering), og den nye rytme
+ * har en planlagt gang for samme aftale højst et halvt interval væk:
+ *  - udført/delvis/forgæves/aflyst: gangen er brugt → den nye planlagte gang er en dublet og fjernes;
+ *  - udsat: gangen er stadig åben → den nye planlagte gang BEHOLDES og overtager udsættelsen (historik med den gamle gangs id og dato);
+ *    den gamle, udsatte gang fjernes, så kunden ikke står dobbelt;
+ *  - to lige nære kandidater: intet ændres, konflikt logges (admin afgør).
+ * Returnerer null eller { removed?: id, twin?: id, note }.
  */
 export function dropReplacedOccurrence(db, v) {
   if (!isFinal(v) || v.manual || !v.agreementId || !v.rhythmDate) return null;
   const a = (db.agreements || []).find((x) => x.id === v.agreementId); if (!a?.intervalWeeks) return null;
   const pre = a.idPrefix || a.id; if (String(v.id).startsWith(pre + '#')) return null; // samme rytme som nu → ingen afløser
-  const half = Math.max(1, Math.round((a.intervalWeeks * 7) / 2));
-  const twin = (db.visits || []).filter((w) => w.id !== v.id && w.agreementId === v.agreementId && w.status === 'planlagt' && !w.manual && String(w.id).startsWith(pre + '#')
-    && !(w.history || []).some((h) => h.action === 'flyttet') && w.rhythmDate && Math.abs(dayNo(w.rhythmDate) - dayNo(v.rhythmDate)) <= half)
-    .sort((x, y) => Math.abs(dayNo(x.rhythmDate) - dayNo(v.rhythmDate)) - Math.abs(dayNo(y.rhythmDate) - dayNo(v.rhythmDate)))[0];
-  if (!twin) return null;
-  db.visits = db.visits.filter((w) => w !== twin); return twin.id;
+  const half = Math.max(1, Math.round((a.intervalWeeks * 7) / 2)); const dist = (w) => Math.abs(dayNo(w.rhythmDate) - dayNo(v.rhythmDate));
+  const cands = (db.visits || []).filter((w) => w.id !== v.id && w.agreementId === v.agreementId && w.status === 'planlagt' && !w.manual && String(w.id).startsWith(pre + '#')
+    && !(w.history || []).some((h) => h.action === 'flyttet') && w.rhythmDate && dist(w) <= half).sort((x, y) => dist(x) - dist(y));
+  if (!cands.length) return null;
+  if (cands.length > 1 && dist(cands[1]) === dist(cands[0]))
+    return { note: `"${v.status}" besøg ${v.id} (${v.plannedDate}) fra en ældre rytme – to lige nære planlagte gange (${cands[0].id}, ${cands[1].id}); intet ændret, afgør i kalenderen` };
+  const twin = cands[0];
+  if (v.status === 'udsat') {
+    const moved = (v.history || []).filter((h) => h.action === 'udsat').map((h) => ({ ...h, from: v.id, fromDate: v.plannedDate, note: `${h.note ? h.note + ' – ' : ''}overført fra udsat gang ${v.plannedDate}` }));
+    db.visits = db.visits.map((w) => (w === twin ? { ...w, history: mergeHistory(w.history, moved.length ? moved : [{ at: new Date().toISOString(), action: 'udsat', from: v.id, fromDate: v.plannedDate, note: `overført fra udsat gang ${v.plannedDate}` }]) } : w))
+      .filter((w) => w.id !== v.id);
+    return { removed: v.id, twin: twin.id, note: `udsat gang ${v.id} (${v.plannedDate}) fra en ældre rytme er overført til den planlagte gang ${twin.id} (${twin.plannedDate}), som er beholdt` };
+  }
+  db.visits = db.visits.filter((w) => w !== twin);
+  return { removed: twin.id, note: `planlagt gang ${twin.id} (${twin.plannedDate}) fjernet – afløst af "${v.status}" besøg ${v.id}` };
 }
 const STATE_V = 3; // v2: adgangsliste (emps); v3: hash uafhængig af nøglerækkefølge
 const MAX_CONFLICTS = 100;
@@ -170,8 +184,8 @@ export class SyncEngine {
       if (!admin) {
         // medarbejder: kun egne dataændringer skubbes; adgangslisten styres af admin (lokalt kendes ikke alt)
         if (old && old.split('|')[0] === h.split('|')[0]) continue;
-        const prev = old ? old.split('|')[1] : '';
-        if (prev && prev !== '*') { r.emps = [...new Set([...(r.emps || []), ...prev.split(',')])].sort(); h = rhash(r.data, r.emps); }
+        // eksisterende post: skriv med den adgangsliste, serveren sidst viste (kun admin ændrer adgang – håndhæves også i databasen)
+        if (old) { const prev = old.split('|')[1]; r.emps = prev === '*' ? null : prev ? prev.split(',') : []; h = rhash(r.data, r.emps); }
       }
       changed.push({ ...r, _h: h });
     }
@@ -232,7 +246,7 @@ export class SyncEngine {
           if (m.take === 'server') {
             const had = this.role === 'admin' && r.kind === 'visit' && r.deleted; applyRecords(db, [sv]); this.s.ver[k] = sv.updated_at;
             if (sv.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = rhash(sv.data, sv.emps ?? null);
-            if (had && !sv.deleted) { const gone = dropReplacedOccurrence(db, sv.data); if (gone) { this._dropped = true; nowMap = null; this.logConflict({ at: new Date().toISOString(), kind: 'visit', id: gone, take: 'server', note: `planlagt gang fjernet – afløst af færdigmeldt besøg ${r.id}` }); } }
+            if (had && !sv.deleted) { const g = dropReplacedOccurrence(db, sv.data); if (g) { if (g.removed) { this._dropped = true; nowMap = null; } this.logConflict({ at: new Date().toISOString(), kind: 'visit', id: g.removed || r.id, take: 'server', note: g.note }); } }
             return;
           }
           applyRecords(db, [{ kind: r.kind, id: r.id, data: m.data, deleted: m.deleted }]);
@@ -270,7 +284,7 @@ export class SyncEngine {
     // (kun admin, og kun besøg admin har kendt og selv fjernet – ikke ved første hentning eller ændret adgang)
     const back = this.role !== 'admin' ? [] : incoming.filter((r) => r.kind === 'visit' && !r.deleted && isFinal(r.data) && !local.has(key(r)) && this.s.ver[key(r)]);
     applyRecords(db, incoming);
-    for (const r of back) { const gone = dropReplacedOccurrence(db, r.data); if (gone) this._dropped = true; if (gone) this.logConflict({ at: new Date().toISOString(), kind: 'visit', id: gone, take: 'server', note: `planlagt gang fjernet – afløst af færdigmeldt besøg ${r.id}` }); }
+    for (const r of back) { const g = dropReplacedOccurrence(db, r.data); if (!g) continue; if (g.removed) this._dropped = true; this.logConflict({ at: new Date().toISOString(), kind: 'visit', id: g.removed || r.id, take: 'server', note: g.note }); }
     for (const r of rows) { const k = key(r); this.s.ver[k] = r.updated_at; if (r.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = rhash(r.data, r.emps ?? null); }
     for (const r of rows0) if (!this.s.lastPull || r.updated_at > this.s.lastPull) this.s.lastPull = r.updated_at;
     if (!this.s.lastPull) this.s.lastPull = new Date(0).toISOString();
@@ -306,10 +320,11 @@ export class MemoryBackend {
   async push(orgId, rows) {
     for (const r of rows) {
       const k = orgId + '|' + r.kind + '/' + r.id; const old = this.store.rows[k];
-      if (this.role !== 'admin' && (!EMPLOYEE_KINDS.has(r.kind) || (old && !this.sees(old)) || !(r.emps || []).includes(this.emp)))
+      const emps = this.role !== 'admin' && old ? old.emps ?? null : r.emps ?? null; // som records_guard i databasen
+      if (this.role !== 'admin' && (!EMPLOYEE_KINDS.has(r.kind) || (old && !this.sees(old)) || !(emps || []).includes(this.emp)))
         throw new Error('new row violates row-level security policy');
       const t = new Date(Date.UTC(2026, 0, 1) + ++this.store.clock * 1000).toISOString();
-      this.store.rows[k] = { ...JSON.parse(JSON.stringify(r)), data: jsonb(r.data), org_id: orgId, updated_at: t };
+      this.store.rows[k] = { ...JSON.parse(JSON.stringify(r)), emps, data: jsonb(r.data), org_id: orgId, updated_at: t };
     }
   }
   /** Som Supabase: betinget opdatering (updated_at = ver), indsæt uden overskrivning; 0 rækker → serverens række (hvis synlig). */
@@ -319,9 +334,10 @@ export class MemoryBackend {
       const k = orgId + '|' + r.kind + '/' + r.id; const old = this.store.rows[k];
       if (old && !this.sees(old)) { out.push({ ok: false, server: null }); continue; } // RLS: rækken ses ikke → 0 rækker, intet at hente
       if (old ? r.ver !== old.updated_at : r.ver) { out.push({ ok: false, server: old ? JSON.parse(JSON.stringify(old)) : null }); continue; }
-      if (this.role !== 'admin' && (!EMPLOYEE_KINDS.has(r.kind) || !(r.emps || []).includes(this.emp))) throw new Error('new row violates row-level security policy');
+      const emps = this.role !== 'admin' && old ? old.emps ?? null : r.emps ?? null; // som records_guard i databasen
+      if (this.role !== 'admin' && (!EMPLOYEE_KINDS.has(r.kind) || !(emps || []).includes(this.emp))) throw new Error('new row violates row-level security policy');
       const t = new Date(Date.UTC(2026, 0, 1) + ++this.store.clock * 1000).toISOString();
-      const { ver, ...row } = r; this.store.rows[k] = { ...JSON.parse(JSON.stringify(row)), data: jsonb(r.data), org_id: orgId, updated_at: t };
+      const { ver, ...row } = r; this.store.rows[k] = { ...JSON.parse(JSON.stringify(row)), emps, data: jsonb(r.data), org_id: orgId, updated_at: t };
       out.push({ ok: true, updated_at: t });
     }
     return out;

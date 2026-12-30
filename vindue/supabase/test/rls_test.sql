@@ -49,15 +49,24 @@ do $$ declare v timestamptz; v2 timestamptz; v3 timestamptz; n int; begin
   begin insert into public.records(org_id, kind, id, data, emps) values ('11111111-1111-1111-1111-111111111111', 'visit', 'v2', '{}', '{e2}');
     raise exception 'FEJL 8: dublet indsat';
   exception when unique_violation then null; end;
-  -- 6. medarbejder kan ikke fjerne sig selv/ændre adgang til noget uden sig selv; skrivning med serverens adgangsliste (inkl. sig selv) virker
+  -- 6. kun admin ændrer adgangslisten: medarbejderens emps ignoreres – hverken at give andre adgang, fjerne sig selv eller andre
   select updated_at into v from public.records where kind = 'visit' and id = 'v3';
-  begin update public.records set emps = '{e3}' where kind = 'visit' and id = 'v3' and updated_at = v; raise exception 'FEJL 9: e2 ændrede adgangen til kun e3';
+  update public.records set data = '{"status":"planlagt","x":1}', emps = '{e2,e3}' where kind = 'visit' and id = 'v3' and updated_at = v returning updated_at into v;
+  if v is null then raise exception 'FEJL 9a: dataændring med emps afvist'; end if;
+  if (select emps from public.records where kind = 'visit' and id = 'v3') <> '{e2}' then raise exception 'FEJL 9: e2 gav e3 adgang'; end if;
+  update public.records set emps = '{e3}' where kind = 'visit' and id = 'v3' returning updated_at into v;
+  if (select emps from public.records where kind = 'visit' and id = 'v3') <> '{e2}' then raise exception 'FEJL 22: e2 ændrede adgangen til kun e3'; end if;
+  update public.records set emps = null where kind = 'visit' and id = 'v3';
+  if (select emps from public.records where kind = 'visit' and id = 'v3') is null then raise exception 'FEJL 23: e2 gjorde besøget synligt for alle'; end if;
+  begin update public.records set kind = 'audit' where kind = 'visit' and id = 'v3'; raise exception 'FEJL 24: e2 ændrede postens type';
+  exception when insufficient_privilege then null; end;
+  begin update public.records set id = 'v9' where kind = 'visit' and id = 'v3'; raise exception 'FEJL 25: e2 ændrede postens id';
   exception when insufficient_privilege then null; end;
   -- 7. typer, en medarbejder ikke må skrive (kunde): 0 rækker, men læsbar
   update public.records set data = '{"name":"X"}' where kind = 'customer' and id = 'c1';
   get diagnostics n = row_count; if n <> 0 then raise exception 'FEJL 10: e2 ændrede en kunde'; end if;
   -- 8. sletning af eget besøg markeres (deleted = true) og er tilladt
-  update public.records set deleted = true where kind = 'visit' and id = 'v3' and updated_at = v returning updated_at into v2;
+  update public.records set deleted = true where kind = 'visit' and id = 'v3' returning updated_at into v2;
   if v2 is null then raise exception 'FEJL 11: e2 kunne ikke markere eget besøg slettet'; end if;
 end $$;
 reset role;
@@ -70,6 +79,7 @@ do $$ declare v timestamptz; v2 timestamptz; n int; begin
   if v is null then raise exception 'FEJL 12: admin kan ikke se alt'; end if;
   update public.records set emps = '{e3}' where kind = 'visit' and id = 'v1' returning updated_at into v2;
   if v2 is null then raise exception 'FEJL 13: admin kunne ikke ændre adgang'; end if;
+  insert into public.records(org_id, kind, id, data, emps) values ('11111111-1111-1111-1111-111111111111', 'visit', 'v4', '{"status":"planlagt"}', '{e2,e3}');
   update public.records set data = '{"name":"Ny"}' where kind = 'customer' and id = 'c1' returning updated_at into v2;
   if v2 is null then raise exception 'FEJL 14: admin kunne ikke ændre kunde'; end if;
   -- ny post (admin) og dublet
@@ -84,6 +94,15 @@ do $$ declare n int; begin
   if exists (select 1 from public.records where kind = 'visit' and id = 'v1') then raise exception 'FEJL 16: e2 ser stadig v1 efter adgangsændring'; end if;
   update public.records set data = '{"status":"udfoert"}' where kind = 'visit' and id = 'v1';
   get diagnostics n = row_count; if n <> 0 then raise exception 'FEJL 17: e2 skrev på v1 efter adgangsændring'; end if;
+  update public.records set emps = '{e2}' where kind = 'visit' and id = 'v4';
+  if (select emps from public.records where kind = 'visit' and id = 'v4') <> '{e2,e3}' then raise exception 'FEJL 26: e2 fjernede e3''s adgang'; end if;
+end $$;
+reset role;
+set role authenticated;
+set request.jwt.claims to '{"sub":"a0000000-0000-0000-0000-000000000003","aal":"aal1"}';
+do $$ begin
+  if not exists (select 1 from public.records where kind = 'visit' and id = 'v4') then raise exception 'FEJL 27: e3 ser ikke besøg, admin har delt'; end if;
+  if exists (select 1 from public.records where kind = 'visit' and id = 'v3') then raise exception 'FEJL 28: e3 ser e2''s besøg'; end if;
 end $$;
 reset role;
 
@@ -99,4 +118,4 @@ set role anon;
 do $$ begin perform 1 from public.records; raise exception 'FEJL 20: anon kan læse records';
 exception when insufficient_privilege then null; end $$;
 reset role;
-select 'RLS-TEST OK: 21 kontroller bestået' as resultat;
+select 'RLS-TEST OK: 29 kontroller bestået' as resultat;

@@ -178,8 +178,62 @@ test('færdigmelding af et besøg, som admin har optimeret væk (ny rytme) → b
       const near = db.visits.filter((x) => x.agreementId === a.id && x.id !== v.id && Math.abs(Date.parse(x.rhythmDate) - Date.parse(v.rhythmDate)) <= 14 * 864e5);
       assert.deepEqual(near.map((x) => x.status), [], `${order}/${n}: ingen dobbelt gang`);
     }
-    assert.ok(pcS.s.conflicts.some((c) => /afløst af færdigmeldt/.test(c.note)), 'fjernelsen er logget');
+    assert.ok(pcS.s.conflicts.some((c) => /afløst af "udfoert" besøg/.test(c.note)), "fjernelsen er logget");
   }
+});
+
+/** Telefonen registrerer `result` på et besøg offline; admin optimerer aftalen offline (ankeret flyttes `shift` dage). */
+async function rhythmCase(result, shift, order, pick = (vs) => vs[0]) {
+  const { pc, pcS, ph, phS, server } = await twoDevices();
+  const a = pc.agreements.find((x) => x.routeId === 'r1' && x.intervalWeeks === 4);
+  const v = pick(ph.visits.filter((x) => x.agreementId === a.id && x.status === 'planlagt' && x.plannedDate >= '2026-11-09').sort((x, y) => (x.plannedDate < y.plannedDate ? -1 : 1)));
+  if (result === 'udsat') { S.registerVisit(ph, emp, v.id, { result: 'udsat', opId: 'p-u', note: 'regn' }); ph.audit.forEach((x) => (x.byEmp = 'e2')); } else complete(ph, v.id);
+  const anchor = new Date(Date.parse(a.anchorDate + 'T00:00:00Z') + shift * 864e5).toISOString().slice(0, 10);
+  S.applyRouteMoves(pc, adm, [{ agreementIds: [a.id], addressId: a.addressId, anchors: { [a.id]: anchor } }], '2026-11-02', '2027-05-01', {});
+  if (order === 'medarbejder først') { await phS.sync(ph); await pcS.sync(pc); } else { await pcS.sync(pc); await phS.sync(ph); await pcS.sync(pc); }
+  await phS.sync(ph); await pcS.sync(pc); await phS.sync(ph);
+  const srv = Object.values(server.store.rows).filter((r) => r.kind === 'visit' && !r.deleted).map((r) => r.data);
+  const near = (vs) => vs.filter((x) => x.agreementId === a.id && x.id !== v.id && Math.abs(Date.parse(x.rhythmDate) - Date.parse(v.rhythmDate)) <= 14 * 864e5);
+  return { pc, ph, pcS, v, a, srv, near };
+}
+
+for (const order of ['medarbejder først', 'admin først']) test(`udsat gang + rytmeskift (${order}) → den nye planlagte gang beholdes og overtager udsættelsen; ingen dobbelt åben gang`, async () => {
+  const { pc, ph, pcS, v, srv, near } = await rhythmCase('udsat', 3, order);
+  for (const [n, vs] of [['admin', pc.visits], ['telefon', ph.visits], ['server', srv]]) {
+    const nn = near(vs); assert.equal(nn.length, 1, `${n}: præcis én ny gang`); assert.equal(nn[0].status, 'planlagt', `${n}: den nye gang er planlagt`);
+    assert.ok(nn[0].history.some((h) => h.action === 'udsat' && h.from === v.id && h.fromDate === v.plannedDate), `${n}: udsættelsen er overført med den gamle gangs id og dato`);
+    assert.ok(!vs.some((x) => x.id === v.id), `${n}: den gamle udsatte gang er fjernet`);
+  }
+  assert.ok(pcS.s.conflicts.some((c) => /overført til den planlagte gang/.test(c.note)), 'overførslen er logget');
+});
+
+for (const result of ['udfoert', 'udsat']) test(`"${result}" + rytmeskift med to lige nære nye gange → intet slettes, konflikt logges`, async () => {
+  const { pc, pcS, v, near } = await rhythmCase(result, 14, 'medarbejder først', (vs) => vs[1]);
+  const nn = near(pc.visits); assert.equal(nn.length, 2, 'begge nye gange er beholdt'); assert.ok(nn.every((x) => x.status === 'planlagt'));
+  assert.equal(pc.visits.find((x) => x.id === v.id)?.status, result, 'den registrerede gang er beholdt');
+  assert.ok(pcS.s.conflicts.some((c) => /to lige nære planlagte gange/.test(c.note)), 'tvetydigheden er logget');
+});
+
+test('fordeling: medarbejder tilføjer en kollega på besøget → adgangslisten ændres ikke af medarbejderen, men af admins enhed; kollegaen ser besøget bagefter', async () => {
+  const { pc, pcS, ph, phS, server } = await twoDevices();
+  const e3 = freshDb(); const e3S = new SY.SyncEngine({ backend: server.as('medarbejder', 'e3'), state: { orgId: 'o' }, role: 'medarbejder' }); await e3S.sync(e3);
+  const v = ph.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt');
+  const row = () => Object.values(server.store.rows).find((r) => r.kind === 'visit' && r.id === v.id);
+  S.registerVisit(ph, emp, v.id, { result: 'udfoert', opId: 'p-f', split: [{ employeeId: 'e2', pct: 50 }, { employeeId: 'e3', pct: 50 }] }); ph.audit.forEach((x) => (x.byEmp = 'e2'));
+  await phS.sync(ph);
+  assert.equal(row().data.status, 'udfoert'); assert.ok(!row().emps.includes('e3'), 'medarbejderen har ikke selv givet e3 adgang');
+  await e3S.sync(e3); assert.ok(!e3.visits.some((x) => x.id === v.id), 'e3 ser det ikke endnu');
+  await pcS.sync(pc); await pcS.sync(pc);
+  assert.ok(row().emps.includes('e3'), 'admins enhed har sat adgangen ud fra fordelingen');
+  await e3S.sync(e3); assert.equal(e3.visits.find((x) => x.id === v.id)?.status, 'udfoert', 'e3 ser besøget');
+  await phS.sync(ph); assert.equal(ph.visits.find((x) => x.id === v.id)?.status, 'udfoert');
+});
+
+test('medarbejder kan ikke ændre adgangslisten, heller ikke med en ældre app-version (serveren ignorerer det)', async () => {
+  const { ph, phS, server } = await twoDevices(); const v = ph.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt');
+  const row = () => Object.values(server.store.rows).find((r) => r.kind === 'visit' && r.id === v.id); const before = row().emps;
+  const res = await phS.b.pushCas('o', [{ kind: 'visit', id: v.id, data: { ...row().data, note: 'x' }, deleted: false, emps: ['e2', 'e3'], ver: row().updated_at }]);
+  assert.ok(res[0].ok); assert.deepEqual(row().emps, before, 'adgangslisten er uændret'); assert.equal(row().data.note, 'x', 'dataændringen er skrevet');
 });
 
 test('ændret på to admin-enheder → ingen overskrivning uset: konflikten logges med begge versioner', async () => {

@@ -64,6 +64,22 @@ end $$;
 drop trigger if exists records_touch on public.records;
 create trigger records_touch before insert or update on public.records for each row execute function public.records_touch();
 
+-- Kun admin ændrer adgangslisten (emps) og nøglen på en eksisterende række. En medarbejders ændring af emps ignoreres (rækken beholder
+-- serverens liste), så en medarbejder hverken kan give andre adgang eller fjerne den. Legitim fordeling (fx en medhjælper på besøget)
+-- sættes af admins enhed, som beregner listen ud fra data ved næste synk. Bagudkompatibel: ældre app-versioner virker uændret.
+create or replace function public.records_guard() returns trigger language plpgsql as $$
+begin
+  if not public.is_admin(old.org_id) then
+    if new.org_id is distinct from old.org_id or new.kind is distinct from old.kind or new.id is distinct from old.id then
+      raise exception 'Kun admin kan flytte en post' using errcode = '42501';
+    end if;
+    new.emps := old.emps;
+  end if;
+  return new;
+end $$;
+drop trigger if exists records_guard on public.records;
+create trigger records_guard before update on public.records for each row execute function public.records_guard();
+
 -- To-trinslogin: har brugeren en godkendt enhed (TOTP), kræves at koden er indtastet i denne session (aal2)
 create or replace function public.mfa_ok() returns boolean language sql stable security definer set search_path = public as $$
   select coalesce(auth.jwt() ->> 'aal', 'aal1') = 'aal2'
