@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-30 #110';
+export const VERSION = '2026-12-30 #112';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -1392,7 +1392,8 @@ function optProblem() { return O.buildProblem(db, optOpts()); }
 /** Kør (fase 2 igen hvis ruteflytninger er fravalgt). */
 /** Beregning i baggrunden (Web Worker) – appen fryser ikke, og beregningen kan få lang tid. */
 function optWorkerRun(opts, extra) {
-  const data = { db: { addresses: db.addresses, agreements: db.agreements, routes: db.routes, visits: db.visits, closedDays: db.closedDays }, opts, extra };
+  // kopi NU (ikke når workeren er klar), så workeren regner på præcis de data, der var, da der blev trykket
+  const data = structuredClone({ db: { addresses: db.addresses, agreements: db.agreements, routes: db.routes, visits: db.visits, closedDays: db.closedDays }, opts, extra });
   let w; try { w = new Worker(new URL('./optworker.js?v=' + (new URL(import.meta.url).searchParams.get('v') || ''), import.meta.url), { type: 'module' }); }
   catch { return Promise.resolve(O.optimizeAll(data.db, opts, extra)); }
   ui._optWorker = w;
@@ -1403,9 +1404,9 @@ async function optCompute(o, keepRoutes) {
   const shifts = keepRoutes ? Object.fromEntries(o.routeMoves.filter((m) => !o.routeOff.has(m.key)).map((m) => [m.key, m.shift])) : undefined;
   const budget = (o.minutes || 1) * 60000 * (keepRoutes ? 0.25 : 1);
   o.t0 = Date.now(); o.tEnd = o.t0 + budget; const opts = { ...optOpts(), saMs: Math.round(budget * 0.75) };
-  const fp = S.planFingerprint(db, opts); // samme data og indstillinger, som workeren får i samme øjeblik – forslaget gælder kun for dem
   const all = await optWorkerRun(opts, shifts ? { routeShifts: shifts } : {});
-  o.P = all.P; o.fp = fp; o.res = { moves: all.moves, before: keepRoutes ? o.res.before : all.before, after: all.after };
+  // fingeraftryk af præcis det problem, motoren løste (taget i workeren før søgningen) – forslaget gælder kun for de data
+  o.P = all.P; o.fp = all.fp; o.wOpts = opts; o.wShifts = all.routeShifts; o.res = { moves: all.moves, before: keepRoutes ? o.res.before : all.before, after: all.after };
   if (!keepRoutes) { o.routeMoves = all.routeMoves; o.routeOff = new Set(); }
   o._wP = null; o.off = new Set(); o.g = {}; o.evalFor = null;
 }
@@ -1419,7 +1420,7 @@ async function optGoogleDay(stops) {
 }
 function optimView() {
   const o = optState(); const st = startPoint(); const hasG = !!db.settings.googleKey;
-  const undo = ui._optUndo; const h = (m) => D.hm(Math.round(m));
+  const h = (m) => D.hm(Math.round(m));
   const res = o.res; const sel = res ? res.moves.filter((m) => !o.off?.has(m.key)) : [];
   const ev = res ? (o.evalFor === sel.length + '|' + [...(o.off || [])].join() ? o.ev : (o.ev = O.evaluate(o.P, sel), o.evalFor = sel.length + '|' + [...(o.off || [])].join(), o.ev)) : null;
   const tot = (x) => (x ? x.work + x.drive : 0);
@@ -1433,7 +1434,10 @@ function optimView() {
   const nOver = (x) => Object.values(x.perDate).filter((d) => tot(d) > o.maxH * 60).length;
   $view.innerHTML = kTabs() + `<div class="card"><div class="row"><h2 class="sp">✨ Optimér alle ruter (forsøg)</h2><button data-act="kview" data-v="ruter">← Faste ruter</button></div>
     <p class="small mute">${o.free ? `Kunderne lægges <b>permanent</b> på nye dage – ruterne er ligegyldige her (de bygges forfra i trin 4), men hver kunde flyttes højst ${o.back} dage tilbage og ${o.fwd} dage frem fra næste besøg.` : `Kunder flyttes <b>permanent</b> mellem de faste ruter og deres dage – højst ${o.back} dage tilbage og ${o.fwd} dage frem fra næste besøg. Kundens interval skal passe med rutens (8 uger passer på en 4-ugers rute).`} Der beregnes ${O.DEFAULTS.horizonDays / 7} uger frem på <b>normale uger</b> (helligdage og ferie rykker planen bagefter, når besøgene dannes – de får ikke kunderne flyttet permanent), én person, man–fre, kørsel fra og til startadressen. <b>Intet ændres før du trykker "Gennemfør".</b></p>
-    ${undo || ui._optOrig ? `<div class="warnbox">${undo ? `↩ Seneste optimering ${fmtTs(undo.at)} kan fortrydes. <button data-act="optUndo">Fortryd seneste</button> ` : ''}${ui._optOrig && ui._optOrig.at !== undo?.at ? `⏮ <button data-act="optOrig">Tilbage til før første optimering (${fmtTs(ui._optOrig.at)})</button> ` : ''}<button class="small" data-act="optUndoForget">Glem</button><br><span class="small">Begge sætter alt tilbage – også det du har ændret bagefter.</span></div>` : ''}
+    ${(() => { const ops = ui._optOps || []; const last = ops[ops.length - 1];
+      if (ops.length) return `<div class="warnbox">↩ ${last.kind === 'rutebygning' ? 'Seneste rutebygning' : 'Seneste optimering'} ${fmtTs(last.at)} kan fortrydes. <button data-act="optUndo">Fortryd seneste</button> ${ops.length > 1 ? `⏮ <button data-act="optOrig">Fortryd alle ${ops.length} (tilbage til før ${fmtTs(ops[0].at)})</button> ` : ''}<button class="small" data-act="optUndoForget">Glem</button><br><span class="small">Kun det, optimeringen/rutebygningen selv ændrede, føres tilbage. Det du (eller andre) har ændret bagefter, bevares.</span></div>`;
+      if (ui._optLegacy) return `<div class="warnbox small">Et ældre fortryd-punkt (${fmtTs(ui._optLegacy.at)}) er fra en tidligere version og kan ikke fortrydes sikkert uden at miste nyere ændringer. Brug backup-filen, hvis det bliver nødvendigt. <button class="small" data-act="optUndoForget">Glem</button></div>`;
+      return ''; })()}
     ${!st?.lat ? '<div class="warnbox">⚠️ Sæt startadressen (med koordinater) under Admin først – ellers kan kørslen ikke beregnes.</div>' : ''}
     <h3>1. Backup</h3>
     <div class="row"><button data-act="backup">⬇ Download backup</button><label class="btn">Kontrollér backup-filen…<input type="file" id="optBk" accept=".json" hidden></label>${o.backupOk ? '<span class="pill ok">✓ Backup kontrolleret – den svarer præcis til data nu</span>' : '<span class="pill warn">Ikke kontrolleret</span>'}</div>
@@ -1482,13 +1486,15 @@ function optimView() {
   ch('optMin', (v) => (o.minH = Math.max(0, Number(v) || 0))); const m2 = document.getElementById('optMin2'); if (m2) m2.onchange = () => { o.minutes = Number(m2.value) || 1; };
   clearInterval(ui._optTickT); if (o.busy === 'run') { const tick = () => { const el = document.getElementById('optTick'); if (!el) return clearInterval(ui._optTickT); const left = Math.max(0, Math.round((o.tEnd - Date.now()) / 1000)); el.textContent = `ca. ${left >= 60 ? Math.ceil(left / 60) + ' min' : left + ' sek.'} tilbage – du kan bruge resten af appen imens`; }; tick(); ui._optTickT = setInterval(tick, 1000); } ch('optMax', (v) => (o.maxH = Number(v) || 8));
 }
-/** Fortryd-punkt: kopien FØR og planlægningens tilstand lige EFTER ændringen (så Fortryd kun rører det, der ikke er ændret siden). */
-async function optSaveUndo(snap) {
-  try { await KV.set('vindue-optundo', snap); if (!(await KV.get('vindue-optorig'))?.db) await KV.set('vindue-optorig', snap); await KV.set('vindue-optafter', { at: snap.at, state: S.planState(db) }); }
+/** Fortryd-log: én post pr. operation med præcis det, den ændrede (S.planDelta). Gemmes lokalt på enheden. */
+const optPlanCopy = () => JSON.parse(JSON.stringify({ agreements: db.agreements, routes: db.routes, visits: db.visits, dayPlans: db.dayPlans || {} }));
+async function optSaveOp(kind, delta) {
+  try { const ops = (await KV.get('vindue-optops')) || []; ops.push({ at: new Date().toISOString(), kind, delta }); await KV.set('vindue-optops', ops); }
   catch (er) { toast('Fortryd-punktet kunne ikke gemmes (' + er.message + ') – backup-filen kan stadig gendannes'); }
   optLoadUndo();
 }
-const optLoadUndo = () => Promise.all([KV.get('vindue-optundo'), KV.get('vindue-optorig')]).then(([u, o]) => { ui._optUndo = u?.db ? { at: u.at } : null; ui._optOrig = o?.db ? { at: o.at } : null; softRender(); }).catch(() => {});
+const optLoadUndo = () => Promise.all([KV.get('vindue-optops'), KV.get('vindue-optundo')]).then(([ops, legacy]) => {
+  ops = (ops || []).filter((x) => x.delta?.v === 2); ui._optOps = ops.map((x) => ({ at: x.at, kind: x.kind })); ui._optLegacy = !ops.length && legacy?.at ? { at: legacy.at } : null; softRender(); }).catch(() => {});
 optLoadUndo();
 /** "Hvorfor blev kunden (ikke) flyttet?" – årsager og hver mulig flytning med gevinst/tab. */
 function optWhyCard(o, sel) {
@@ -1515,8 +1521,12 @@ function rebuildDialog(afterOpt = false) {
     ${plan.groups.map((g) => `<tr class="small"><td><b>${esc(g.name)}</b></td><td>hver ${g.C}. uge</td><td>${fmt(g.anchor)}</td><td style="text-align:right">${g.n}</td><td style="text-align:right">${D.hm(g.min)}</td><td>${esc(g.towns)}</td><td>${g.reuse ? rn(g.reuse) : '<i>ny rute</i>'}</td></tr>`).join('')}</table></div>
     <p class="small">${plan.groups.length} ruter.${plan.untouched ? ` ${plan.untouched} aftaler uden kommende besøg røres ikke.` : ''}${plan.emptied.length ? ` Bliver tomme: ${plan.emptied.map(rn).join(', ')} (slet dem under Admin → "Slet ruter uden kunder", hvis de ikke har historik).` : ''}</p>
     <p class="small mute">Kan fortrydes på optimeringssiden ("Fortryd seneste"), og backup-filen kan altid gendannes.</p>`,
-    async () => { const snap = { at: new Date().toISOString(), db: JSON.parse(JSON.stringify(db)) };
-      const r = S.applyRouteRebuild(db, ui.user, ui._rebuildPlan, todayIso()); await optSaveUndo(snap); ui._google = {}; toast(`${r.routes} ruter bygget (${r.created} nye)`); });
+    async () => {
+      // forhåndsvisningen skal stadig passe (synk, udførte besøg …): ellers vises det nye forslag i stedet
+      const again = S.planRoutesFromCalendar(db, { fromIso: todayIso(), excludeRouteIds: [...o.ign, ...o.excl], startPoint: startPoint(), defaultEmployeeId: defaultEmp() });
+      if (JSON.stringify(again) !== JSON.stringify(ui._rebuildPlan)) { alert('Kalenderen er ændret, siden forslaget blev vist. Forslaget er beregnet igen – kontrollér det og tryk Gem igen.'); rebuildDialog(afterOpt); return false; }
+      const before = optPlanCopy(); const r = S.applyRouteRebuild(db, ui.user, ui._rebuildPlan, todayIso()); const delta = S.planDelta(before, db);
+      await optSaveOp('rutebygning', delta); ui._google = {}; toast(`${r.routes} ruter bygget (${r.created} nye)`); });
 }
 async function optCalibrate() {
   const o = optState(); const P = optProblem(); const base = O.evaluate(P, []);
@@ -2121,7 +2131,8 @@ document.addEventListener('click', async (e) => {
         S.audit(db, ui.user.id, 'google.routes', 'optimize', { days: ds.length }); break; }
       case 'optApply': { const o = optState(); const sel = o.res.moves.filter((m) => !o.off?.has(m.key));
         if (!o.backupOk) return toast('Kontrollér backup først');
-        const stale = () => o.fp !== S.planFingerprint(db, optOpts());
+        const strip = ({ saMs, timeMs, seed, ...x }) => JSON.stringify(x);
+        const stale = () => strip(optOpts()) !== strip(o.wOpts) || o.fp !== O.problemHash(O.problemFor(db, o.wOpts, { routeShifts: o.wShifts }));
         const staleMsg = 'Kalenderen eller indstillingerne er ændret, siden forslaget blev beregnet (fx synk fra en anden enhed, et udført besøg, en ny fridag eller en anden maks.-dag).\n\nBeregn forslaget igen, før det gennemføres.';
         if (stale()) return alert(staleMsg);
         const fm = O.finalMoves(o.P, sel); const nR = o.routeMoves.filter((m) => !o.routeOff.has(m.key)).length;
@@ -2130,25 +2141,24 @@ document.addEventListener('click', async (e) => {
         if (!confirm(`${o.free ? `Flyt ${fm.moves.length} kunder til nye dage permanent fra ${fmt(o.start)}? Bagefter bygges nye ruter ud fra kalenderen.` : `Flyt ${nR} hele ruter og ${sel.length} enkeltkunder permanent (${fm.moves.length} kunder i alt) fra ${fmt(o.start)}?`}\n\nDet kan fortrydes bagefter med "Fortryd optimering", og backup-filen kan altid gendannes.`)) return;
         // tjek igen lige før (dialogerne kan have stået åbne), og ingen await mellem tjek, kopi og ændring
         if (stale()) return alert(staleMsg);
-        const snap = { at: new Date().toISOString(), db: JSON.parse(JSON.stringify(db)) };
+        const before = optPlanCopy();
         const until = db.visits.reduce((m, v) => (v.plannedDate > m ? v.plannedDate : m), D.addDays(o.start, 180));
         const r = S.applyRouteMoves(db, ui.user, fm.moves, o.start, until, fm.routeAnchors);
         for (const d of new Set(fm.moves.flatMap((m) => [...m.fromDates, ...m.toDates]))) if (db.dayPlans?.[d]) delete db.dayPlans[d];
-        await optSaveUndo(snap); o.res = null; o.backupOk = false; ui._google = {}; KV.set('vindue-gcache', {}).catch(() => {});
+        const delta = S.planDelta(before, db); // synkront lige efter ændringen – før enhver await (synk kan ikke nå at blande sig)
+        await optSaveOp('optimering', delta); o.res = null; o.backupOk = false; ui._google = {}; KV.set('vindue-gcache', {}).catch(() => {});
         toast(`${r.moved} kunder flyttet (${r.visits} besøg planlagt)`); render();
         // kunderne har stadig deres gamle rutenavn på de nye dage → byg ruter, så hver dag bliver én rute
         return rebuildDialog(true); }
-      case 'optUndo': { const u = await KV.get('vindue-optundo'); if (!u?.db) return toast('Intet at fortryde');
-        if (!confirm(`Sæt planlægningen tilbage som før optimeringen ${fmtTs(u.at)}?\n\nKun ruter, aftalernes datoer og planlagte besøg føres tilbage. Udførte besøg, noter, nye kunder og andre ændringer siden bevares.`)) return;
-        { const r = S.undoPlan(db, u.db, ui.user, todayIso(), (await KV.get('vindue-optafter'))?.state || null); S.audit(db, ui.user.id, 'routes.optimize.undo', '-', { at: u.at, restored: r.restored, keptDone: r.keptDone, conflicts: r.conflicts.length });
-          if (r.conflicts.length) alert(`${r.conflicts.length} ting var ændret efter optimeringen og er bevaret som de er (${[...new Set(r.conflicts.map((c) => c.kind))].join(', ')}).`); }
-        await save(); await KV.del('vindue-optundo'); if ((await KV.get('vindue-optorig'))?.at === u.at) { await KV.del('vindue-optorig'); await KV.del('vindue-optafter'); } else await KV.set('vindue-optafter', { at: u.at, state: S.planState(db) }); location.reload(); return; }
-      case 'optOrig': { const u = await KV.get('vindue-optorig'); if (!u?.db) return toast('Ingen kopi fra før første optimering');
-        if (!confirm(`Sæt planlægningen tilbage som før den FØRSTE optimering ${fmtTs(u.at)}?\n\nKun ruter, aftalernes datoer og planlagte besøg føres tilbage. Udførte besøg, noter, nye kunder og andre ændringer siden bevares.`)) return;
-        { const r = S.undoPlan(db, u.db, ui.user, todayIso(), (await KV.get('vindue-optafter'))?.state || null); S.audit(db, ui.user.id, 'routes.optimize.undoAll', '-', { at: u.at, restored: r.restored, keptDone: r.keptDone, conflicts: r.conflicts.length });
-          if (r.conflicts.length) alert(`${r.conflicts.length} ting var ændret efter optimeringerne og er bevaret som de er (${[...new Set(r.conflicts.map((c) => c.kind))].join(', ')}).`); }
-        await save(); await KV.del('vindue-optundo'); await KV.del('vindue-optorig'); await KV.del('vindue-optafter'); location.reload(); return; }
-      case 'optUndoForget': if (!confirm('Glem muligheden for at fortryde? (Backup-filen kan stadig gendannes.)')) return; await KV.del('vindue-optundo'); await KV.del('vindue-optorig'); await KV.del('vindue-optafter'); ui._optUndo = null; ui._optOrig = null; break;
+      case 'optUndo': case 'optOrig': { const all = (await KV.get('vindue-optops')) || []; const ops = act === 'optUndo' ? all.slice(-1) : all; if (!ops.length) return toast('Intet at fortryde');
+        if (!confirm(act === 'optUndo' ? `Fortryd ${ops[0].kind} ${fmtTs(ops[0].at)}?\n\nKun det, den selv ændrede (aftalernes datoer/ruter, planlagte besøg, ruter, dagsplaner), føres tilbage. Det der er ændret bagefter – udførte besøg, nye besøg og kunder, flyttede besøg, noter – bevares.`
+          : `Fortryd alle ${ops.length} optimeringer/rutebygninger (tilbage til før ${fmtTs(ops[0].at)})?\n\nDe føres tilbage i omvendt rækkefølge, og kun det, de selv ændrede. Det der er ændret ind imellem og bagefter, bevares.`)) return;
+        let r; try { r = S.undoOps(db, ui.user, ops, todayIso()); } catch (er) { return alert(er.message); }
+        await save(); await KV.set('vindue-optops', all.slice(0, all.length - ops.length));
+        if (r.conflicts.length) { const by = {}; for (const c of r.conflicts) by[c.kind] = (by[c.kind] || 0) + 1;
+          alert(`Fortrudt. ${r.conflicts.length} ting var ændret bagefter og er bevaret, som de er: ${Object.entries(by).map(([k, n]) => `${n} ${k}`).join(', ')}.\n\nSe dem i kalenderen, hvis noget skal rettes i hånden.`); }
+        location.reload(); return; }
+      case 'optUndoForget': if (!confirm('Glem muligheden for at fortryde? (Backup-filen kan stadig gendannes.)')) return; await KV.del('vindue-optops'); await KV.del('vindue-optundo'); await KV.del('vindue-optorig'); await KV.del('vindue-optafter'); ui._optOps = []; ui._optLegacy = null; break;
       case 'newCustomer': return customerForm();
       case 'fitCustomer': return fitDialog();
       case 'kSort': { const k = b.dataset.k; ui.kSort = ui.kSort?.k === k ? { k, d: -ui.kSort.d } : { k, d: 1 }; break; }
@@ -2217,7 +2227,7 @@ document.addEventListener('click', async (e) => {
         S.audit(db, ui.user.id, 'route.createFromImport', '-', { n }); toast(`${n} ruter oprettet – tjek medarbejder og rytme under Admin`); break; }
       case 'clearCust': { const age = db.settings.lastBackupAt ? (Date.now() - Date.parse(db.settings.lastBackupAt)) / 60000 : Infinity; if (age >= 60) return toast('Tag backup først');
         if (prompt(`Ryd ${db.customers.length} kunder, ${db.routes.length} ruter og ${db.visits.length} besøg? Opsætningen bevares.\n\nSkriv RYD for at fortsætte.`)?.trim().toUpperCase() !== 'RYD') return toast('Ikke ryddet');
-        const n = S.clearCustomerData(db, ui.user); await KV.del('vindue-optundo'); await KV.del('vindue-optorig'); await KV.del('vindue-optafter'); ui._optUndo = null; ui._optOrig = null; ui.opt = null; ui._google = {}; KV.set('vindue-gcache', {}).catch(() => {});
+        const n = S.clearCustomerData(db, ui.user); await KV.del('vindue-optops'); await KV.del('vindue-optundo'); await KV.del('vindue-optorig'); await KV.del('vindue-optafter'); ui._optOps = []; ui._optLegacy = null; ui.opt = null; ui._google = {}; KV.set('vindue-gcache', {}).catch(() => {});
         save(); toast(`${n.customers} kunder ryddet – vælg filerne fra SkvizBiz`); break; }
       case 'agrAddr': return agrAddrDialog(id);
       case 'flagOkSel': { const cs = [...ui.kSel].map((x) => cust(x)).filter((c) => c && !c.deleted && flagsOf(c).length); if (!cs.length) return toast('Ingen valgte kunder med ⚑');

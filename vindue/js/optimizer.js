@@ -434,9 +434,21 @@ export function capacity(P) {
 export const FREE = { lns: true, overW: 400, overRamp: 0, dayFix: 60, early: 0.06, gap: 0, moveCost: 2, horizonDays: 336, margin: 10 };
 /** Fri optimering: ruterne ignoreres – hver kunde må lægges på enhver hverdag i sit vindue (højst windowBack dage før / windowFwd efter
  *  næste besøg, rytmen bevares). Dagens maksimum (arbejde + kørsel) er en hård grænse. Nye ruter bygges bagefter ud fra kalenderen. */
+/** Præcis det problem, motoren løser for disse data og indstillinger (fri tilstand, eller ruter med givne ruteflytninger). */
+export function problemFor(db, opts, { routeShifts } = {}) {
+  return opts.mode === 'free' ? buildProblem(db, { ...FREE, ...opts, maxDay: opts.maxDay - (opts.margin ?? FREE.margin), mode: 'free' }) : buildProblem(db, { ...opts, routeShifts });
+}
+/** Fingeraftryk af et problem: alt motoren bygger forslaget på (aftaler, besøg, rytmer, koordinater, lukkedage, indstillinger) –
+ *  men ikke beregningstid/seed. Samme fingeraftryk ⇔ motoren ser præcis de samme data. Tages FØR søgningen (den ændrer ikke data, men for en sikkerheds skyld). */
+export function problemHash(P) {
+  const { saMs, timeMs, seed, ...o } = P.opts || {};
+  const str = JSON.stringify({ ...P, opts: o }, (k, v) => (v instanceof Map ? { M: [...v.entries()] } : v instanceof Set ? { S: [...v] } : v));
+  let h = 0x811c9dc5; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(36) + ':' + str.length;
+}
 export function optimizeFree(db, opts, { now } = {}) {
-  const P = buildProblem(db, { ...FREE, ...opts, maxDay: opts.maxDay - (opts.margin ?? FREE.margin), mode: 'free' }); const r = runOptimizer(P, { now, seed: opts.seed ?? 1 });
-  return { P, routeShifts: {}, routeMoves: [], moves: r.moves, before: r.before, after: r.after };
+  const P = problemFor(db, opts); const fp = problemHash(P); const r = runOptimizer(P, { now, seed: opts.seed ?? 1 });
+  return { P, fp, routeShifts: {}, routeMoves: [], moves: r.moves, before: r.before, after: r.after };
 }
 export function optimizeAll(db, opts, { routeShifts, now } = {}) {
   if (opts.mode === 'free') return optimizeFree(db, opts, { now });
@@ -446,9 +458,9 @@ export function optimizeAll(db, opts, { routeShifts, now } = {}) {
     routeMoves = r1.moves.map((m) => ({ key: m.key, routeId: m.toRoute, shift: m.shift, fromDate: m.fromDate, toDate: m.toDate, n: m.n })); before0 = r1.before;
     routeShifts = Object.fromEntries(routeMoves.map((m) => [m.key, m.shift]));
   }
-  const P = buildProblem(db, { ...opts, routeShifts }); const r2 = runOptimizer(P, { now });
+  const P = problemFor(db, opts, { routeShifts }); const fp = problemHash(P); const r2 = runOptimizer(P, { now });
   if (!before0) before0 = evaluate(buildProblem(db, opts), []);
-  return { P, routeShifts, routeMoves, moves: r2.moves, before: before0, after: r2.after };
+  return { P, fp, routeShifts, routeMoves, moves: r2.moves, before: before0, after: r2.after };
 }
 /**
  * Alle flytninger der skal gennemføres: de valgte kundeflytninger + kunder der følger med deres rute.

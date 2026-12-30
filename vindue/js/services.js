@@ -418,87 +418,137 @@ export function applyRouteMoves(db, user, moves, startIso, untilIso, routeAnchor
   return { moved, visits };
 }
 
-/* --------- Fortryd optimering/rutebygning uden at miste nyere data (plan-delta) ---------
- * Ved Gennemfør gemmes kopien FØR og planlægningens tilstand lige EFTER (planState). Fortryd fører kun det tilbage, som
- * stadig står præcis som optimeringen efterlod det: aftalers rute/dato, ruter, planlagte besøg og dagsplaner. Er noget
- * ændret siden (af Jim, en medarbejder eller en anden enhed), bevares den nyere ændring og vises som konflikt.
- * Alt andet bevares altid: udførte/betalte/udsatte/aflyste besøg, nye kunder, aftaler og manuelle besøg, noter,
- * fakturaer, provision og indstillinger. En gang fra kopien planlægges ikke igen, hvis aftalen allerede har et bevaret
- * besøg inden for et halvt interval (den gang er håndteret), eller hvis aftalen er slettet/stoppet siden.
- * Uden efter-tilstand (kopier fra før denne version) antages, at intet er ændret siden.
+/* --------- Fortryd optimering/rutebygning: præcis ændringslog pr. operation ---------
+ * planDelta tages SYNKRONT lige omkring ændringen (kopi før → db lige efter, ingen await imellem) og gemmer for hver post,
+ * hvad operationen selv ændrede: felt for felt før/efter, oprettede og slettede poster. Fortryd vender kun disse ændringer, og
+ * kun hvor posten stadig står som operationen efterlod den (efter-værdien er forudsætningen). Alt andet – poster oprettet
+ * bagefter, ændringer mellem to optimeringer, udførte besøg, noter, fakturaer – røres ikke; afvigelser bevares og rapporteres
+ * som konflikt. Flere operationer fortrydes i omvendt rækkefølge (undoOps).
+ * Besøg: operationen sletter en aftales kommende besøg og opretter nye i den nye rytme. Gamle og nye parres én-til-én (samme
+ * aftale, i rækkefølge, højst et halvt interval fra hinanden). Er det nye besøg siden udført/flyttet/ændret, bevares det, og
+ * det gamle kommer ikke igen (gangen er håndteret). Pris/varighed/tillæg/adresse, der er ændret på det nye besøg siden (fx
+ * prisregulering), føres over på det gamle. Planlagt dato og udjævning følger rytmen og regnes igen.
  */
-const AG_PLAN = ['routeId', 'anchorDate', 'optBase', 'idPrefix'];
-const ROUTE_PLAN = ['name', 'intervalWeeks', 'anchorDate', 'anchorUnknown', 'order', 'employeeId'];
-const VISIT_PLAN = ['plannedDate', 'routeId', 'rhythmDate', 'lvl'];
+const DELTA_COLS = ['agreements', 'routes', 'visits'];
 const cp = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
-const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o[k] !== undefined).map((k) => [k, cp(o[k])]));
 const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
-const setFields = (to, from, keys) => { for (const k of keys) { if (from[k] === undefined) delete to[k]; else to[k] = cp(from[k]); } };
-const isOpen = (v) => v.status === 'planlagt';
-/** Planlægningens tilstand (gemmes lige efter Gennemfør/rutebygning). */
-export function planState(db) {
-  return { ag: Object.fromEntries(db.agreements.map((a) => [a.id, pick(a, AG_PLAN)])), rt: Object.fromEntries(db.routes.map((r) => [r.id, pick(r, ROUTE_PLAN)])),
-    open: Object.fromEntries(db.visits.filter(isOpen).map((v) => [v.id, pick(v, VISIT_PLAN)])), dp: cp(db.dayPlans || {}) };
-}
-export function undoPlan(db, snap, user, todayIso, after = null) {
-  require_(user, 'agreement.edit');
-  const out = { agreements: 0, routes: 0, restored: 0, dropped: 0, keptDone: 0, skipped: [], conflicts: [] };
-  const sAg = new Map(snap.agreements.map((a) => [a.id, a])); const sR = new Map(snap.routes.map((r) => [r.id, r])); const sV = new Map(snap.visits.map((v) => [v.id, v]));
-  const unchanged = (map, id, cur, keys) => !after || (map[id] !== undefined && same(pick(cur, keys), map[id]));
-  // 1) aftaler: kun dem, der står som optimeringen efterlod dem; de andre (og deres besøg) røres ikke
-  const free = new Set();
-  for (const a of db.agreements) { const s = sAg.get(a.id); if (!s) continue;
-    if (!unchanged(after?.ag, a.id, a, AG_PLAN)) { out.conflicts.push({ kind: 'aftale', id: a.id }); continue; }
-    setFields(a, s, AG_PLAN); free.add(a.id); out.agreements++; }
-  for (const r of db.routes) { const s = sR.get(r.id); if (!s) continue;
-    if (!unchanged(after?.rt, r.id, r, ROUTE_PLAN)) { out.conflicts.push({ kind: 'rute', id: r.id }); continue; }
-    setFields(r, s, ROUTE_PLAN); out.routes++; }
-  // 2) besøg
-  const ags = new Map(db.agreements.map((a) => [a.id, a])); const visits = [];
-  for (const v of db.visits) {
-    const s = sV.get(v.id);
-    if (!isOpen(v)) { visits.push(v); if (s && isOpen(s)) out.keptDone++; continue; } // fakta bevares altid
-    if (v.agreementId && !free.has(v.agreementId) && sAg.has(v.agreementId)) { visits.push(v); continue; } // aftalen er ændret siden → dens plan røres ikke
-    const untouched = unchanged(after?.open, v.id, v, VISIT_PLAN);
-    if (s && isOpen(s)) { if (untouched) setFields(v, s, VISIT_PLAN); else out.conflicts.push({ kind: 'besøg', id: v.id }); visits.push(v); continue; }
-    if (s) { visits.push(v); continue; }
-    if (after?.open[v.id] !== undefined && !untouched) { out.conflicts.push({ kind: 'besøg', id: v.id }); visits.push(v); continue; } // optimeringens besøg, flyttet i hånden siden
-    if (!v.manual && free.has(v.agreementId)) { out.dropped++; continue; } // dannet ud fra optimeringens datoer → erstattes af kopiens plan
-    visits.push(v); // nyt manuelt besøg eller ny aftale siden kopien
-  }
-  const have = new Set(visits.map((v) => v.id));
-  for (const s of snap.visits) {
-    if (!isOpen(s) || have.has(s.id) || s.plannedDate < todayIso) continue;
-    if (s.manual || !s.agreementId || !free.has(s.agreementId)) continue; // manuelle besøg slettes ikke af optimeringen; ændrede/slettede aftaler røres ikke
-    const a = ags.get(s.agreementId); if (a.active === false) continue;
-    const half = Math.max(1, Math.round(((a?.intervalWeeks || 0) * 7) / 2));
-    const kept = visits.find((v) => v.agreementId === s.agreementId && (!isOpen(v) || !sV.has(v.id)) && Math.abs(D.diffDays(v.plannedDate, s.plannedDate)) <= half);
-    if (kept) { out.skipped.push({ visitId: s.id, date: s.plannedDate, keptId: kept.id }); continue; }
-    visits.push(cp(s)); have.add(s.id); out.restored++;
-  }
-  db.visits = visits;
-  // 3) ruter, som aftalerne peger på igen, men som er slettet siden → genskabes; ruter oprettet siden, som intet bruger → fjernes
-  for (const a of db.agreements) if (a.routeId && !db.routes.some((r) => r.id === a.routeId) && sR.has(a.routeId)) db.routes.push(cp(sR.get(a.routeId)));
-  db.routes = db.routes.filter((r) => sR.has(r.id) || db.agreements.some((a) => a.routeId === r.id) || db.visits.some((v) => v.routeId === r.id));
-  // 4) dagsplaner fra i dag: kun hvor dagens plan stadig er, som optimeringen efterlod den
-  const days = new Set([...Object.keys(snap.dayPlans || {}), ...Object.keys(db.dayPlans || {})]);
-  for (const d of days) { if (d < todayIso) continue; const cur = db.dayPlans?.[d];
-    if (after && !same(cur, after.dp?.[d])) { if (!same(cur, snap.dayPlans?.[d])) out.conflicts.push({ kind: 'dagsplan', id: d }); continue; }
-    if (snap.dayPlans?.[d]) (db.dayPlans ||= {})[d] = cp(snap.dayPlans[d]); else if (db.dayPlans) delete db.dayPlans[d]; }
-  audit(db, user.id, 'routes.optimize.undoPlan', '-', { ...out, skipped: out.skipped.length, conflicts: out.conflicts.length });
+const V_DERIVED = new Set(['plannedDate', 'lvl']); // følger rytmen/udjævningen – regnes igen
+const V_CARRY = ['price', 'service', 'durationMin', 'extras', 'addressId', 'customerId']; // senere ændringer føres over på det gamle besøg
+const AG_CARRY = ['price', 'service', 'durationMin', 'addressId', 'customerId'];
+const sameExcept = (x, y, skip) => { const ks = new Set([...Object.keys(x || {}), ...Object.keys(y || {})]); for (const k of ks) if (!skip.has(k) && !same(x?.[k], y?.[k])) return false; return true; };
+function diffRecs(bs, as) {
+  const B = new Map(bs.map((x) => [x.id, x])); const A = new Map(as.map((x) => [x.id, x])); const out = [];
+  for (const [id, a] of A) { const b = B.get(id); if (!b) { out.push({ id, add: cp(a) }); continue; }
+    const ks = [...new Set([...Object.keys(b), ...Object.keys(a)])].filter((k) => !same(b[k], a[k])); if (!ks.length) continue;
+    out.push({ id, ks, b: cp(Object.fromEntries(ks.filter((k) => k in b).map((k) => [k, b[k]]))), a: cp(Object.fromEntries(ks.filter((k) => k in a).map((k) => [k, a[k]]))) }); }
+  for (const [id, b] of B) if (!A.has(id)) out.push({ id, del: cp(b) });
   return out;
 }
-
-/** Fingeraftryk af det, en optimering bygger på. Ændrer det sig mellem beregning og Gennemfør (synk fra en anden enhed,
- *  et udført besøg, en ny lukkedag …), er forslaget beregnet på forældede data og må ikke gennemføres. */
-export function planFingerprint(db, opts = {}) {
-  const by = (xs) => xs.sort((a, b) => (String(a[0]) < String(b[0]) ? -1 : 1));
-  const { saMs, timeMs, seed, ...o } = opts; // beregningstid påvirker ikke, hvad forslaget bygger på
-  return fnv(JSON.stringify([o,
-    by(db.agreements.map((a) => [a.id, a.active, a.routeId, a.anchorDate, a.intervalWeeks, a.durationMin, a.addressId, a.seasonMonths, a.optBase])),
-    by(db.visits.filter((v) => v.status === 'planlagt' || v.status === 'udsat').map((v) => [v.id, v.status, v.plannedDate, v.routeId, v.durationMin, v.manual, v.addressId, v.agreementId])),
-    by(db.routes.map((r) => [r.id, r.anchorDate, r.intervalWeeks])), by(db.addresses.map((a) => [a.id, a.lat, a.lng])), [...(db.closedDays || [])].sort(),
-  ]));
+/** Hvad en operation ændrede (kald synkront: before = kopi lige før ændringen, db = lige efter). */
+export function planDelta(before, db) {
+  const d = { v: 2 }; for (const c of DELTA_COLS) d[c] = diffRecs(before[c] || [], db[c] || []);
+  const vNow = new Map(db.visits.map((v) => [v.id, v])); for (const e of d.visits) if (e.ks) { const v = vNow.get(e.id); e.hl = (v.history || []).length; e.st = v.status; } // til at se, om besøget er flyttet i hånden/udført siden
+  // aftalernes pris/varighed/adresse på tidspunktet (til at føre senere ændringer, fx prisregulering, over på gamle besøg, der kommer igen)
+  const agIds = new Set(d.visits.map((e) => (e.add || e.del)?.agreementId).filter(Boolean));
+  d.agAt = Object.fromEntries(db.agreements.filter((a) => agIds.has(a.id)).map((a) => [a.id, cp(Object.fromEntries(AG_CARRY.map((k) => [k, a[k]])))]));
+  const bp = before.dayPlans || {}, ap = db.dayPlans || {}; d.dayPlans = [...new Set([...Object.keys(bp), ...Object.keys(ap)])].filter((k) => !same(bp[k], ap[k])).map((k) => ({ id: k, b: cp(bp[k]), a: cp(ap[k]) }));
+  return d;
+}
+const setKey = (o, k, src) => { if (k in src) o[k] = cp(src[k]); else delete o[k]; };
+/** Fortryd én operation (se ovenfor). Returnerer optælling og konflikter. */
+export function undoDelta(db, delta, todayIso, out = { reverted: 0, restored: 0, removed: 0, regenerated: 0, conflicts: [] }) {
+  if (delta?.v !== 2) throw new Error('Fortryd-punktet er fra en ældre version og kan ikke fortrydes sikkert – brug backup-filen');
+  const conflict = (kind, id, why) => out.conflicts.push({ kind, id, why });
+  // 1) aftaler: felt for felt med efter-værdien som forudsætning
+  const agBlocked = new Set(); const agPrefix = new Map(); // aftaler hvis rytme ikke kunne føres tilbage → deres besøg røres ikke
+  const agById = new Map(db.agreements.map((a) => [a.id, a]));
+  for (const e of delta.agreements) {
+    const cur = agById.get(e.id);
+    if (e.add) { if (cur && same(cur, e.add)) { db.agreements = db.agreements.filter((x) => x !== cur); out.reverted++; } else if (cur) { conflict('aftale', e.id, 'ændret siden'); agBlocked.add(e.id); } continue; }
+    if (e.del) { if (!cur) { db.agreements.push(cp(e.del)); out.reverted++; } continue; }
+    if (!cur) { conflict('aftale', e.id, 'slettet siden'); agBlocked.add(e.id); continue; }
+    const bad = e.ks.filter((k) => !same(cur[k], e.a[k]));
+    if (bad.length) { conflict('aftale', e.id, 'ændret siden: ' + bad.join(', ')); if (bad.some((k) => k === 'anchorDate' || k === 'idPrefix' || k === 'intervalWeeks')) { agBlocked.add(e.id); continue; } }
+    for (const k of e.ks) if (!bad.includes(k)) setKey(cur, k, e.b);
+    if (e.ks.includes('idPrefix') && !bad.includes('idPrefix') && e.a.idPrefix) agPrefix.set(e.id, e.a.idPrefix);
+    out.reverted++;
+  }
+  // 2) besøg
+  const ags = new Map(db.agreements.map((a) => [a.id, a]));
+  const vById = new Map(db.visits.map((v) => [v.id, v])); const drop = new Set(); const push = [];
+  const half = (agId) => Math.max(1, Math.round(((ags.get(agId)?.intervalWeeks || 0) * 7) / 2));
+  const key = (v) => v.rhythmDate || v.plannedDate;
+  // et nyt besøg fra operationen står "urørt", hvis kun planlagt dato/udjævning og felter fulgt med aftalen er ændret siden
+  const untouched = (cur, add) => cur && cur.status === 'planlagt' && sameExcept(cur, add, new Set([...V_DERIVED, ...V_CARRY]));
+  const adds = new Map(), dels = new Map();
+  for (const e of delta.visits) {
+    if (e.add) { (adds.get(e.add.agreementId) || adds.set(e.add.agreementId, []).get(e.add.agreementId)).push(e); continue; }
+    if (e.del) { (dels.get(e.del.agreementId) || dels.set(e.del.agreementId, []).get(e.del.agreementId)).push(e); continue; }
+    // ændret på stedet (fx rute ved rutebygning): felt for felt; planlagt dato/udjævning følger med, medmindre besøget er flyttet i hånden
+    const cur = vById.get(e.id); if (!cur) { conflict('besøg', e.id, 'slettet siden'); continue; }
+    if (e.st && cur.status !== e.st) { out.keptDone = (out.keptDone || 0) + 1; continue; } // udført/aflyst siden: historik ændres ikke
+    if (agBlocked.has(cur.agreementId)) { conflict('besøg', e.id, 'aftalen er ændret siden'); continue; }
+    const handMoved = (cur.history || []).length > (e.hl ?? 0) || cur.manual;
+    const bad = e.ks.filter((k) => !same(cur[k], e.a[k]) && !(V_DERIVED.has(k) && !handMoved));
+    if (bad.length) conflict('besøg', e.id, 'ændret siden: ' + bad.join(', '));
+    for (const k of e.ks) if (!bad.includes(k)) setKey(cur, k, e.b);
+    out.reverted++;
+  }
+  for (const agId of new Set([...adds.keys(), ...dels.keys()])) {
+    const A = (adds.get(agId) || []).sort((x, y) => (key(x.add) < key(y.add) ? -1 : 1)); const Dl = (dels.get(agId) || []).sort((x, y) => (key(x.del) < key(y.del) ? -1 : 1));
+    if (agBlocked.has(agId)) { conflict('besøg', agId, `aftalen er ændret siden – ${A.length} besøg bevaret`); continue; }
+    // én-til-én parring i rækkefølge (rytmen er forskudt med en fast forskydning)
+    const pair = new Map(); const h = half(agId);
+    for (let i = 0, j = 0; i < A.length && j < Dl.length;) { const dd = D.diffDays(key(Dl[j].del), key(A[i].add)); if (Math.abs(dd) <= h) { pair.set(A[i], Dl[j]); i++; j++; } else if (dd > 0) j++; else i++; }
+    const paired = new Set(pair.values());
+    for (const e of A) {
+      const cur = vById.get(e.id); const old = pair.get(e);
+      if (untouched(cur, e.add)) {
+        drop.add(e.id); out.removed++;
+        if (old && !vById.has(old.id)) { const r = cp(old.del); for (const k of V_CARRY) if (!same(cur[k], e.add[k])) setKey(r, k, cur); delete r.lvl; push.push(r); out.restored++; }
+      } else conflict('besøg', e.id, cur ? (cur.status !== 'planlagt' ? `${cur.status} siden` : 'ændret siden') : 'slettet siden');
+    }
+    // uparret gammelt besøg (kanten af perioden): kommer igen; ændringer på aftalen siden (fx prisregulering) føres over som i appen
+    const at = delta.agAt?.[agId]; const ag = ags.get(agId);
+    for (const e of Dl) if (!paired.has(e) && !vById.has(e.id)) { const r = cp(e.del); delete r.lvl;
+      if (at && ag) for (const k of AG_CARRY) { const was = k === 'durationMin' ? (at[k] ?? 15) : at[k]; if (same(r[k], was) && !same(ag[k], at[k])) setKey(r, k, ag); }
+      push.push(r); out.restored++; }
+  }
+  // besøg dannet bagefter ud fra operationens rytme (fx "Planlæg mere"): har de stadig operationens id-præfiks og er urørte,
+  // dannes de igen ud fra den tilbageførte rytme
+  const inDelta = new Set(delta.visits.map((e) => e.id));
+  for (const v of db.visits) { const pre = agPrefix.get(v.agreementId); if (!pre || drop.has(v.id) || inDelta.has(v.id) || !v.id.startsWith(pre + '#')) continue;
+    const a = ags.get(v.agreementId); const gen = new Set(['id', 'agreementId', 'customerId', 'addressId', 'routeId', 'seriesIndex', 'rhythmDate', 'plannedDate', 'status', 'price', 'service', 'durationMin', 'completion', 'history', 'lvl']);
+    const pristine = v.status === 'planlagt' && !v.manual && !v.completion && !(v.history || []).length && Object.keys(v).every((k) => gen.has(k)) && v.price === a?.price && v.service === a?.service && v.durationMin === (a?.durationMin ?? 15);
+    if (pristine) { drop.add(v.id); out.regenerated++; } else conflict('besøg', v.id, 'dannet efter optimeringen og ændret siden');
+  }
+  db.visits = db.visits.filter((v) => !drop.has(v.id)).concat(push);
+  // 3) ruter: felt for felt; ruter oprettet af operationen fjernes kun, hvis de er urørte og intet bruger dem
+  const used = (id) => db.agreements.some((a) => a.routeId === id) || db.visits.some((v) => v.routeId === id);
+  const rById = new Map(db.routes.map((r) => [r.id, r]));
+  for (const e of delta.routes) {
+    const cur = rById.get(e.id);
+    if (e.add) { if (!cur) continue; if (sameExcept(cur, e.add, new Set(['order'])) && !used(e.id)) { db.routes = db.routes.filter((x) => x !== cur); out.reverted++; } else conflict('rute', e.id, used(e.id) ? 'i brug' : 'ændret siden'); continue; }
+    if (e.del) { if (!cur) { db.routes.push(cp(e.del)); out.reverted++; } continue; }
+    if (!cur) { conflict('rute', e.id, 'slettet siden'); continue; }
+    const bad = e.ks.filter((k) => !same(cur[k], e.a[k])); if (bad.length) conflict('rute', e.id, 'ændret siden: ' + bad.join(', '));
+    for (const k of e.ks) if (!bad.includes(k)) setKey(cur, k, e.b); out.reverted++;
+  }
+  // aftaler, der igen peger på en rute, som er slettet siden → ruten genskabes fra operationens kopi
+  for (const a of db.agreements) if (a.routeId && !db.routes.some((r) => r.id === a.routeId)) { const e = delta.routes.find((x) => x.id === a.routeId && (x.del || x.b)); if (e?.del) db.routes.push(cp(e.del)); }
+  // 4) dagsplaner
+  for (const e of delta.dayPlans || []) { const cur = db.dayPlans?.[e.id];
+    if (!same(cur, e.a)) { conflict('dagsplan', e.id, 'ændret siden'); continue; }
+    if (e.b === undefined || e.b === null) { if (db.dayPlans) delete db.dayPlans[e.id]; } else (db.dayPlans ||= {})[e.id] = cp(e.b); }
+  return out;
+}
+/** Fortryd flere operationer – nyeste først. */
+export function undoOps(db, user, ops, todayIso) {
+  require_(user, 'agreement.edit');
+  const out = { reverted: 0, restored: 0, removed: 0, regenerated: 0, conflicts: [] };
+  for (const op of [...ops].reverse()) undoDelta(db, op.delta, todayIso, out);
+  audit(db, user.id, 'routes.optimize.undoOps', '-', { ops: ops.map((o) => o.at), restored: out.restored, removed: out.removed, regenerated: out.regenerated, conflicts: out.conflicts.length });
+  return out;
 }
 
 /**
