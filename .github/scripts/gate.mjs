@@ -3,43 +3,36 @@
 import { readFileSync, appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-/** Filer, der kun må ændres med Jims udtrykkelige godkendelse af den aktuelle commit (`/jim-approve <sha>`). */
+/** Filer, der kun må ændres med Jims godkendelse af den aktuelle commit. Samme liste står i .github/CODEOWNERS,
+ *  så GitHub selv kræver Jims review ved merge (model A); gate/policy kontrollerer det samme som ekstra sikring. */
 export const PROTECTED = [/^\.github\//, /^AGENTS\.md$/, /^CLAUDE\.md$/, /^docs\/merge-gate\.md$/, /^vindue\/supabase\//, /^vindue\/js\/(config|adapters|cloud|sync|gdpr)\.js$/];
 export const protectedHits = (files) => files.filter((f) => PROTECTED.some((re) => re.test(f)));
+export const CTX = { test: 'gate/test', policy: 'gate/policy', review: 'gate/codex-review' };
 export const BLOCKING = new Set(['P0', 'P1']);
 const PRIOS = new Set(['P0', 'P1', 'P2', 'P3']);
 const cut = (s, n = 140) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
 
-/** Jims godkendelse er bundet til én commit: en kommentar fra Jims login med `/jim-approve <fuld head-SHA>`.
- *  `/jim-revoke <SHA>` (eller at slette kommentaren) trækker den tilbage. Ren funktion af den aktuelle tilstand –
- *  ingen hændelsesbestemte sideeffekter, så den kørsel, der kører sidst, altid beregner det rigtige. */
-export function approvalFor(comments, jimLogin, headSha) {
+/** Jims godkendelse = hans eget GitHub-review ("Approve") på PR'en, afgivet på PRÆCIS head-SHA'en (review.commit_id).
+ *  GitHub binder reviewet til commit'en, og et afgivet review kan ikke slettes eller få ændret sin tilstand.
+ *  Jims seneste afgørende review på PR'en tæller: "Request changes" eller en afvisning (dismiss) trækker tilbage,
+ *  almindelige kommentar-reviews ændrer intet. Reviews hentes fra GitHub i kronologisk rækkefølge. */
+export function jimApproved(reviews, jimLogin, headSha) {
   if (!jimLogin || !/^[0-9a-f]{40}$/.test(String(headSha))) return false;
-  let ok = false;
-  for (const c of comments) { // i oprettelsesrækkefølge
-    if (String(c.user?.login).toLowerCase() !== String(jimLogin).toLowerCase()) continue;
-    for (const m of String(c.body || '').matchAll(/^\s*\/jim-(approve|revoke)\s+([0-9a-f]{40})\b/gm)) if (m[2] === headSha) ok = m[1] === 'approve';
-  }
-  return ok;
+  const mine = reviews.filter((r) => String(r.user?.login).toLowerCase() === String(jimLogin).toLowerCase() && ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state));
+  const last = mine[mine.length - 1];
+  return !!last && last.state === 'APPROVED' && last.commit_id === headSha;
 }
 /** needs-jim gælder, hvis labelen er på PR'en nu ELLER nogensinde har været det – at fjerne labelen ophæver ikke kravet. */
 export const needsJimEver = (labels, events) => labels.includes('needs-jim') || events.some((e) => e.event === 'labeled' && e.label?.name === 'needs-jim');
 
-/** Statusser hører til en commit, ikke en PR. Derfor beregnes policy for INDHOLDET (head-SHA) over alle PR'er mod main
- *  med den head-SHA – åbne og lukkede: kravet er foreningsmængden (har én af dem nogensinde haft needs-jim, gælder det),
- *  og Jims godkendelse af SHA'en tæller fra enhver af dem (den gælder præcis det indhold). En ekstra PR kan altså kun
- *  skærpe kravene, aldrig lempe dem. */
-export function policyForSha({ files, prs, jimLogin, sha }) {
-  const needsJim = prs.some((p) => needsJimEver(p.labels, p.events));
-  const approved = approvalFor(prs.flatMap((p) => p.comments), jimLogin, sha);
-  return policyState({ files, needsJim, approved });
-}
-
-export function policyState({ files, needsJim, approved }) {
+/** gate/policy for én åben PR. Statusser hører til en commit, ikke en PR – derfor må en head-SHA kun bruges af én PR
+ *  mod main (åben eller lukket): så kan en anden PR med samme commit hverken lempe kravene eller ændre statussen. */
+export function policyState({ files, needsJim, approved, dupes = [] }) {
+  if (dupes.length) return { state: 'failure', description: cut(`Samme commit er også head i PR #${dupes.join(', #')} – lav en ny commit`) };
   const hits = protectedHits(files);
-  if (!hits.length && !needsJim) return { state: 'success', description: 'Ingen beskyttede filer' };
-  if (approved) return { state: 'success', description: cut('Godkendt af Jim for denne commit: ' + (hits.join(', ') || 'needs-jim')) };
-  return { state: 'failure', description: cut(`Kræver Jim (/jim-approve <sha>): ${needsJim ? 'needs-jim ' : ''}${hits.slice(0, 4).join(', ')}${hits.length > 4 ? ' …' : ''}`.trim()) };
+  if (!hits.length && !needsJim) return { state: 'success', description: 'Ingen beskyttede filer eller needs-jim' };
+  if (approved) return { state: 'success', description: cut('Jim har godkendt denne commit: ' + (hits.join(', ') || 'needs-jim')) };
+  return { state: 'failure', description: cut(`Kræver Jims godkendelse (Approve) af denne commit: ${needsJim ? 'needs-jim ' : ''}${hits.slice(0, 4).join(', ')}${hits.length > 4 ? ' …' : ''}`.trim()) };
 }
 
 /** Codex' svar → status. Alt andet end et gyldigt svar for præcis denne commit uden P0/P1 er rødt. */
@@ -56,19 +49,15 @@ export function parseReview(raw, headSha) {
   return { state: 'success', description: `Ingen blokerende fund (P2 ${n('P2')}, P3 ${n('P3')})`, review: r };
 }
 
-/** Et blokerende Codex-fund er "klæbende" for sin commit: at køre reviewet om (samme SHA) kan ikke gøre den grøn,
- *  for en AI-vurdering er ikke deterministisk. Historikken læses fra commit-statusserne, som ikke kan slettes.
- *  Efter 3 blokerede runder (commits) i samme PR kræves Jims /jim-approve for at gå videre. */
+/** Et blokerende Codex-fund er "klæbende" for sin commit: at køre reviewet om (samme SHA, også fra en anden PR) kan
+ *  ikke gøre den grøn, for en AI-vurdering er ikke deterministisk. Historikken læses fra commit-statusserne, som ikke
+ *  kan slettes, og kun statusser fra gate-appen tæller. Kørsler for samme SHA serialiseres i merge-gate.yml, så
+ *  historik-læsning og status-skrivning ikke kan overhale hinanden. Fejl og timeout er ikke klæbende. */
 export const STICKY = /^(\d+ blokerende fund|Codex blokerer)/;
-export const MAX_ROUNDS = 3;
-export function reviewGate(res, { blockedThisSha = false, blockedRounds = 0, approved = false }) {
-  if (res.state !== 'success') {
-    if (STICKY.test(res.description) && blockedRounds + 1 >= MAX_ROUNDS) return { ...res, description: cut(`${res.description} · runde ${blockedRounds + 1}/${MAX_ROUNDS}: stop og eskalér til Jim`) };
-    return res;
-  }
-  if (approved) return { ...res, description: cut('Godkendt af Jim for denne commit · ' + res.description) };
-  if (blockedThisSha) return { ...res, state: 'failure', description: 'Tidligere blokerende fund på denne commit – ret med en ny commit (eller Jims /jim-approve)' };
-  if (blockedRounds >= MAX_ROUNDS) return { ...res, state: 'failure', description: `${blockedRounds} blokerede runder i PR'en – kræver Jims /jim-approve <sha>` };
+export const stickyBlocked = (statuses, appLogin) => statuses.some((x) => x.context === CTX.review && x.state === 'failure' && STICKY.test(x.description || '') && (!appLogin || x.creator?.login === appLogin));
+export function reviewGate(res, { blockedThisSha = false }) {
+  if (res.state !== 'success') return res;
+  if (blockedThisSha) return { ...res, state: 'failure', description: 'Tidligere blokerende fund på denne commit – ret med en ny commit' };
   return res;
 }
 
@@ -91,7 +80,6 @@ export function buildPrompt(tpl, { pr, headSha, baseSha, title, body, labels, fi
 }
 
 // ---------------- CLI ----------------
-export const CTX = { test: 'gate/test', policy: 'gate/policy', review: 'gate/codex-review' };
 async function gh(path, { method = 'GET', body, ok404 = false, token = process.env.GITHUB_TOKEN } = {}) {
   const res = await fetch(`https://api.github.com${path}`, { method, headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
   if (ok404 && res.status === 404) return null;
@@ -100,15 +88,6 @@ async function gh(path, { method = 'GET', body, ok404 = false, token = process.e
 }
 async function all(path) { const out = []; for (let p = 1; p < 50; p++) { const x = await gh(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${p}`); out.push(...x); if (x.length < 100) break; } return out; }
 // Statusser sættes KUN med gate-appens token (rulesettet kræver netop den app som kilde).
-/** Alle PR'er mod main med samme head-SHA (åbne via listen, lukkede via commit-opslaget) – med labels, events og kommentarer. */
-async function samePrs(repo, main, p) {
-  const same = new Map([[p.number, p]]); const head = p.head.sha;
-  for (const x of await all(`/repos/${repo}/pulls?state=open&base=${encodeURIComponent(main)}`)) if (x.head.sha === head) same.set(x.number, x);
-  for (const x of await all(`/repos/${repo}/commits/${head}/pulls`)) if (x.head?.sha === head && x.base?.ref === main) same.set(x.number, x);
-  const out = []; for (const n of same.keys()) out.push({ number: n, labels: (await gh(`/repos/${repo}/issues/${n}/labels`)).map((l) => l.name), events: await all(`/repos/${repo}/issues/${n}/events`), comments: await all(`/repos/${repo}/issues/${n}/comments`) });
-  return out;
-}
-const blockedOn = async (repo, sha) => (await all(`/repos/${repo}/commits/${sha}/statuses`)).some((x) => x.context === CTX.review && x.state === 'failure' && STICKY.test(x.description || ''));
 const setStatus = (repo, sha, context, s, url) => { if (!process.env.STATUS_TOKEN) throw new Error('STATUS_TOKEN mangler (gate-appen er ikke sat op)');
   return gh(`/repos/${repo}/statuses/${sha}`, { method: 'POST', token: process.env.STATUS_TOKEN, body: { state: s.state, context, description: cut(s.description), target_url: url } }); };
 /** Resultatet af tests-jobbet → status. Kun "success" er grøn. */
@@ -117,17 +96,21 @@ export const testsState = (result) => (result === 'success' ? { state: 'success'
 async function main(mode) {
   const E = process.env; const repo = E.REPO, pr = E.PR, sha = E.HEAD_SHA;
   if (mode === 'policy') {
-    // Kører ved alle PR- og kommentarhændelser. Head-SHA hentes altid frisk (kommentarhændelser kender den ikke).
+    // Genberegner gate/policy for ALLE åbne PR'er mod main ved hver hændelse (én fælles kø, ingen afbrydelse undervejs):
+    // resultatet er en ren funktion af den aktuelle tilstand, så den nyeste kørsel altid skriver det rigtige,
+    // og en afløst ventende kørsel mister intet.
     const main = (await gh(`/repos/${repo}`)).default_branch;
-    const p = await gh(`/repos/${repo}/pulls/${pr}`);
-    if (p.state !== 'open' || p.head.repo?.full_name !== repo || p.base.ref !== main) { console.log('springes over (lukket, fork eller ikke mod ' + main + ')'); return; }
-    const head = p.head.sha;
-    await setStatus(repo, head, CTX.policy, { state: 'pending', description: 'Kontrollerer …' }, E.RUN_URL); // fail-closed: gammelt grønt ophæves først
-    const files = (await all(`/repos/${repo}/pulls/${pr}/files`)).flatMap((f) => [f.filename, f.previous_filename].filter(Boolean));
-    const prs = await samePrs(repo, main, p); if (prs.length > 1) console.log('samme head-SHA i PR', prs.map((x) => x.number).join(', '));
-    const s = policyForSha({ files, prs, jimLogin: E.JIM_LOGIN, sha: head });
-    await setStatus(repo, head, CTX.policy, s, E.RUN_URL); console.log(CTX.policy, head.slice(0, 7), s.state, s.description);
-    if (s.state !== 'success') process.exitCode = 1;
+    const prs = await all(`/repos/${repo}/pulls?state=all&base=${encodeURIComponent(main)}`);
+    for (const p of prs.filter((x) => x.state === 'open' && x.head.repo?.full_name === repo)) {
+      const head = p.head.sha; const n = p.number;
+      await setStatus(repo, head, CTX.policy, { state: 'pending', description: 'Kontrollerer …' }, E.RUN_URL); // fail-closed: gammelt grønt ophæves først
+      const files = (await all(`/repos/${repo}/pulls/${n}/files`)).flatMap((f) => [f.filename, f.previous_filename].filter(Boolean));
+      const labels = (await gh(`/repos/${repo}/issues/${n}/labels`)).map((l) => l.name);
+      const s = policyState({ files, needsJim: needsJimEver(labels, await all(`/repos/${repo}/issues/${n}/events`)),
+        approved: jimApproved(await all(`/repos/${repo}/pulls/${n}/reviews`), E.JIM_LOGIN, head),
+        dupes: prs.filter((x) => x.number !== n && x.head.sha === head).map((x) => x.number) });
+      await setStatus(repo, head, CTX.policy, s, E.RUN_URL); console.log(`#${n}`, CTX.policy, head.slice(0, 7), s.state, s.description);
+    }
   } else if (mode === 'prompt') {
     const files = readFileSync('pr-files.txt', 'utf8').split('\n').filter(Boolean);
     process.stdout.write(buildPrompt(readFileSync('.github/codex/review-prompt.md', 'utf8'), { pr, headSha: sha, baseSha: E.BASE_SHA, title: E.PR_TITLE, body: E.PR_BODY, labels: JSON.parse(E.PR_LABELS || '[]'), files }));
@@ -138,10 +121,7 @@ async function main(mode) {
       if (E.DRAFT === 'true') await setStatus(repo, sha, CTX.review, { state: 'pending', description: 'Draft – review starter ved "klar til review"' }, E.RUN_URL);
       if (bad) process.exitCode = 1; return; }
     const raw = E.REVIEW_RESULT !== 'success' ? { state: 'failure', description: `Codex-kørslen endte som "${E.REVIEW_RESULT}" (fejl/timeout/afbrudt)`, review: null } : parseReview(E.CODEX_OUT, sha);
-    const main = (await gh(`/repos/${repo}`)).default_branch; const p = await gh(`/repos/${repo}/pulls/${pr}`);
-    const shas = [...new Set((await all(`/repos/${repo}/pulls/${pr}/commits`)).map((c) => c.sha))].filter((x) => x !== sha);
-    let blockedRounds = 0; for (const x of shas) if (await blockedOn(repo, x)) blockedRounds++;
-    const res = reviewGate(raw, { blockedThisSha: await blockedOn(repo, sha), blockedRounds, approved: approvalFor((await samePrs(repo, main, p)).flatMap((x) => x.comments), E.JIM_LOGIN, sha) });
+    const res = reviewGate(raw, { blockedThisSha: stickyBlocked(await all(`/repos/${repo}/commits/${sha}/statuses`), E.APP_LOGIN) });
     if (res.review || E.REVIEW_RESULT !== 'success') await gh(`/repos/${repo}/issues/${pr}/comments`, { method: 'POST', body: { body: formatComment(res, sha, E.RUN_URL) } });
     await setStatus(repo, sha, CTX.review, res, E.RUN_URL); console.log(CTX.review, res.state, res.description);
     if (E.GITHUB_STEP_SUMMARY) appendFileSync(E.GITHUB_STEP_SUMMARY, formatComment(res, sha, E.RUN_URL));

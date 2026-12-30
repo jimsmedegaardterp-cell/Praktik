@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseReview, reviewGate, policyState, policyForSha, approvalFor, needsJimEver, protectedHits, formatComment, buildPrompt, testsState } from './gate.mjs';
+import { readFileSync } from 'node:fs';
+import { parseReview, reviewGate, policyState, jimApproved, needsJimEver, protectedHits, stickyBlocked, formatComment, buildPrompt, testsState, PROTECTED, CTX } from './gate.mjs';
 
 const SHA = 'a'.repeat(40);
 const rv = (o = {}) => JSON.stringify({ reviewed_head_sha: SHA, verdict: 'pass', summary: 'ok', findings: [], ...o });
@@ -28,24 +29,40 @@ test('gate: beskyttede filer og needs-jim kræver Jims godkendelse', () => {
   assert.equal(policyState({ files: ['vindue/supabase/schema.sql'], needsJim: false, approved: true }).state, 'success');
 });
 const A = 'a'.repeat(40), B = 'b'.repeat(40);
-const cm = (login, body) => ({ user: { login }, body });
-test('gate: godkendelse er bundet til præcis én commit (review P1.1)', () => {
-  assert.equal(approvalFor([cm('Jim', `/jim-approve ${A}`)], 'jim', A), true);
-  assert.equal(approvalFor([cm('jim', `/jim-approve ${A}`)], 'jim', B), false, 'godkendelse af SHA A gælder ikke SHA B – uanset hændelsesrækkefølge (fx annulleret synchronize + ready_for_review)');
-  assert.equal(approvalFor([cm('jim', `/jim-approve ${A.slice(0, 7)}`)], 'jim', A), false, 'kort SHA tæller ikke');
-  assert.equal(approvalFor([cm('claude-bot', `/jim-approve ${A}`)], 'jim', A), false, 'kun Jims login');
-  assert.equal(approvalFor([cm('jim', `Jeg skriver /jim-approve ${A} midt i en sætning`)], 'jim', A), false, 'kommandoen skal stå på sin egen linje');
-  assert.equal(approvalFor([cm('jim', `/jim-approve ${A}`)], '', A), false);
+const rvw = (login, state, commit_id = A) => ({ user: { login }, state, commit_id });
+test('gate: Jims godkendelse er hans GitHub-review på præcis denne commit (review P1.1)', () => {
+  assert.equal(jimApproved([rvw('Jim', 'APPROVED')], 'jim', A), true);
+  assert.equal(jimApproved([rvw('jim', 'APPROVED', A)], 'jim', B), false, 'godkendelse af SHA A gælder ikke SHA B');
+  assert.equal(jimApproved([rvw('claude-dev', 'APPROVED')], 'jim', A), false, 'kun Jims login');
+  assert.equal(jimApproved([rvw('jim', 'COMMENTED')], 'jim', A), false, 'en kommentar er ikke en godkendelse');
+  assert.equal(jimApproved([rvw('jim', 'APPROVED')], '', A), false);
+  assert.equal(jimApproved([rvw('jim', 'APPROVED')], 'jim', A.slice(0, 7)), false);
 });
-test('gate: tilbagekaldt godkendelse og fjernet needs-jim (review P1.1/P1.2)', () => {
-  assert.equal(approvalFor([cm('jim', `/jim-approve ${A}`), cm('jim', `/jim-revoke ${A}`)], 'jim', A), false, 'revoke efter approve');
-  assert.equal(approvalFor([cm('jim', `/jim-revoke ${A}`), cm('jim', `/jim-approve ${A}`)], 'jim', A), true, 'ny approve efter revoke');
-  assert.equal(approvalFor([], 'jim', A), false, 'slettet godkendelse = ingen godkendelse');
+test('gate: tilbagekaldelse – seneste afgørende review fra Jim tæller (review P1.1/P1.2)', () => {
+  assert.equal(jimApproved([rvw('jim', 'APPROVED'), rvw('jim', 'CHANGES_REQUESTED')], 'jim', A), false, '"Request changes" efter approve');
+  assert.equal(jimApproved([rvw('jim', 'APPROVED'), rvw('jim', 'DISMISSED')], 'jim', A), false, 'afvist (dismissed) review');
+  assert.equal(jimApproved([rvw('jim', 'APPROVED'), rvw('jim', 'COMMENTED')], 'jim', A), true, 'en senere kommentar ændrer intet');
+  assert.equal(jimApproved([rvw('jim', 'CHANGES_REQUESTED'), rvw('jim', 'APPROVED')], 'jim', A), true, 'ny godkendelse efter tilbagekaldelse');
+  assert.equal(jimApproved([rvw('jim', 'APPROVED', A), rvw('jim', 'APPROVED', B)], 'jim', A), false, 'seneste godkendelse gælder en anden commit');
   const lab = (event) => ({ event, label: { name: 'needs-jim' } });
   assert.equal(needsJimEver([], [lab('labeled'), lab('unlabeled')]), true, 'at fjerne needs-jim ophæver ikke kravet');
   assert.equal(needsJimEver([], []), false);
-  // tidligere grøn + tilbagekaldelse: en ny beregning giver rød, og policy-kørslen sætter "pending" før den regner (fail-closed)
-  assert.equal(policyState({ files: ['CLAUDE.md'], needsJim: false, approved: approvalFor([cm('jim', `/jim-approve ${A}`), cm('jim', `/jim-revoke ${A}`)], 'jim', A) }).state, 'failure');
+});
+test('gate: beskyttede filer og needs-jim kræver Jim; samme commit i to PR\'er er altid rød (review P1.3/P1.4)', () => {
+  assert.equal(policyState({ files: ['vindue/js/app.js'], needsJim: false, approved: false }).state, 'success');
+  assert.equal(policyState({ files: ['.github/workflows/test.yml'], needsJim: false, approved: false }).state, 'failure');
+  assert.equal(policyState({ files: ['vindue/js/app.js'], needsJim: true, approved: false }).state, 'failure');
+  assert.equal(policyState({ files: ['vindue/supabase/schema.sql'], needsJim: true, approved: true }).state, 'success');
+  assert.equal(policyState({ files: ['vindue/js/app.js'], needsJim: false, approved: false, dupes: [12] }).state, 'failure', 'B uden krav kan ikke gøre A\'s commit grøn');
+  assert.equal(policyState({ files: ['CLAUDE.md'], needsJim: true, approved: true, dupes: [12] }).state, 'failure', 'heller ikke med godkendelse – godkendelse og tilbagekaldelse sker i én PR');
+});
+test('gate: CODEOWNERS dækker alle beskyttede filer (GitHub håndhæver Jims review ved merge)', () => {
+  const owned = readFileSync(new URL('../CODEOWNERS', import.meta.url), 'utf8').split('\n').filter((l) => l.trim() && !l.startsWith('#')).map((l) => l.trim().split(/\s+/)[0]);
+  for (const f of ['.github/workflows/x.yml', 'AGENTS.md', 'CLAUDE.md', 'docs/merge-gate.md', 'vindue/supabase/schema.sql', 'vindue/js/config.js', 'vindue/js/adapters.js', 'vindue/js/cloud.js', 'vindue/js/sync.js', 'vindue/js/gdpr.js']) {
+    assert.ok(PROTECTED.some((re) => re.test(f)), f);
+    assert.ok(owned.some((o) => o.endsWith('/') ? ('/' + f).startsWith(o) : '/' + f === o), 'CODEOWNERS mangler ' + f);
+  }
+  assert.deepEqual(protectedHits(['vindue/js/app.js', 'vindue/js/optimizer.js', 'vindue/js/services.js']), []);
 });
 test('gate: kommentar og prompt', () => {
   const c = formatComment(parseReview(rv({ findings: [f('P1')] }), SHA), SHA, 'https://x');
@@ -59,26 +76,16 @@ test('gate: tests-status er kun grøn ved success', () => {
   for (const r of ['failure', 'cancelled', 'skipped', '', undefined]) assert.equal(testsState(r).state, 'failure', String(r));
 });
 
-test('gate: to PR\'er med samme head-SHA – den løseste kan ikke gøre den strengeste grøn (review P1.3)', () => {
-  const lab = { event: 'labeled', label: { name: 'needs-jim' } };
-  const prA = { labels: ['needs-jim'], events: [lab], comments: [] }, prB = { labels: [], events: [], comments: [] };
-  const files = ['vindue/js/services.js'];
-  assert.equal(policyForSha({ files, prs: [prB], jimLogin: 'jim', sha: A }).state, 'success', 'alene ville B være grøn');
-  assert.equal(policyForSha({ files, prs: [prB, prA], jimLogin: 'jim', sha: A }).state, 'failure', 'men samme SHA som A (needs-jim) → rød for begge');
-  assert.equal(policyForSha({ files, prs: [prB, { ...prA, labels: [] }], jimLogin: 'jim', sha: A }).state, 'failure', 'også når A har fået fjernet labelen eller er lukket');
-  assert.equal(policyForSha({ files, prs: [prB, prA], jimLogin: 'jim', sha: B }).state, 'failure');
-  const ok = { ...prB, comments: [cm('jim', `/jim-approve ${A}`)] };
-  assert.equal(policyForSha({ files, prs: [ok, prA], jimLogin: 'jim', sha: A }).state, 'success', 'Jims godkendelse af indholdet (SHA) gælder, uanset hvilken PR den står på');
-});
-
-test('gate: blokerende fund er klæbende pr. commit, og efter 3 runder kræves Jim', () => {
+test('gate: blokerende fund er klæbende pr. commit – kun statusser fra gate-appen tæller (review P1.5)', () => {
   const pass = parseReview(rv(), SHA), block = parseReview(rv({ verdict: 'block', findings: [f('P1')] }), SHA);
   assert.equal(reviewGate(pass, {}).state, 'success');
   assert.equal(reviewGate(pass, { blockedThisSha: true }).state, 'failure', 'omkørsel af reviewet på samme commit kan ikke give grønt');
-  assert.equal(reviewGate(pass, { blockedThisSha: true, approved: true }).state, 'success', 'Jim kan eksplicit håndtere fundet');
-  assert.equal(reviewGate(pass, { blockedRounds: 2 }).state, 'success', 'to blokerede runder: rettelse i 3. runde er fin');
-  assert.equal(reviewGate(pass, { blockedRounds: 3 }).state, 'failure', 'efter 3 blokerede runder kræves Jim');
-  assert.match(reviewGate(block, { blockedRounds: 2 }).description, /eskalér til Jim/);
-  const infra = parseReview('', SHA); assert.equal(reviewGate(infra, {}).state, 'failure');
-  assert.doesNotMatch(infra.description, /^(\d+ blokerende fund|Codex blokerer)/, 'fejl/timeout er ikke klæbende');
+  assert.equal(reviewGate(block, {}).state, 'failure');
+  const st = (login, description, state = 'failure') => ({ context: CTX.review, state, description, creator: { login } });
+  const app = 'sindal-merge-gate[bot]';
+  assert.equal(stickyBlocked([st(app, block.description)], app), true);
+  assert.equal(stickyBlocked([st('github-actions[bot]', '1 blokerende fund (P0 0, P1 1)')], app), false, 'falsk historik fra et andet workflow tæller ikke');
+  assert.equal(stickyBlocked([st(app, 'Codex-kørslen endte som "failure" (fejl/timeout/afbrudt)')], app), false, 'fejl/timeout er ikke klæbende');
+  assert.equal(stickyBlocked([st(app, block.description, 'success')], app), false);
+  assert.equal(stickyBlocked([st('x', block.description)], ''), true, 'uden app-login: fail-closed');
 });

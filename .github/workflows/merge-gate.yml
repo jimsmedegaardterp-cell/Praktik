@@ -7,15 +7,15 @@ name: merge-gate
 on:
   pull_request_target:
     branches: [main] # kun PR'er mod main (statusser er pr. commit – andre baser må ikke kunne sætte dem)
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited] # edited: kun base-skift (se jobbene)
 permissions: {}
-concurrency: # en ny hændelse på samme PR afløser den gamle kørsel (resultater er bundet til head-SHA)
-  group: gate-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+concurrency: # kørsler for samme commit køres én ad gangen og afbrydes aldrig: et blokerende fund skrives, før næste kørsel læser historikken
+  group: gate-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: false
 jobs:
   tests:
     name: tests-runner
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request.head.repo.full_name == github.repository && (github.event.action != 'edited' || github.event.changes.base)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions: {} # ingen token-rettigheder og ingen secrets: her køres PR'ens kode
@@ -31,7 +31,9 @@ jobs:
 
   review:
     name: codex-run
-    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft &&
+      (github.event.action != 'edited' || github.event.changes.base)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     environment: merge-gate
@@ -84,7 +86,6 @@ jobs:
     permissions:
       contents: read
       issues: write # kommentar med fundene
-      pull-requests: read
       statuses: read # historik: blokerende fund er klæbende pr. commit
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (main)
@@ -107,6 +108,6 @@ jobs:
           TESTS_RESULT: ${{ needs.tests.result }}
           REVIEW_RESULT: ${{ needs.review.result }}
           CODEX_OUT: ${{ needs.review.outputs.final_message }}
-          JIM_LOGIN: ${{ vars.JIM_LOGIN || github.repository_owner }}
+          APP_LOGIN: ${{ steps.app.outputs.app-slug }}[bot] # kun gate-appens egne statusser tæller i historikken
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: node .github/scripts/gate.mjs verdict

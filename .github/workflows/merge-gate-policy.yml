@@ -1,29 +1,29 @@
-# gate/policy (docs/merge-gate.md): beskyttede filer og needs-jim kræver Jims godkendelse af PRÆCIS den aktuelle
-# head-SHA – en kommentar fra Jims login: /jim-approve <fuld SHA>. Kører fra main ved alle PR- og kommentarhændelser.
-# Status beregnes som en ren funktion af den aktuelle tilstand (filer, label-historik, kommentarer), og sættes til
-# "pending" før beregningen, så et gammelt grønt aldrig står tilbage efter en ændring.
+# gate/policy (docs/merge-gate.md): beskyttede filer og needs-jim kræver Jims eget GitHub-review ("Approve") på PRÆCIS
+# den aktuelle head-SHA, og en commit må kun være head i én PR mod main. Kører fra main.
+# Hver kørsel genberegner ALLE åbne PR'er mod main som en ren funktion af den aktuelle tilstand og sætter "pending"
+# før beregningen. Alle kørsler deler én kø uden afbrydelse, så den nyeste kørsel altid skriver den nyeste tilstand.
 name: merge-gate-policy
 on:
   pull_request_target:
-    branches: [main] # kun PR'er mod main; kommentarhændelser filtreres i scriptet
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled, unlabeled]
-  issue_comment:
-    types: [created, edited, deleted]
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review, converted_to_draft, labeled, unlabeled]
+  workflow_run: # Jims review (pull_request_review kører ikke fra main) → merge-gate-review-ping → denne
+    workflows: [merge-gate-review-ping]
+    types: [completed]
 permissions: {}
-concurrency: # ingen afbrydelse midt i en kørsel; ventende kørsler afløses af den nyeste, som læser den nyeste tilstand
-  group: gate-policy-${{ github.event.pull_request.number || github.event.issue.number }}
+concurrency:
+  group: gate-policy
   cancel-in-progress: false
 jobs:
   policy:
     name: policy-runner
-    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     environment: merge-gate
     permissions:
       contents: read
-      issues: read
-      pull-requests: read
+      issues: read # labels og label-historik
+      pull-requests: read # PR'er, filer og reviews
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (main)
         with:
@@ -34,12 +34,11 @@ jobs:
           client-id: ${{ vars.GATE_CLIENT_ID }}
           private-key: ${{ secrets.GATE_APP_KEY }}
           permission-statuses: write
-      - name: Beskyttede filer og Jims godkendelse
+      - name: Beskyttede filer, needs-jim og Jims godkendelse
         env:
           GITHUB_TOKEN: ${{ github.token }}
           STATUS_TOKEN: ${{ steps.app.outputs.token }}
           REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
           JIM_LOGIN: ${{ vars.JIM_LOGIN || github.repository_owner }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: node .github/scripts/gate.mjs policy
