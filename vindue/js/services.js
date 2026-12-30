@@ -764,6 +764,39 @@ export function levelDays(db, todayIso, { capMin = 540, start = null, isOther = 
   for (const [v, d] of out) { const k = openBetween(D.plannedFor(v.rhythmDate, closed), d, closed); if (k) v.lvl = k; else delete v.lvl; if (v.plannedDate !== d) { v.plannedDate = d; n++; } }
   levelSig.set(db, sigOf()); return n; // tilstanden efter udjævningen – næste visning springer beregningen over, til noget ændres
 }
+/**
+ * Den færdige kalender pr. dag: arbejde (inkl. tillæg) + stopMin pr. adresse + skønnet kørsel (luftlinje × 1,3 ved 50 km/t ×
+ * kørselsfaktor) i bedste rækkefølge fra og til start – som kalenderens eget dagsskøn uden Google-tal. Bruges af regressionsmålingen
+ * og til at afvise forslag, der giver dage over maks.
+ */
+export function dayTotals(db, fromIso, toIso, { start = null, factor = 1, stopMin = 0, isOther = () => false, only = () => true } = {}) {
+  const free = new Set(db.routes.filter(freeRoute).map((r) => r.id)); const addr = new Map(db.addresses.map((a) => [a.id, a]));
+  const leg = (a, b) => { const k = km(a, b); return k == null ? 0 : (k * 1.3) / 50 * 60 * factor; };
+  const by = new Map();
+  for (const v of db.visits) { if (v.plannedDate < fromIso || v.plannedDate > toIso || isOther(v) || free.has(v.routeId) || v.status === 'aflyst' || v.status === 'forgaeves' || !only(v)) continue;
+    if (!by.has(v.plannedDate)) by.set(v.plannedDate, []); by.get(v.plannedDate).push(v); }
+  const out = {};
+  for (const [d, vs] of by) {
+    const ids = [...new Set(vs.map((v) => v.addressId))]; const ord = localOptimal(ids.map((id) => ({ id, a: addr.get(id) || {} })), (x) => x.a, start);
+    const pts = ord.map((id) => addr.get(id) || {}).filter((a) => a.lat != null); let drive = 0; let prev = start;
+    for (const a of pts) { if (prev?.lat != null) drive += leg(prev, a); prev = a; } if (prev?.lat != null && start?.lat != null && pts.length) drive += leg(prev, start);
+    const work = vs.reduce((s, v) => s + D.visitMin(v), 0) + ids.length * stopMin; // som kalenderens dagsskøn (tillæg tæller med)
+    out[d] = { work: Math.round(work), drive: Math.round(drive), total: Math.round(work + drive), n: vs.length };
+  }
+  return out;
+}
+/** Hvad Gennemfør vil give: flytningerne anvendes på en kopi, helligdagsbåndet og udjævningen køres, og den færdige kalender måles. */
+export function simulateOptApply(db, user, fm, startIso, untilIso, todayIso, level, toIso, measure = level || {}) {
+  const sim = JSON.parse(JSON.stringify(db));
+  applyRouteMoves(sim, user, fm.moves, startIso, untilIso, fm.routeAnchors);
+  replanHolidays(sim, todayIso, level);
+  const tot = dayTotals(sim, startIso, toIso, measure);
+  // dage, som faste besøg (udført, manuelle, flyttet i hånden) alene fylder over maks., skyldes ikke forslaget
+  const fixed = dayTotals(sim, startIso, toIso, { ...measure, only: (v) => !movableVisit(v) });
+  for (const [d, x] of Object.entries(tot)) x.fixed = fixed[d]?.total || 0;
+  return tot;
+}
+
 /** Perioder med lukkede hverdage (til visning). */
 export function holidayPeriods(db, fromIso, toIso) {
   const isWk = (d) => D.weekday(d) < 5; const days = []; for (let d = fromIso; d <= toIso; d = D.addDays(d, 1)) if (isWk(d) && D.isClosedDay(d, db.closedDays || [])) days.push(d);

@@ -384,3 +384,39 @@ test('fri optimering: intern tilstand = frisk genopbygning (arbejde og stop pr. 
     assert.equal(ev.over, 0, 'ingen dage over maks. på testdata');
   }
 });
+
+// ---- Regressionsmålingen som streng test (#106 review): hårde regler i den FÆRDIGE kalender efter Gennemfør + udjævning ----
+import { execFile } from 'node:child_process';
+const regress = (args) => new Promise((res) => execFile(process.execPath, [new URL('../bench/regress.mjs', import.meta.url).pathname, '--secs', '2', '--scale', '0.3', '--strict', ...args], { timeout: 120000 }, (err, stdout) => res({ code: err ? err.code : 0, out: JSON.parse(stdout.trim().split('\n').pop()) })));
+test('regress --strict: normale syntetiske data → 0 brud, exit 0', async () => {
+  const r = await regress([]); assert.equal(r.code, 0, JSON.stringify(r.out.violations)); assert.deepEqual(r.out.violations, {}); assert.ok(r.out.calendar.maxMin <= 540);
+});
+test('regress --strict: overbooket periode (for meget arbejde) → dage over 540 rapporteres, exit 1', async () => {
+  const r = await regress(['--durmul', '4']); assert.equal(r.code, 1); assert.ok(r.out.violations.over540 > 0);
+});
+test('regress --strict: målingen fanger selv et manglende besøg og et besøg på en lukkedag', async () => {
+  const a = await regress(['--inject', 'drop']); assert.equal(a.code, 1); assert.ok(a.out.violations.seriesWrong >= 1, JSON.stringify(a.out.violations));
+  const b = await regress(['--inject', 'closed']); assert.equal(b.code, 1); assert.ok(b.out.violations.visitsOnClosedDays >= 1, JSON.stringify(b.out.violations));
+});
+test('#107: simuleret Gennemfør måler den færdige kalender – overbooket giver dage over maks., normal giver ingen', async () => {
+  const { gen } = await import('../bench/gen.mjs'); const ST = { lat: 57.4705, lng: 10.2005 }; const isOther = (v) => v.routeId === 'RT';
+  for (const [durMul, overExpected] of [[0.8, false], [4, true]]) {
+    D.setHolidayShift('2027-01-06'); const db = gen({ scale: 0.3, durMul });
+    const r = O.optimizeAll(db, { mode: 'free', start: '2027-01-06', startPoint: ST, ignoreRouteIds: ['RT'], maxDay: 540, factor: 1, timeMs: 500, saMs: 1500, seed: 1 });
+    const fm = O.finalMoves(r.P, r.moves); const lvl = { fromIso: '2027-01-06', capMin: 540, start: ST, isOther, factor: 1, stopMin: 0 };
+    const tot = S.simulateOptApply(db, { id: 'u', role: 'admin' }, fm, '2027-01-06', '2028-03-31', '2027-01-05', lvl, r.P.end, lvl);
+    const over = Object.values(tot).filter((x) => x.total > 540).length;
+    assert.equal(over > 0, overExpected, `durMul ${durMul}: ${over} dage over 540`);
+    if (!overExpected) { // en dag, der er fuld af manuelle besøg alene, tælles som fast (blokerer ikke forslaget)
+      const d0 = Object.keys(tot).sort()[3]; const v0 = db.visits.find((v) => v.plannedDate > '2027-02-01' && v.status === 'planlagt' && v.routeId !== 'RT');
+      db.visits.push({ ...v0, id: 'man1', manual: true, rhythmDate: null, plannedDate: d0, durationMin: 600 });
+      const t2 = S.simulateOptApply(db, { id: 'u', role: 'admin' }, fm, '2027-01-06', '2028-03-31', '2027-01-05', lvl, r.P.end, lvl);
+      assert.ok(t2[d0].total > 540 && t2[d0].fixed > 540, JSON.stringify(t2[d0]));
+      assert.equal(Object.values(t2).filter((x) => x.total > 540 && x.fixed <= 540).length, 0, 'kun den faste dag er over');
+      db.visits.pop();
+    }
+    assert.ok(!db.visits.some((v) => v.optBase), 'simuleringen ændrer ikke den rigtige database');
+    assert.ok(!db.agreements.some((a) => a.optBase));
+  }
+  D.setHolidayShift(null);
+});

@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-30 #109';
+export const VERSION = '2026-12-30 #111';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -2115,8 +2115,19 @@ document.addEventListener('click', async (e) => {
       case 'optApply': { const o = optState(); const sel = o.res.moves.filter((m) => !o.off?.has(m.key));
         if (!o.backupOk) return toast('Kontrollér backup først');
         const fm = O.finalMoves(o.P, sel); const nR = o.routeMoves.filter((m) => !o.routeOff.has(m.key)).length;
-        const overD = Object.values(O.evaluate(o.P, sel).perDate).filter((x) => x.work + x.drive > o.maxH * 60).length;
-        if (overD && !confirm(`OBS: forslaget har ${overD} dage over ${o.maxH} t – der er ikke plads nok inden for reglerne (se kapacitetstabellen). Udjævningen skubber overskuddet frem.\n\nVil du alligevel fortsætte?`)) return;
+        { // #107: den FÆRDIGE kalender (efter helligdagsbånd og udjævning) må ikke have dage over maks. – ellers afvises forslaget
+          const cap = o.maxH * 60; const until0 = db.visits.reduce((m, v) => (v.plannedDate > m ? v.plannedDate : m), D.addDays(o.start, 180));
+          const tot = S.simulateOptApply(db, ui.user, fm, o.start, until0, todayIso(), levelOpts(), o.P.end, { start: startPoint(), factor: db.settings.driveFactor || 1, stopMin: Number(db.settings.stopMin) || 0, isOther }); // = kalenderens dagsskøn
+          const over = Object.entries(tot).filter(([, x]) => x.total > cap && x.fixed <= cap).sort(); // dage, der er fulde af faste/manuelle besøg alene, vises i kalenderen som i dag
+          if (over.length) {
+            const ev = O.evaluate(o.P, sel); const blocks = O.capacity(o.P).map((b) => ({ ...b, drive: Object.entries(ev.perDate).filter(([d]) => d >= b.from && d <= b.to).reduce((s2, [, x]) => s2 + x.drive, 0) }));
+            const full = blocks.filter((b) => b.work + b.drive > b.cap); const ex = over.slice(0, 5).map(([d, x]) => `${fmt(d)} ${D.hm(x.total)}`).join(', ');
+            if (!full.length) return alert(`Forslaget giver ${over.length} dage over ${o.maxH} t i den færdige kalender (${ex}${over.length > 5 ? ' …' : ''}).\n\nDer er plads nok inden for reglerne, så forslaget gennemføres ikke. Beregn igen, gerne med længere tid.`);
+            const ok = prompt(`OVERTID: forslaget giver ${over.length} dage over ${o.maxH} t i den færdige kalender (${ex}${over.length > 5 ? ' …' : ''}).\n\nDer er mere arbejde end plads inden for reglerne i ${full.map((b) => `${fmt(b.from)}–${fmt(b.to)}`).join(', ')} (se kapacitetstabellen). Alternativer: længere vindue, flere arbejdsdage eller færre kunder i perioden.\n\nSkriv OVERTID for at gennemføre alligevel med overtid.`);
+            if ((ok || '').trim().toUpperCase() !== 'OVERTID') return toast('Ikke gennemført');
+            S.audit(db, ui.user.id, 'routes.optimize.overtime', '-', { days: over.length, max: Math.max(...over.map(([, x]) => x.total)) });
+          }
+        }
         if (!confirm(`${o.free ? `Flyt ${fm.moves.length} kunder til nye dage permanent fra ${fmt(o.start)}? Bagefter bygges nye ruter ud fra kalenderen.` : `Flyt ${nR} hele ruter og ${sel.length} enkeltkunder permanent (${fm.moves.length} kunder i alt) fra ${fmt(o.start)}?`}\n\nDet kan fortrydes bagefter med "Fortryd optimering", og backup-filen kan altid gendannes.`)) return;
         { const snap = { at: new Date().toISOString(), db: JSON.parse(JSON.stringify(db)) }; await KV.set('vindue-optundo', snap); if (!(await KV.get('vindue-optorig'))?.db) await KV.set('vindue-optorig', snap); }
         const until = db.visits.reduce((m, v) => (v.plannedDate > m ? v.plannedDate : m), D.addDays(o.start, 180));
