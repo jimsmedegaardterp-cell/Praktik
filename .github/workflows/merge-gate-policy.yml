@@ -5,6 +5,7 @@
 name: merge-gate-policy
 on:
   pull_request_target:
+    branches: [main] # kun PR'er mod main; kommentarhændelser filtreres i scriptet
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled, unlabeled]
   issue_comment:
     types: [created, edited, deleted]

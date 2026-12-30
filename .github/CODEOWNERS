@@ -6,3 +6,7 @@
 /docs/merge-gate.md        @jimsmedegaardterp-cell
 /vindue/supabase/          @jimsmedegaardterp-cell
 /vindue/js/config.js       @jimsmedegaardterp-cell
+/vindue/js/adapters.js     @jimsmedegaardterp-cell
+/vindue/js/cloud.js        @jimsmedegaardterp-cell
+/vindue/js/sync.js         @jimsmedegaardterp-cell
+/vindue/js/gdpr.js         @jimsmedegaardterp-cell

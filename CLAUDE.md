@@ -10,7 +10,7 @@
 - Arbejd i **draft PR'er**. Markér PR'en "klar til review", når arbejdet er færdigt (så kører Codex-reviewet). Skub samlet – hver push på en klar PR koster et nyt review.
 - PR'ens kommentarfelt er den fælles kanal. GitHub vækker ikke sessionen: hent selv kommentarer, reviewfund og nye issues under arbejdet.
 - Behandl hvert fund: ret og test, eller begrund uenighed i PR'en. Efter en rettelse af P0/P1 skal Codex kontrollere den nye commit.
-- Højst 3 fix-runder på blokerende fund. Er P0/P1 stadig åbne derefter: stop og opsummér til Jim.
+- Højst 3 fix-runder på blokerende fund; gaten håndhæver det. Er P0/P1 stadig åbne derefter: stop og opsummér til Jim. Kør aldrig et rødt review om på samme commit for at få grønt.
 - Spørgsmål, der kræver Jim, markeres `[JIM]` med 2–3 reelle muligheder, anbefaling og konsekvenser. Afvent svaret for den berørte beslutning; små tekniske valg træffes selv.
 
 ## Merge

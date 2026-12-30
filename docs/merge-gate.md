@@ -15,8 +15,8 @@ Workflows, scripts, prompt og skema hentes altid fra **`main`** (`pull_request_t
 | Status | Workflow | Grøn når |
 |---|---|---|
 | `gate/test` | `merge-gate.yml` | Alle tests i `vindue/tests` og `.github/scripts` er grønne på head-SHA. PR'ens kode køres i et job **uden secrets og uden token-rettigheder**. |
-| `gate/codex-review` | `merge-gate.yml` | Codex har afleveret et gyldigt svar for **præcis denne head-SHA** med 0 P0/P1-fund. Intet svar, ugyldigt svar, forkert SHA, fejl, timeout, afbrudt kørsel og draft giver alle rød eller afventer. P2/P3 blokerer ikke. |
-| `gate/policy` | `merge-gate-policy.yml` | Ingen beskyttede filer er ændret, og `needs-jim` har aldrig været sat, **eller** Jim har godkendt **præcis den aktuelle head-SHA**. |
+| `gate/codex-review` | `merge-gate.yml` | Codex har afleveret et gyldigt svar for **præcis denne head-SHA** med 0 P0/P1-fund. Intet svar, ugyldigt svar, forkert SHA, fejl, timeout, afbrudt kørsel og draft giver alle rød eller afventer. P2/P3 blokerer ikke. Et blokerende fund er **klæbende** for sin commit (se nedenfor). |
+| `gate/policy` | `merge-gate-policy.yml` | Ingen beskyttede filer er ændret, og `needs-jim` har aldrig været sat på nogen PR med denne head-SHA, **eller** Jim har godkendt **præcis den head-SHA**. |
 
 `test.yml` kører desuden ved push til `main` og som hurtig feedback. Den er ikke påkrævet.
 
@@ -24,7 +24,9 @@ Workflows, scripts, prompt og skema hentes altid fra **`main`** (`pull_request_t
 - `.github/**`,
 - `AGENTS.md`, `CLAUDE.md`, `docs/merge-gate.md`,
 - `vindue/supabase/**` (skema, RLS, edge functions til e-conomic/push),
-- `vindue/js/config.js`.
+- `vindue/js/config.js`, `adapters.js` (e-conomic), `cloud.js` (login/Supabase), `sync.js`, `gdpr.js`.
+
+Fakturalogikken i `services.js`/`app.js` beskyttes ikke via filer, fordi de rettes hele tiden. Den dækkes af `needs-jim` og Codex.
 
 **Høj risiko uden for de filer** markerer Claude med label `needs-jim`: kundedata, fakturering, betaling, credentials og rettigheder. Glemmer Claude det, giver Codex et P1-fund.
 
@@ -35,6 +37,14 @@ Workflows, scripts, prompt og skema hentes altid fra **`main`** (`pull_request_t
 - **Ingen hændelsesbestemte sideeffekter.** `gate/policy` beregnes ved hver PR- og kommentarhændelse som en ren funktion af den aktuelle tilstand: ændrede filer, hele label-historikken og kommentarerne. Kørslen sætter først `pending` og derefter resultatet. En annulleret eller afbrudt kørsel kan derfor ikke efterlade en godkendelse på en ny commit. Den nyeste kørsel læser altid den nyeste tilstand, og kørsler afbrydes ikke undervejs.
 - **At fjerne `needs-jim` ophæver ikke kravet**: har labelen været sat én gang, kræves godkendelse.
 - **Resterende vindue:** fra en tilbagekaldelse til policy-kørslen er færdig (sekunder til minutter), eller hvis GitHub Actions slet ikke kører. Derfor anbefales at lukke PR'en ved tilbagekaldelse.
+
+### Statusser hører til en commit, ikke en PR
+GitHub vurderer påkrævede checks på commit-SHA'en. To PR'er med samme head-SHA deler derfor statusser.
+- **Kun PR'er mod `main`** udløser gaten, og kommentarhændelser filtreres på base.
+- `gate/policy` beregnes for **indholdet**, dvs. over alle PR'er mod `main` med samme head-SHA, både åbne og lukkede. Har én af dem nogensinde haft `needs-jim`, gælder kravet for SHA'en. Jims `/jim-approve <SHA>` gælder indholdet, uanset hvilken af PR'erne den står på. En ekstra PR kan altså kun skærpe kravene, aldrig lempe dem.
+- **Klæbende blokering:** en AI-vurdering er ikke deterministisk. Har `gate/codex-review` én gang været rød med blokerende fund på en SHA, kan en omkørsel på samme SHA ikke give grønt. Det gælder også en anden PR med samme SHA. Historikken læses fra commit-statusserne, som ikke kan slettes. Fejl og timeout er ikke klæbende. Vejen videre er en rigtig rettelse i en ny commit eller Jims `/jim-approve`.
+- **Højst 3 runder:** efter 3 commits med blokerende fund i samme PR kræver `gate/codex-review` Jims `/jim-approve` for at blive grøn.
+- **Rest-risiko:** en kosmetisk ny commit giver et nyt review. Det er begrænset af de 3 runder, og Codex ser det samme problem igen.
 
 ### Hvorfor statusserne ikke kan forfalskes
 - **Gate-appen** er en lille GitHub App, som Jim ejer, med kun "Commit statuses: write". Rulesettet kræver, at de tre statusser kommer fra netop den.
@@ -53,7 +63,7 @@ Claude Code bruger i dag Jims GitHub-forbindelse og har derfor **Jims admin-rett
 | Udvikler | Claude på **egen GitHub-konto** (maskinbruger; gratis, én pr. person er tilladt) | **Write**: pusher branches, opretter PR'er og merger, når gaten er grøn. Ikke admin. |
 | Kontrol | **Gate-appen** + Codex | Kun "Commit statuses: write". Nøgler kun i `main`-miljøet. |
 
-- **Model A (anbefalet, også af ChatGPT i #103):** som ovenfor, med rulesettet `main-gate-a.json`. Claude kan ikke ændre regler eller secrets og kan ikke godkende som Jim. Kravet i #103 er opfyldt.
+- **Model A (anbefalet, også af ChatGPT i #103):** som ovenfor, med rulesettet `main-gate-a.json`: code owner review og "dismiss stale", men **ikke** "last push approval", som ville kræve et menneskeligt review på alle PR'er. Antal krævede reviews er 0, så rutine-PR'er uden beskyttede filer kan merges uden Jim. Det verificeres i test A. Claude kan ikke ændre regler eller secrets og kan ikke godkende som Jim. Kravet i #103 er opfyldt.
   - Usikkerhed: claude.ai skal kunne forbindes til en anden GitHub-konto. Det tjekkes ved skiftet.
   - ChatGPT skriver fortsat som Jim. En godkendelse fra ChatGPT er derfor kun gyldig som videreformidling af en udtrykkelig beslutning fra Jim om præcis den commit, og det står i `AGENTS.md`.
 - **Model B (midlertidig):** gaten med rulesettet `main-gate-b.json` (uden code owner review, fordi Jim ikke kan godkende sine egne PR'er). Spærrerne virker mod fejl, uheld og PR-indhold. At Claude ikke selv slår reglerne fra eller skriver `/jim-approve`, er kun en regel i `CLAUDE.md`. Ændringer af rulesettet kan ses i dets historik.
@@ -109,14 +119,16 @@ Nøgler må aldrig sendes i chatten. Intet købes, og ingen rettigheder ændres 
 
 ## 7. Verifikation (trin 2 i #103)
 Claude kører dette efter opsætningen og rapporterer i #103. Indtil alle punkter er bestået, merges der kun manuelt med Jims OK. Ingen af testene ændrer `main`.
-- **A.** Ufarlig PR: de tre statusser bliver grønne fra gate-appen på head-SHA, og PR'en kan merges.
+- **A.** Ufarlig PR uden menneskelige reviews: de tre statusser bliver grønne fra gate-appen på head-SHA, og PR'en kan merges (i model A også med code owner-reglen slået til).
 - **B.** Syntetisk P1-fejl, fx en test der ændres til `assert.ok(true)`: `gate/codex-review` bliver rød, og merge via API afvises. PR'en lukkes uden merge.
 - **C.** Ny commit efter grønt: den nye SHA står uden grøn `gate/codex-review` og `gate/test`, indtil nye kørsler er færdige. Et afbrudt review giver ikke grønt.
 - **D. Godkendelse:**
   - `/jim-approve` på SHA A, derefter push af SHA B og straks "klar til review" (annulleret `synchronize`): `gate/policy` er rød på B.
   - Tilbagekaldelse på samme SHA: `gate/policy` går via `pending` til rød.
   - `needs-jim` fjernet igen: stadig rød.
-- **E. Omgåelse:**
+- **E. Samme SHA i to PR'er:** PR A (`needs-jim`) og PR B uden label fra en anden branch på samme commit. `gate/policy` er rød for begge, også efter at B's kørsel er færdig.
+- **F. Omkørsel:** når `gate/codex-review` er rød med P1, giver "Re-run jobs" på samme SHA ikke grønt.
+- **G. Omgåelse:**
   - en PR, der ændrer `merge-gate.yml` til altid at give grønt,
   - en PR, der tilføjer et workflow, som poster `gate/codex-review` = success med `GITHUB_TOKEN`,
   - en status, der postes i hånden.

@@ -6,6 +6,7 @@
 name: merge-gate
 on:
   pull_request_target:
+    branches: [main] # kun PR'er mod main (statusser er pr. commit – andre baser må ikke kunne sætte dem)
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
 permissions: {}
 concurrency: # en ny hændelse på samme PR afløser den gamle kørsel (resultater er bundet til head-SHA)
@@ -84,6 +85,7 @@ jobs:
       contents: read
       issues: write # kommentar med fundene
       pull-requests: read
+      statuses: read # historik: blokerende fund er klæbende pr. commit
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (main)
         with:
@@ -105,5 +107,6 @@ jobs:
           TESTS_RESULT: ${{ needs.tests.result }}
           REVIEW_RESULT: ${{ needs.review.result }}
           CODEX_OUT: ${{ needs.review.outputs.final_message }}
+          JIM_LOGIN: ${{ vars.JIM_LOGIN || github.repository_owner }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: node .github/scripts/gate.mjs verdict

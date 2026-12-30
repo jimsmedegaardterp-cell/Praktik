@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseReview, policyState, approvalFor, needsJimEver, protectedHits, formatComment, buildPrompt, testsState } from './gate.mjs';
+import { parseReview, reviewGate, policyState, policyForSha, approvalFor, needsJimEver, protectedHits, formatComment, buildPrompt, testsState } from './gate.mjs';
 
 const SHA = 'a'.repeat(40);
 const rv = (o = {}) => JSON.stringify({ reviewed_head_sha: SHA, verdict: 'pass', summary: 'ok', findings: [], ...o });
@@ -21,7 +21,7 @@ test('gate: manglende, ugyldigt eller forkert-commit resultat = rød', () => {
   assert.equal(parseReview(rv(), '').state, 'failure');
 });
 test('gate: beskyttede filer og needs-jim kræver Jims godkendelse', () => {
-  assert.deepEqual(protectedHits(['vindue/js/app.js', '.github/workflows/x.yml', 'CLAUDE.md', 'vindue/supabase/schema.sql', 'AGENTS.md', 'docs/merge-gate.md', 'vindue/js/config.js']), ['.github/workflows/x.yml', 'CLAUDE.md', 'vindue/supabase/schema.sql', 'AGENTS.md', 'docs/merge-gate.md', 'vindue/js/config.js']);
+  assert.deepEqual(protectedHits(['vindue/js/app.js', '.github/workflows/x.yml', 'CLAUDE.md', 'vindue/supabase/schema.sql', 'AGENTS.md', 'docs/merge-gate.md', 'vindue/js/config.js', 'vindue/js/adapters.js', 'vindue/js/cloud.js', 'vindue/js/sync.js', 'vindue/js/gdpr.js', 'vindue/js/optimizer.js']), ['.github/workflows/x.yml', 'CLAUDE.md', 'vindue/supabase/schema.sql', 'AGENTS.md', 'docs/merge-gate.md', 'vindue/js/config.js', 'vindue/js/adapters.js', 'vindue/js/cloud.js', 'vindue/js/sync.js', 'vindue/js/gdpr.js']);
   assert.equal(policyState({ files: ['vindue/js/app.js'], needsJim: false, approved: false }).state, 'success');
   assert.equal(policyState({ files: ['.github/workflows/test.yml'], needsJim: false, approved: false }).state, 'failure');
   assert.equal(policyState({ files: ['vindue/js/app.js'], needsJim: true, approved: false }).state, 'failure');
@@ -57,4 +57,28 @@ test('gate: kommentar og prompt', () => {
 test('gate: tests-status er kun grøn ved success', () => {
   assert.equal(testsState('success').state, 'success');
   for (const r of ['failure', 'cancelled', 'skipped', '', undefined]) assert.equal(testsState(r).state, 'failure', String(r));
+});
+
+test('gate: to PR\'er med samme head-SHA – den løseste kan ikke gøre den strengeste grøn (review P1.3)', () => {
+  const lab = { event: 'labeled', label: { name: 'needs-jim' } };
+  const prA = { labels: ['needs-jim'], events: [lab], comments: [] }, prB = { labels: [], events: [], comments: [] };
+  const files = ['vindue/js/services.js'];
+  assert.equal(policyForSha({ files, prs: [prB], jimLogin: 'jim', sha: A }).state, 'success', 'alene ville B være grøn');
+  assert.equal(policyForSha({ files, prs: [prB, prA], jimLogin: 'jim', sha: A }).state, 'failure', 'men samme SHA som A (needs-jim) → rød for begge');
+  assert.equal(policyForSha({ files, prs: [prB, { ...prA, labels: [] }], jimLogin: 'jim', sha: A }).state, 'failure', 'også når A har fået fjernet labelen eller er lukket');
+  assert.equal(policyForSha({ files, prs: [prB, prA], jimLogin: 'jim', sha: B }).state, 'failure');
+  const ok = { ...prB, comments: [cm('jim', `/jim-approve ${A}`)] };
+  assert.equal(policyForSha({ files, prs: [ok, prA], jimLogin: 'jim', sha: A }).state, 'success', 'Jims godkendelse af indholdet (SHA) gælder, uanset hvilken PR den står på');
+});
+
+test('gate: blokerende fund er klæbende pr. commit, og efter 3 runder kræves Jim', () => {
+  const pass = parseReview(rv(), SHA), block = parseReview(rv({ verdict: 'block', findings: [f('P1')] }), SHA);
+  assert.equal(reviewGate(pass, {}).state, 'success');
+  assert.equal(reviewGate(pass, { blockedThisSha: true }).state, 'failure', 'omkørsel af reviewet på samme commit kan ikke give grønt');
+  assert.equal(reviewGate(pass, { blockedThisSha: true, approved: true }).state, 'success', 'Jim kan eksplicit håndtere fundet');
+  assert.equal(reviewGate(pass, { blockedRounds: 2 }).state, 'success', 'to blokerede runder: rettelse i 3. runde er fin');
+  assert.equal(reviewGate(pass, { blockedRounds: 3 }).state, 'failure', 'efter 3 blokerede runder kræves Jim');
+  assert.match(reviewGate(block, { blockedRounds: 2 }).description, /eskalér til Jim/);
+  const infra = parseReview('', SHA); assert.equal(reviewGate(infra, {}).state, 'failure');
+  assert.doesNotMatch(infra.description, /^(\d+ blokerende fund|Codex blokerer)/, 'fejl/timeout er ikke klæbende');
 });
