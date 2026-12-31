@@ -57,7 +57,7 @@ export function buildProblem(db, opts = {}) {
   // k-te åbne dag – samme besøg pr. dag, kun datoen rykker – så alt, der dannes ud fra rytmen, ligger rigtigt. Et LÅST besøg – ekstra
   // enkeltbesøg (D.manualVisit) eller flyttet i hånden "kun denne gang" (D.handMoved) – har derimod en faktisk dato, som er Jims valg;
   // den føres tilbage med båndets egen inverse (D.rhythmFor; før båndets start bruges datoen som den er). Ligger et låst besøg på en
-  // lukkedag/weekend, deler det ikke dag med nogen motordag: det holdes ude af motoren og tælles kun på sin egen dato (P.offDays).
+  // lukkedag/weekend, deler det ikke dag med nogen motordag: det holdes ude af motoren (appens dagsskøn tæller det på sin egen dato).
   // Uden båndet ignoreres lukkedage bevidst (en engangsferie må ikke flytte kunder permanent). shiftFrom i opts holder
   // beregnings-workeren i takt med appen.
   if ('shiftFrom' in o) D.setHolidayShift(o.shiftFrom);
@@ -177,9 +177,7 @@ export function buildProblem(db, opts = {}) {
     }
   }
   const dates = []; for (let d = start; d <= end; d = D.addDays(d, 1)) if (!isOff(d)) dates.push(d);
-  const offDays = db.visits.filter((v) => (v.status === 'planlagt' || v.status === 'udsat') && offDay(v) && !ign.has(v.routeId) && v.plannedDate >= start && v.plannedDate <= D.plannedFor(end, closed))
-    .map((v) => ({ date: v.plannedDate, min: (v.durationMin ?? 15) + (o.stopMin || 0), visitId: v.id }));
-  return { pts, dates, items, fixed, routes, skipped, offDays, opts: o, start, end };
+  return { pts, dates, items, fixed, routes, skipped, opts: o, start, end };
 }
 
 /* ---------- Tilstand: én tur pr. dato (liste af stop {pt, min, item}) ---------- */
@@ -451,16 +449,6 @@ export function capacity(P) {
   for (const x of P.fixed) { const bl = at(x.date); if (bl) bl.work += x.min; }
   for (const it of P.items) for (const c of it.cur) { const bl = at(c.date); if (!bl) continue; bl.work += c.min; if (it.nOf && [...it.nOf.values()].every((n) => n * 2 <= Math.ceil(blocks.length))) bl.w8 += c.min; }
   return blocks.map((b) => ({ ...b, cap: b.days * o.maxDay }));
-}
-/** Dage, hvor arbejdet FØR kørsel allerede er over grænsen i den nuværende plan (fx bevidste manuelle valg). Det er tilladt –
- *  appen advarer uden at blokere, og optimeringen må ikke gøre dem værre (se services.optApplyCheck). Regnes pr. FAKTISK dato:
- *  actual(motordag) = den dato, dagen køres (appen: D.plannedFor), plus låste besøg på lukkedage (P.offDays). [{ date, work, over }] */
-export function overWork(P, capMin, actual = (d) => d) {
-  const days = new Set(P.dates); const w = new Map(); const add = (d, m) => w.set(d, (w.get(d) || 0) + m);
-  for (const x of P.fixed) if (days.has(x.date)) add(actual(x.date), x.min);
-  for (const it of P.items) for (const c of it.cur) if (days.has(c.date)) add(actual(c.date), c.min);
-  for (const x of P.offDays || []) add(x.date, x.min);
-  return [...w].filter(([, m]) => m > capMin).sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([date, m]) => ({ date, work: m, over: m - capMin }));
 }
 /** Standard for fri optimering (målt på syntetiske data, se tests): fast pris pr. brugt dag, tidlighed, ingen hul-straf, lineær periode på 48 uger
  *  (4/8/12/16 uger går op), LNS-søgning. margin = planlægningsbuffer i min. under maks. (appens dagsskøn er lidt grovere end motorens). */

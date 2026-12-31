@@ -92,7 +92,7 @@ test('manuelt valg over grænsen: 500 + 60 manuelle min. før kørsel vises som 
         db.agreements.push({ id: 'g' + i, customerId: 'k' + i, addressId: 'm' + i, routeId: 'M', service: 'V', price: 200, intervalWeeks: 4, durationMin: 50, anchorDate: S0, seasonMonths: [], active: true }); }
       S.planAhead(db, '2027-12-31', '2027-01-01'); const v = extra(db, 'g0', S0, 60);
       const P = O.buildProblem(db, { start: S0, shiftFrom: S0, stopMin: 0, startPoint: { lat: 57.47, lng: 10.2 } });
-      return { v, P, ow: O.overWork(P, S.hardCapMin(9)) }; });
+      return { v, P, ow: S.overWorkDays(db, S0, '2027-12-31', S.hardCapMin(9), { stopMin: 0 }) }; });
     const tag = `lukket ${closed.join() || '-'}, preset ${preset}`;
     assert.equal(r.P.fixed.filter((f) => f.visitId === r.v.id).length, 1, tag);
     assert.deepEqual(r.ow.filter((x) => x.date === S0), [{ date: S0, work: 560, over: 20 }], tag);
@@ -124,12 +124,23 @@ test('ekstra besøg bevidst lagt på en lukkedag belaster ikke dagen, der kører
     for (let i = 0; i < 12; i++) { db.addresses.push({ id: 'm' + i, customerId: 'k' + i, street: 'Vej ' + i, lat: 57.47 + i * 0.001, lng: 10.2 });
       db.agreements.push({ id: 'g' + i, customerId: 'k' + i, addressId: 'm' + i, routeId: 'M', service: 'V', price: 200, intervalWeeks: 1, durationMin: 20, anchorDate: '2027-03-01', seasonMonths: [], active: true }); }
     S.planAhead(db, '2027-12-31', '2027-01-01'); const vs = dates.map((d, i) => extra(db, 'g' + i, d, 300));
-    const P = O.buildProblem(db, { start: START, stopMin: 0, startPoint: { lat: 57.47, lng: 10.2 } }); return { P, vs, ow: O.overWork(P, 540, (d) => D.plannedFor(d, WEEK)) }; };
+    const P = O.buildProblem(db, { start: START, stopMin: 0, startPoint: { lat: 57.47, lng: 10.2 } }); return { P, vs, ow: S.overWorkDays(db, START, '2027-12-31', 540, { stopMin: 0 }) }; };
   const a = mk(['2027-03-10', '2027-03-17']);
   assert.deepEqual(a.ow, [], 'ingen af dagene er over 540 (300 hver)');
   assert.ok(!a.P.fixed.some((f) => f.visitId === a.vs[0].id), 'lukkedagens besøg er ikke på motordagen 10/3 (= kører 17/3)');
-  assert.deepEqual(a.P.offDays.map((x) => [x.date, x.min]), [['2027-03-10', 300]]);
   assert.deepEqual(a.P.fixed.filter((f) => f.visitId === a.vs[1].id).map((f) => f.date), ['2027-03-10'], '17/3 tælles på motordagen 10/3');
   assert.deepEqual(mk(['2027-03-17', '2027-03-17']).ow, [{ date: '2027-03-17', work: 600, over: 60 }], 'to besøg samme åbne dag: +60');
   assert.deepEqual(mk(['2027-03-10', '2027-03-10']).ow, [{ date: '2027-03-10', work: 600, over: 60 }], 'to besøg samme lukkedag: +60 på lukkedagen');
+}));
+
+test('advarslens arbejde = kalenderens dagsskøn: ét stop pr. adresse og tillæg tæller med – på åben og lukket dag (ChatGPT P2 #113)', () => withShift(SHIFT, () => {
+  const mk = (day, stopMin, tillaeg) => { const db = S.emptyDb(); db.closedDays = WEEK; db.addresses.push({ id: 'a', customerId: 'k', street: 'Vej', lat: 57.47, lng: 10.2 });
+    db.agreements.push({ id: 'g', customerId: 'k', addressId: 'a', routeId: null, service: 'V', price: 0, intervalWeeks: 0, durationMin: 265, anchorDate: day, seasonMonths: [], active: true },
+      { id: 'h', customerId: 'k', addressId: 'a', routeId: null, service: 'W', price: 0, intervalWeeks: 0, durationMin: 265, anchorDate: day, seasonMonths: [], active: true });
+    const v1 = extra(db, 'g', day); extra(db, 'h', day); if (tillaeg) v1.extras = [{ text: 'Ekstra', price: 0, min: tillaeg }];
+    return S.overWorkDays(db, START, '2027-12-31', 540, { stopMin }); };
+  for (const day of ['2027-03-17', '2027-03-10']) { // åben dag og lukkedag
+    assert.deepEqual(mk(day, 10, 0), [], `${day}: 2 × 265 + ét stop à 10 (samme adresse) = 540 – ikke over`);
+    assert.deepEqual(mk(day, 0, 20), [{ date: day, work: 550, over: 10 }], `${day}: 2 × 265 + tillæg 20 = 550`);
+  }
 }));
