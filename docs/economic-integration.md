@@ -81,7 +81,7 @@ Kilder: [restdocs.e-conomic.com](https://restdocs.e-conomic.com/), [choosing-you
 | **Gammel app/serverfunktion** | som før | som før (tabellerne bruges ikke) |
 | **Ny serverfunktion** | intet oprettes: "Kør den nye schema.sql" | målet. En ældre app får "Opdatér appen" |
 
-Ny app med gammel serverfunktion opretter heller intet. **Rækkefølge:** `schema.sql` → merge → serverfunktion. Alt andet end fakturering er upåvirket undervejs. **Rollback:** den forrige serverfunktion og app; tabellerne kan blive stående. Ingen eksisterende tabeller ændres, så der er intet at tage backup af. **Kontrol:** `select count(*) from public.invoice_refs;` svarer 0.
+Ny app med gammel serverfunktion opretter heller intet. **Rækkefølge:** merge → `schema.sql` → serverfunktion (fra `main`, i ét hug). Indtil begge er lagt ind, kan der ikke oprettes fakturaer; alt andet er upåvirket. Den omvendte rækkefølge er lige så sikker. **Rollback:** den forrige serverfunktion og app; tabellerne kan blive stående. Ingen eksisterende tabeller ændres, så der er intet at tage backup af. **Kontrol:** `select count(*) from public.invoice_refs;` svarer 0.
 
 ## 5. Valg
 | | A. Hærdet klientflow + kun kladder (**anbefalet**) | B. Server-ejet faktureringsjob | C. Fuld serverautomatik |
