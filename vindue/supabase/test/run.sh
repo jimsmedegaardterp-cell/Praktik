@@ -15,3 +15,10 @@ q() { as "$bin/psql" -h "$tmp" -U postgres -d postgres -v ON_ERROR_STOP=1 -q -X 
 q < "$here/auth_stub.sql"
 PGOPTIONS="-c client_min_messages=warning" q < "$schema"
 q -t -A < "$here/rls_test.sql"
+# låsen mod dobbeltfakturering: rettigheder, samme svar som node-testenes efterligning og reel samtidighed
+q -t -A < "$here/lock_test.sql"
+PGUSER=postgres PGDATABASE=postgres PGHOST="$tmp" node "$here/lock_parity.mjs" "$bin/psql"
+# schema.sql kan køres igen uden at miste reservationer
+n1=$(q -t -A -c 'select count(*) from public.invoice_visits'); PGOPTIONS="-c client_min_messages=warning" q < "$schema"; n2=$(q -t -A -c 'select count(*) from public.invoice_visits')
+[ "$n1" -gt 0 ] && [ "$n1" = "$n2" ] || { echo "FEJL: genkørsel af schema.sql ændrede reservationerne ($n1 → $n2)"; exit 1; }
+echo "LÅS-TEST OK: schema.sql kan køres igen"

@@ -6,7 +6,7 @@
 - **Vi beholder den eksisterende serveradapter.** Edge-funktionen `vindue/supabase/functions/economic/index.ts` holder nøglerne, og appen kalder den via `EconomicApi`. Vi laver ingen dobbelt implementering og ingen direkte API-kald fra browseren.
 - **REST er nødvendigt til fakturaer.** OpenAPI-suiten "Quote to Cash" (Q2C) kan læse kladder og linjer, men har intet endpoint, der bogfører en kladde (§3).
 - **Hvad det nuværende flow allerede klarer:** de simple fejltilfælde er dækket, nemlig samme besøg to gange, tabt svar på bogføring, genforsøg inden for en time, 503 og delbetaling.
-- **Reproducerede huller:** seks huller er reproduceret med syntetiske tests (`vindue/tests/economic-risks.test.mjs`, markeret `todo`). Kodegennemgangen fandt tre mere: kundekobling, overskrivning af kundedata og kreditnota. Tre af hullerne kan give **dobbeltfaktura** og ét kan give et **besøg, der aldrig faktureres**.
+- **Reproducerede huller:** seks huller er reproduceret med syntetiske tests (`vindue/tests/economic-risks.test.mjs`; alle seks er siden lukket, 4 og 6 af valg B). Kodegennemgangen fandt tre mere: kundekobling, overskrivning af kundedata og kreditnota. Tre af hullerne kan give **dobbeltfaktura** og ét kan give et **besøg, der aldrig faktureres**.
 - **Anbefaling:** fase 1 (valg A) lukker hullerne i det nuværende flow mod mock. **Før rigtige kladder** (fase 3, "kun kladder") skal overlap mellem grupper stoppes med en atomisk reservation pr. (org, besøg) på serveren (valg B). Automatisk bogføring, mailafsendelse og registrering af kontant betaling kræver hver en særskilt beslutning fra Jim.
 
 ## 2. Nuværende implementering
@@ -67,7 +67,21 @@ Kilder: [restdocs.e-conomic.com](https://restdocs.e-conomic.com/), [choosing-you
 - **Kun kladder:** standard. Appen bogfører kun, når `autoBook === true`. Bogføring i e-conomic opdages via `findBooked`. Forudsætning: referencen ("Øvrig ref.") slettes ikke på kladden.
 - **Kontant (14):** appen kan ikke længere bogføre kontant. Listen "Kontant – registrér i e-conomic" tømmes, når Jim markerer linjen, eller når fakturaen er betalt.
 - **Beløb (15):** `gross`/`remainder` fra e-conomic bruges overalt. `total × 1,25` er kun et skøn, når e-conomic ikke har svaret.
-- **Kompatibilitet:** ny app + gammel serverfunktion → koblede kunder virker, og nye kunder standses med en klar fejl (den gamle `upsertCustomer` kaldes aldrig). Gammel app + ny serverfunktion → ingen overskrivning, dublet eller kassepostering; tvivl giver en fejl. En gammel app kender ikke "kun kladder" og kan bogføre kladder, så alle admin-enheder skal være på mindst #140, før e-conomic slås til.
+- **Kompatibilitet:** ny app + gammel serverfunktion → intet oprettes, og fejlen siger hvorfor (siden valg B; den gamle `upsertCustomer` kaldes aldrig). Gammel app + ny serverfunktion → ingen overskrivning, dublet eller kassepostering; tvivl giver en fejl. En gammel app kender ikke "kun kladder" og kan bogføre kladder, så alle admin-enheder skal være på mindst #140, før e-conomic slås til.
+
+### Valg B: låsen mod dobbeltfakturering (7a og 7b)
+- **Reservation:** `createInvoiceDraft` reserverer alle gruppens besøg i én transaktion (`invoice_reserve`), slår referencen op i e-conomic og opretter først derefter kladden. Et besøg kan kun høre til én reference pr. (firma, aftalenummer). Et overlap giver `conflict`, og intet oprettes.
+- **Tidslås:** kun ét kald ad gangen pr. reference. Ved kendt udfald slippes den straks. Ved timeout/5xx udløber den efter 10 min; hvert kald til e-conomic afbrydes efter 60 s, så handlingen er altid slut før låsen. Reservationen af besøgene udløber **ikke**.
+- **Frigivelse:** kun gennem `releaseReference`, som spærrer referencen, kontrollerer e-conomic (hverken kladde eller faktura, eller en bogført faktura, som Jim har markeret som krediteret) og frigiver besøgene. En frigivet reference kan aldrig bruges igen, så et forsinket kald ikke kan genoplive den. Derfor kan "Fakturér besøgene igen" ikke fortrydes.
+- **Rettigheder:** tabellerne kan kun læses af firmaets admin og kun skrives gennem funktionerne (admin med to-trinslogin). De indeholder kun id'er. Ingen service_role.
+- **Rest:** en kladde, som nogen laver i hånden i e-conomic uden om appen, kendes ikke af låsen. Kladder fra før låsen er kun beskyttet af referenceopslaget; der findes ingen i det rigtige regnskab.
+
+| | Gammelt skema | Nyt skema |
+|---|---|---|
+| **Gammel app/serverfunktion** | som før | som før (tabellerne bruges ikke) |
+| **Ny serverfunktion** | intet oprettes: "Kør den nye schema.sql" | målet. En ældre app får "Opdatér appen" |
+
+Ny app med gammel serverfunktion opretter heller intet. **Rækkefølge:** `schema.sql` → merge → serverfunktion. Alt andet end fakturering er upåvirket undervejs. **Rollback:** den forrige serverfunktion og app; tabellerne kan blive stående. Ingen eksisterende tabeller ændres, så der er intet at tage backup af. **Kontrol:** `select count(*) from public.invoice_refs;` svarer 0.
 
 ## 5. Valg
 | | A. Hærdet klientflow + kun kladder (**anbefalet**) | B. Server-ejet faktureringsjob | C. Fuld serverautomatik |
@@ -94,18 +108,18 @@ Kilder: [restdocs.e-conomic.com](https://restdocs.e-conomic.com/), [choosing-you
 | Tilfælde | Test | I dag |
 |---|---|---|
 | Samme besøg to gange | `economic.test`: ingen dobbeltfakturering | ✓ |
-| To samtidige requests, samme gruppe / overlappende grupper | HUL 4 (+ kontrast med dedupe) / HUL 6 (med perfekt dedupe) | todo / todo |
-| Tabt svar efter oprettelse < 1 t / > 1 t | `economic-risks`: idempotens / HUL 3 | ✓ / todo |
+| To samtidige requests, samme gruppe / overlappende grupper | HUL 4 / HUL 6 i `economic-risks` · `economic-lock` (rigtig serverkode) · `lock_parity.mjs` (8 forbindelser mod PostgreSQL) | ✓ / ✓ |
+| Tabt svar efter oprettelse < 1 t / > 1 t | `economic-risks`: idempotens / HUL 3 | ✓ / ✓ |
 | Tabt svar efter bogføring | `economic.test` | ✓ |
-| Timeout / 429 / 5xx | 503 ved bogføring / HUL 5 | ✓ / todo |
-| Appen lukkes midt i et kald | HUL 2 | todo |
-| Fejlet samlefaktura + ny gruppe | HUL 1 | todo |
+| Timeout / 429 / 5xx | 503 ved bogføring / HUL 5 | ✓ / ✓ |
+| Appen lukkes midt i et kald | HUL 2 | ✓ |
+| Fejlet samlefaktura + ny gruppe | HUL 1 | ✓ |
 | Ukendt kunde / navnekonflikt | `economic-phase1b` (rigtig serverkode mod falsk REST) | ✓ |
 | Tvetydig status (flere fakturaer eller kladder med samme reference) | `economic-risks` fare 5: stop og alarm, ingen gæt | ✓ |
 | Delbetaling | `economic-risks` | ✓ |
 | Kreditnota / annullering | `economic-phase1b` (manuel markering) + sandbox (API-adfærd) | ✓ / – |
 | Afrunding | `economic-phase1b` (decimalpriser, `gross` fra e-conomic) | ✓ |
-| Invarianten i §4 | `economic-phase1b`: tilfældige forløb med fejl, tabte svar, sletning, bogføring i hånden og kreditering på én enhed. To enheder: valg B | ✓ / – |
+| Invarianten i §4 | `economic-phase1b`: tilfældige forløb med fejl, tabte svar, sletning, bogføring i hånden og kreditering på én enhed. `economic-lock`: to enheder samtidig med overlap og forsinket synk | ✓ / ✓ |
 
 ## 8. Beslutninger til Jim (senere, når fase 1 er reviewet)
 1. Fase 3: kun kladder i det rigtige regnskab (anbefalet) eller automatisk bogføring fra start.

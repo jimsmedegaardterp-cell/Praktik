@@ -123,7 +123,10 @@ async function approveInvoicesNow(db, user, visitIds, economic, { perCustomer } 
     if (link && link.status !== 'fejl') { results.push(link); continue; }
     if (!link) { link = { id: newLinkId(db, key), idempotencyKey: key, customerId: g[0].customerId, visitIds: g.map((v) => v.id), status: 'afventer', pendingAt: now(), createdAt: now(), attempts: 0 }; db.invoiceLinks.push(link); }
     else Object.assign(link, { status: 'afventer', pendingAt: now() });
-    results.push(await pushDraft(db, user, link, economic));
+    await pushDraft(db, user, link, economic);
+    // referencen var allerede afløst på serveren (fx afbrudt gem) → samme besøg får straks et nyt link
+    if (link.status === 'erstattet') { const id = newLinkId(db, key); link = { id, idempotencyKey: key, customerId: g[0].customerId, visitIds: g.map((v) => v.id), status: 'afventer', pendingAt: now(), createdAt: now(), attempts: 0 }; db.invoiceLinks.push(link); await pushDraft(db, user, link, economic); }
+    results.push(link);
   }
   return results;
 }
@@ -141,10 +144,23 @@ async function settleOverlapping(db, user, ids, economic) {
     let found = false;
     try { found = await lookupExisting(db, user, l, economic, { strict: true }); }
     catch (e) { l.error = 'Kan ikke afstemmes endnu: ' + e.message; found = true; } // uafklaret → reservationen bevares
-    if (found) l.visitIds.forEach((id) => blocked.add(id));
-    else { Object.assign(l, { status: 'erstattet', error: null }); audit(db, user.id, 'invoice.replaced', l.id, { visitIds: l.visitIds }); }
+    if (!found) { try { found = !(await replaceLink(db, user, l, economic)); } catch (e) { l.error = 'Kan ikke frigives endnu: ' + e.message; found = true; } }
+    if (!found) { if (D.isReleased(l)) l.visitIds.forEach((id) => blocked.add(id)); continue; } // krediteret/slettet på en anden enhed: kun i hånden
+    else l.visitIds.forEach((id) => blocked.add(id));
   }
   return blocked;
+}
+/** Afløs et link, som ikke findes i e-conomic. Serveren kontrollerer det igen og spærrer referencen for altid (#118 valg B), så intet sent kald kan oprette den. */
+async function replaceLink(db, user, l, economic) {
+  const r = economic.releaseReference ? await economic.releaseReference('SV-' + l.id, 'erstattet') : { released: true };
+  if (!r.released) { l.error = r.state === 'busy' ? BUSY : 'Fakturaen findes i e-conomic – hent betalingsstatus'; return false; }
+  applyReleased(db, user, l, r.reason || 'erstattet'); return true;
+}
+const BUSY = 'Et andet kald er i gang med denne faktura – prøv igen om 10 minutter';
+/** Serveren har spærret referencen: linket får den status, frigivelsen skyldtes (også hvis denne enhed ikke havde nået at gemme den). */
+function applyReleased(db, user, l, reason) {
+  Object.assign(l, { status: reason, error: null, ...(reason === 'erstattet' ? {} : { released: true }) }); delete l.missing;
+  audit(db, user.id, reason === 'erstattet' ? 'invoice.replaced' : 'invoice.released', l.id, { visitIds: l.visitIds, reason });
 }
 
 /** Findes linket allerede i e-conomic (bogført eller som kladde) via referencen SV-<id>? Opdaterer linket. Flere fund → fejl (intet gæt).
@@ -240,8 +256,18 @@ async function pushDraft(db, user, link, economic) {
     if (await lookupExisting(db, user, link, economic)) { if (link.status === 'kladde') link.total = total; return link; }
     await ensureCustomer(db, user, c, economic, addr);
     const dates = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at?.slice(0, 10)).filter(Boolean).sort();
-    const { draftNumber, gross } = await economic.createDraftInvoice({ idempotencyKey: link.id, customerExternalId: c.economicNumber, lines,
+    const create = () => economic.createDraftInvoice({ idempotencyKey: link.id, visitIds: link.visitIds, customerExternalId: c.economicNumber, lines,
       reference: 'SV-' + link.id, recipient: { name: billName || c.name, ...addr }, date: dates[dates.length - 1] || now().slice(0, 10), customer: c });
+    let res = await create(); if (!res) throw new Error('Intet svar fra serverfunktionen');
+    if (res.state === 'conflict') { // besøgene er reserveret af en anden faktura: er det et fejlet/afløst link herfra, frigives det (serveren kontrollerer) – ellers ventes på synk
+      const mine = res.refs.map((ref) => db.invoiceLinks.find((l) => 'SV-' + l.id === ref)); let free = true;
+      for (const l of mine) free = free && !!l && (l.status === 'fejl' || l.status === 'erstattet') && await replaceLink(db, user, l, economic);
+      if (free) res = await create();
+    }
+    if (res.state === 'released') { applyReleased(db, user, link, res.reason); return link; }
+    if (res.state) throw new Error(res.state === 'busy' ? BUSY : res.state === 'conflict' ? `Besøgene er allerede reserveret af en anden faktura (${res.refs.join(', ')}) – synkronisér og prøv igen` : 'Referencen bruges af andre besøg – kontakt support');
+    if (res.invoiceNumber) { Object.assign(link, { status: 'bogført', invoiceNumber: res.invoiceNumber, gross: res.gross, total, payment: 'åben', error: null }); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: res.invoiceNumber }); return link; }
+    const { draftNumber, gross } = res;
     Object.assign(link, { status: 'kladde', draftNumber, error: null, total, ...(gross ? { gross } : {}) });
     audit(db, user.id, 'invoice.draft', link.id, { draftNumber });
   } catch (e) {
@@ -344,19 +370,21 @@ export function markCashRegistered(db, user, linkId) {
   l.paymentRegistered = { amount: c.amount, method: 'kontant', at: now(), manual: true }; audit(db, user.id, 'invoice.cashRegistered', l.id, { amount: c.amount }); return l;
 }
 
-/** "Krediteret i e-conomic" (#111 fare 12): Jim har selv lavet kreditnotaen. release → besøgene kan faktureres igen, men kun i hånden. */
-export function markCredited(db, user, linkId, { release = false } = {}) {
+/** "Krediteret i e-conomic" (#111 fare 12): Jim har selv lavet kreditnotaen. release → besøgene kan faktureres igen, men kun i hånden (serveren frigiver dem først). */
+export async function markCredited(db, user, linkId, { release = false, economic } = {}) {
   require_(user, 'invoice.book');
   const l = db.invoiceLinks.find((x) => x.id === linkId);
   if (l?.status !== 'bogført' && !(l?.status === 'krediteret' && !l.released)) throw new Error('Kun bogførte fakturaer kan markeres som krediteret');
+  if (release && economic?.releaseReference) { const r = await economic.releaseReference('SV-' + l.id, 'krediteret');
+    if (!r.released) throw new Error(r.state === 'busy' ? BUSY : `Fakturaen med referencen SV-${l.id} findes ikke som bogført i e-conomic`); }
   Object.assign(l, { status: 'krediteret', creditedAt: l.creditedAt || now(), released: !!release, error: null });
   audit(db, user.id, 'invoice.credited', l.id, { invoiceNumber: l.invoiceNumber, release: !!release }); return l;
 }
-/** Fortryd en forkert markering – ikke når besøgene allerede er på en anden faktura. */
+/** Fortryd en forkert markering – ikke når besøgene er frigivet (referencen er da spærret for altid). */
 export function undoCredited(db, user, linkId) {
   require_(user, 'invoice.book');
   const l = db.invoiceLinks.find((x) => x.id === linkId); if (l?.status !== 'krediteret') throw new Error('Fakturaen er ikke markeret som krediteret');
-  if (l.visitIds.some((id) => db.invoiceLinks.some((x) => x !== l && !x.archived && x.status !== 'erstattet' && !D.isReleased(x) && x.visitIds.includes(id)))) throw new Error('Besøgene er allerede på en ny faktura');
+  if (l.released) throw new Error('Besøgene er lagt i køen igen – markeringen kan ikke fortrydes');
   l.status = 'bogført'; delete l.released; delete l.creditedAt; audit(db, user.id, 'invoice.creditUndone', l.id, {}); return l;
 }
 
@@ -383,6 +411,7 @@ export async function releaseDraft(db, user, linkId, economic) {
     if (l?.status !== 'kladde') throw new Error('Kun kladder kan frigives');
     if (!economic.findBooked || !economic.findDraft) throw new Error('Kladden kan ikke slås op');
     if (await lookupExisting(db, user, l, economic, { strict: true })) { delete l.missing; throw new Error(l.status === 'bogført' ? `Kladden er bogført som faktura ${l.invoiceNumber}` : 'Kladden findes stadig i e-conomic'); }
+    if (economic.releaseReference) { const r = await economic.releaseReference('SV-' + l.id, 'annulleret'); if (!r.released) throw new Error(r.state === 'busy' ? BUSY : 'Kladden eller fakturaen findes stadig i e-conomic'); }
     Object.assign(l, { status: 'annulleret', released: true, error: null }); delete l.missing;
     audit(db, user.id, 'invoice.draftReleased', l.id, { draftNumber: l.draftNumber }); return l;
   });
@@ -396,7 +425,7 @@ async function retryInvoiceNow(db, user, linkId, economic) {
   const link = db.invoiceLinks.find((l) => l.id === linkId);
   if (link.status !== 'fejl') return link;
   // #111 HUL 1: er besøgene faktureret i et andet link, må dette ikke prøves igen
-  if (link.visitIds.some((id) => liveLinkOf(db, id, link.id))) { Object.assign(link, { status: 'erstattet', error: null }); audit(db, user.id, 'invoice.replaced', link.id, { visitIds: link.visitIds }); return link; }
+  if (link.visitIds.some((id) => liveLinkOf(db, id, link.id))) { try { await replaceLink(db, user, link, economic); } catch (e) { link.error = 'Kan ikke frigives endnu: ' + e.message; } return link; }
   Object.assign(link, { status: 'afventer', pendingAt: now() });
   return pushDraft(db, user, link, economic);
 }

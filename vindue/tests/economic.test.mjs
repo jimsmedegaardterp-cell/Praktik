@@ -14,7 +14,7 @@ function fakeServer() {
     switch (op) {
       case 'findCustomer': { const e = Object.entries(st.customers); const pick = (x) => x && { customerNumber: +x[0], name: x[1].name, email: x[1].email }; return { byNumber: pick(e.find(([n]) => +n === p.number)) || null, sameName: e.filter(([n, c]) => +n !== p.number && c.name === p.name).map(pick) }; }
       case 'createCustomer': { const n = p.number || 5000 + Object.keys(st.customers).length; st.customers[n] = p.customer; return { customerNumber: n }; }
-      case 'createDraft': { const d = st.seq.d++; const net = p.lines.reduce((s, l) => s + l.unitNetPrice * l.quantity, 0); st.drafts[d] = { ...p, net }; return { draftNumber: d, net, gross: net * 1.25 }; }
+      case 'createInvoiceDraft': { const d = st.seq.d++; const net = p.lines.reduce((s, l) => s + l.unitNetPrice * l.quantity, 0); st.drafts[d] = { ...p, net }; return { draftNumber: d, net, gross: net * 1.25 }; }
       case 'book': { const d = st.drafts[p.draftNumber]; if (!d) return { alreadyBooked: true }; const n = st.seq.i++; st.booked[n] = { ...d, sendBy: p.sendBy, gross: d.net * 1.25, remainder: d.net * 1.25 }; delete st.drafts[p.draftNumber];
         if (st.loseBookReply) { st.loseBookReply = false; throw new Error('timeout'); } return { invoiceNumber: n, gross: d.net * 1.25 }; }
       case 'findBooked': { const e = Object.entries(st.booked).find(([, b]) => b.reference === p.reference); return e ? { invoiceNumber: +e[0], gross: e[1].gross } : null; }
@@ -42,11 +42,11 @@ test('godkend → kunde, kladde, bogført og sendt pr. mail; ingen dobbeltfaktur
   const [l] = await S.approveAndBook(db, admin, ids, api);
   assert.equal(l.status, 'bogført'); assert.equal(l.sentBy, 'Email'); assert.equal(c.economicNumber, 1234);
   const cust = st.customers[1234]; assert.equal(cust.zip, '9870'); assert.equal(cust.city, 'Sindal');
-  const draft = st.calls.find(([op]) => op === 'createDraft')[1]; assert.equal(draft.reference, 'SV-' + l.id); assert.equal(draft.lines[0].productNumber, '1'); assert.match(draft.lines[0].description, /Sindal|vej|gade/i);
+  const draft = st.calls.find(([op]) => op === 'createInvoiceDraft')[1]; assert.equal(draft.reference, 'SV-' + l.id); assert.equal(draft.lines[0].productNumber, '1'); assert.match(draft.lines[0].description, /Sindal|vej|gade/i);
   assert.equal(st.booked[l.invoiceNumber].sendBy, 'Email');
   // samme besøg igen → intet nyt
   const again = await S.approveAndBook(db, admin, ids, api); assert.equal(again.length, 0);
-  assert.equal(st.calls.filter(([op]) => op === 'createDraft').length, 1);
+  assert.equal(st.calls.filter(([op]) => op === 'createInvoiceDraft').length, 1);
 });
 
 test('uden e-mail → bogføres uden afsendelse; mail slået fra i opsætning respekteres', async () => {
@@ -83,7 +83,7 @@ test('svaret på bogføring går tabt → genoptages uden dobbelt faktura (finde
 
 test('fejl ved kladde (fx manglende opsætning) → kan genforsøges', async () => {
   const db = seedDb('2026-11-02'); db.settings.economic = cfg; const { st, api } = fakeServer();
-  let fail = true; const orig = api.call; api.call = async (op, p) => { if (op === 'createDraft' && fail) { fail = false; throw new Error('e-conomic 400: Ugyldig layout'); } return orig(op, p); };
+  let fail = true; const orig = api.call; api.call = async (op, p) => { if (op === 'createInvoiceDraft' && fail) { fail = false; throw new Error('e-conomic 400: Ugyldig layout'); } return orig(op, p); };
   const [l] = await S.approveAndBook(db, admin, doneVisits(db, 1), api);
   assert.equal(l.status, 'fejl'); assert.match(l.error, /layout/);
   await S.retryInvoice(db, admin, l.id, api); await S.bookInvoice(db, admin, l.id, api);
@@ -125,7 +125,7 @@ test('to admin-enheder fakturerer samme besøg → kun én faktura (fundet via r
 
 test('automatisk: fejl prøves igen senere', async () => {
   const db = seedDb('2026-11-02'); db.settings.economic = cfg; const { api } = fakeServer();
-  let fail = true; const orig = api.call; api.call = async (op, p) => { if (op === 'createDraft' && fail) { fail = false; throw new Error('timeout'); } return orig(op, p); };
+  let fail = true; const orig = api.call; api.call = async (op, p) => { if (op === 'createInvoiceDraft' && fail) { fail = false; throw new Error('timeout'); } return orig(op, p); };
   const ids = doneVisits(db, 1); const t = Date.parse(db.visits.find((v) => v.id === ids[0]).completion.at) + 6 * 60000;
   const [l] = await S.autoInvoice(db, admin, api, { from: '2000-01-01', nowMs: t }); assert.equal(l.status, 'fejl');
   await S.autoInvoice(db, admin, api, { from: '2000-01-01', nowMs: t + 11 * 60000 }); assert.equal(l.status, 'bogført');
@@ -144,7 +144,7 @@ test('fakturatekst: aftalens tekst bruges på fakturalinjen, ellers opgaven', as
   ag.invoiceText = 'Vinduespolering udvendig';
   assert.equal(S.invoiceTextFor(db, v), 'Vinduespolering udvendig');
   await S.approveAndBook(db, admin, ids, api);
-  assert.match(st.calls.find(([op]) => op === 'createDraft')[1].lines[0].description, /^Vinduespolering udvendig – /);
+  assert.match(st.calls.find(([op]) => op === 'createInvoiceDraft')[1].lines[0].description, /^Vinduespolering udvendig – /);
   ag.invoiceText = ''; assert.equal(S.invoiceTextFor(db, v), ag.service);
 });
 
@@ -162,7 +162,7 @@ test('skift til det rigtige regnskab: gamle fakturaer arkiveres, kundenumre glem
   const before = st.calls.length;
   await S.autoInvoice(db, admin, api, { nowMs: Date.now() + 1e9, graceMin: 5, from: '2026-01-01T00:00:00Z' });
   await S.syncPayments(db, api, admin);
-  assert.ok(!st.calls.slice(before).some(([op]) => op === 'createDraft' || op === 'book' || op === 'status'), 'intet sendt for gamle fakturaer');
+  assert.ok(!st.calls.slice(before).some(([op]) => op === 'createInvoiceDraft' || op === 'book' || op === 'status'), 'intet sendt for gamle fakturaer');
   // besøgene der blev bogført i prøveregnskabet kommer ikke i køen igen
   const booked = db.invoiceLinks.filter((l) => l.status === 'bogført').flatMap((l) => l.visitIds);
   const q = new Set(D.invoiceQueue(db.visits, db.invoiceLinks).map((v) => v.id)); assert.ok(booked.length && booked.every((id) => !q.has(id)));
@@ -170,22 +170,21 @@ test('skift til det rigtige regnskab: gamle fakturaer arkiveres, kundenumre glem
 
 test('betalingsbetingelse pr. kunde: kundens antal dage → valgt betingelse i e-conomic, ellers standard', async () => {
   const db = seedDb('2026-11-07'); const { st } = fakeServer();
-  const api = new EconomicApi(async (op, p) => { st.calls.push([op, p]); if (op === 'findCustomer') return { byNumber: null, sameName: [] }; if (op === 'createCustomer') return { customerNumber: 7000 + st.calls.length }; if (op === 'createDraft') return { draftNumber: st.calls.length, net: 1, gross: 1.25 }; if (op === 'book') return { invoiceNumber: 900 + st.calls.length, gross: 1.25 }; if (op === 'findBooked') return null; return {}; }, { ...cfg, paymentTerms: 1, termByDays: { 30: 3 } });
+  const api = new EconomicApi(async (op, p) => { st.calls.push([op, p]); if (op === 'findCustomer') return { byNumber: null, sameName: [] }; if (op === 'createCustomer') return { customerNumber: 7000 + st.calls.length }; if (op === 'createInvoiceDraft') return { draftNumber: st.calls.length, net: 1, gross: 1.25 }; if (op === 'book') return { invoiceNumber: 900 + st.calls.length, gross: 1.25 }; if (op === 'findBooked') return null; return {}; }, { ...cfg, paymentTerms: 1, termByDays: { 30: 3 } });
   const seen = new Set(); const pickV = db.visits.filter((v) => v.status === 'planlagt' && !seen.has(v.customerId) && seen.add(v.customerId)).slice(0, 2);
   for (const v of pickV) S.registerVisit(db, admin, v.id, { result: 'udfoert', opId: 'o' + v.id }); const ids = pickV.map((v) => v.id); const vs = pickV;
   db.customers.find((c) => c.id === vs[0].customerId).paymentDays = 30; db.customers.find((c) => c.id === vs[1].customerId).paymentDays = 8;
   await S.approveAndBook(db, admin, ids, api, { perCustomer: false });
-  const drafts = st.calls.filter(([op]) => op === 'createDraft').map(([, p]) => p.settings.paymentTerms).sort();
+  const drafts = st.calls.filter(([op]) => op === 'createInvoiceDraft').map(([, p]) => p.settings.paymentTerms).sort();
   const custs = st.calls.filter(([op]) => op === 'createCustomer').map(([, p]) => p.settings.paymentTerms).sort();
   assert.deepEqual(drafts, [1, 3]); assert.deepEqual(custs, [1, 3]);
 });
 
-test('kompatibilitet: ny app mod ældre serverfunktion uden findDraft → fakturering virker som før (ingen fejl)', async () => {
+test('kompatibilitet: ny app mod ældre serverfunktion uden lås → ingen kladde, men en tydelig besked; andre fejl ved opslag ignoreres ikke', async () => {
   const db = seedDb('2026-11-02'); db.settings.economic = cfg; const { st, api } = fakeServer();
-  const old = new EconomicApi(async (op, p) => { if (op === 'findDraft') throw new Error('Ukendt handling'); return api.call(op, p); }, cfg);
+  const old = new EconomicApi(async (op, p) => { if (['findDraft', 'createInvoiceDraft', 'releaseReference'].includes(op)) throw new Error('Ukendt handling'); return api.call(op, p); }, cfg);
   const [l] = await S.approveAndBook(db, admin, doneVisits(db, 1), old);
-  assert.equal(l.status, 'bogført'); assert.equal(Object.keys(st.booked).length, 1);
+  assert.equal(l.status, 'fejl'); assert.match(l.error, /låsen mod dobbeltfakturering mangler/); assert.equal(Object.keys(st.drafts).length + Object.keys(st.booked).length, 0);
   const bad = new EconomicApi(async (op, p) => { if (op === 'findDraft') throw new Error('e-conomic 503'); return api.call(op, p); }, cfg);
-  const [l2] = await S.approveAndBook(db, admin, doneVisits(db, 1), bad);
-  assert.equal(l2.status, 'fejl', 'andre fejl ved opslag må ikke ignoreres');
+  const [l2] = await S.approveAndBook(db, admin, doneVisits(db, 1), bad); assert.equal(l2.status, 'fejl'); assert.match(l2.error, /503/);
 });

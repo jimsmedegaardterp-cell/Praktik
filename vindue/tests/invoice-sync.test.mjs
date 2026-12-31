@@ -5,7 +5,7 @@ import * as SY from '../js/sync.js';
 import * as D from '../js/domain.js';
 import { seedDb, freshDb } from '../js/seed.js';
 
-const ORDER = ['erstattet', 'kobling', 'fejl', 'afventer', 'kladde', 'annulleret', 'bogført', 'krediteret'];
+const ORDER = ['kobling', 'fejl', 'afventer', 'erstattet', 'kladde', 'annulleret', 'bogført', 'krediteret'];
 const rec = (data) => ({ kind: 'invoice', id: 'L', data: { id: 'L', visitIds: ['v'], ...data }, deleted: false });
 const result = (l, s) => { const m = SY.resolveConflict(rec(l), rec(s)); return m.take === 'server' ? rec(s).data : m.data; };
 
