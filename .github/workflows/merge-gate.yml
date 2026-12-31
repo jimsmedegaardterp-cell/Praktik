@@ -55,10 +55,8 @@ jobs:
         with:
           node-version: 22
       - run: node --test vindue/tests/*.mjs .github/scripts/*.test.mjs
-      - name: RLS-test mod PostgreSQL (vindue/supabase/test, når den findes)
-        run: |
-          if [ -x vindue/supabase/test/run.sh ]; then vindue/supabase/test/run.sh
-          else echo "Ingen RLS-test i denne commit. PostgreSQL på runneren: $(ls -d /usr/lib/postgresql/*/bin 2>/dev/null || echo mangler)"; fi
+      - name: RLS-test mod PostgreSQL (obligatorisk – mangler eller fejler scriptet, fejler trinnet)
+        run: vindue/supabase/test/run.sh
 
   review:
     name: codex-run

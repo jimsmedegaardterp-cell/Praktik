@@ -16,7 +16,7 @@ Workflows, scripts, prompt og skema hentes altid fra **`main`** (`pull_request_t
 
 | Krav | Håndhæves af | Opfyldt når |
 |---|---|---|
-| `gate/test` | `merge-gate.yml` | Alle tests i `vindue/tests` og `.github/scripts` er grønne på head-SHA, og RLS-testen (`vindue/supabase/test/run.sh`, isoleret PostgreSQL på runneren) består, når den findes. PR'ens kode køres i et job **uden secrets og uden token-rettigheder**. |
+| `gate/test` | `merge-gate.yml` | Alle tests i `vindue/tests` og `.github/scripts` er grønne på head-SHA, og RLS-testen (`vindue/supabase/test/run.sh`, isoleret PostgreSQL på runneren) består. Trinnet er obligatorisk: mangler scriptet, eller fejler det, er `gate/test` rød. PR'ens kode køres i et job **uden secrets og uden token-rettigheder**. |
 | `gate/codex-review` | `merge-gate.yml` | Codex har afleveret et gyldigt svar for **præcis denne head-SHA** med 0 P0/P1-fund. Intet svar, ugyldigt svar, forkert SHA, fejl, timeout, afbrudt kørsel og draft giver rød eller afventer. P2/P3 blokerer ikke. Et blokerende fund er **klæbende** for sin commit. |
 | `gate/policy` | `merge-gate-policy.yml` | Head-SHA'en er ikke head i nogen anden PR mod `main`, **og** enten er hverken beskyttede filer ændret eller `needs-jim` nogensinde sat, eller Jim har godkendt **præcis den head-SHA** (se nedenfor). |
 | Code owner review | GitHub (ruleset + `CODEOWNERS`) | Ændres en beskyttet fil, kræver GitHub selv Jims godkendelse. Reviews afvises automatisk ved en ny commit ("dismiss stale"). |
