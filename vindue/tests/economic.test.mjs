@@ -17,6 +17,7 @@ function fakeServer() {
       case 'book': { const d = st.drafts[p.draftNumber]; if (!d) return { alreadyBooked: true }; const n = st.seq.i++; st.booked[n] = { ...d, sendBy: p.sendBy, gross: d.net * 1.25, remainder: d.net * 1.25 }; delete st.drafts[p.draftNumber];
         if (st.loseBookReply) { st.loseBookReply = false; throw new Error('timeout'); } return { invoiceNumber: n, gross: d.net * 1.25 }; }
       case 'findBooked': { const e = Object.entries(st.booked).find(([, b]) => b.reference === p.reference); return e ? { invoiceNumber: +e[0], gross: e[1].gross } : null; }
+      case 'findDraft': { const e = Object.entries(st.drafts).find(([, d]) => d.reference === p.reference); return e ? { draftNumber: +e[0], gross: e[1].net * 1.25 } : null; }
       case 'payment': st.payments.push(p); { const b = st.booked[p.invoiceNumber]; b.remainder -= p.amount; } return { voucher: st.payments.length };
       case 'status': return Object.fromEntries(p.numbers.map((n) => [n, { gross: st.booked[n].gross, remainder: st.booked[n].remainder }]));
     }
@@ -173,4 +174,14 @@ test('betalingsbetingelse pr. kunde: kundens antal dage → valgt betingelse i e
   const drafts = st.calls.filter(([op]) => op === 'createDraft').map(([, p]) => p.settings.paymentTerms).sort();
   const custs = st.calls.filter(([op]) => op === 'upsertCustomer').map(([, p]) => p.settings.paymentTerms).sort();
   assert.deepEqual(drafts, [1, 3]); assert.deepEqual(custs, [1, 3]);
+});
+
+test('kompatibilitet: ny app mod ældre serverfunktion uden findDraft → fakturering virker som før (ingen fejl)', async () => {
+  const db = seedDb('2026-11-02'); db.settings.economic = cfg; const { st, api } = fakeServer();
+  const old = new EconomicApi(async (op, p) => { if (op === 'findDraft') throw new Error('Ukendt handling'); return api.call(op, p); }, cfg);
+  const [l] = await S.approveAndBook(db, admin, doneVisits(db, 1), old);
+  assert.equal(l.status, 'bogført'); assert.equal(Object.keys(st.booked).length, 1);
+  const bad = new EconomicApi(async (op, p) => { if (op === 'findDraft') throw new Error('e-conomic 503'); return api.call(op, p); }, cfg);
+  const [l2] = await S.approveAndBook(db, admin, doneVisits(db, 1), bad);
+  assert.equal(l2.status, 'fejl', 'andre fejl ved opslag må ikke ignoreres');
 });

@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-31 #134';
+export const VERSION = '2026-12-31 #136';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -93,7 +93,7 @@ const isAdmin = () => ui.user.role === 'admin';
 const STATUS = { planlagt: ['Planlagt', ''], ...Object.fromEntries(Object.entries(D.RESULTS).map(([k, v]) => [k, [v, ['udfoert', 'delvis'].includes(k) ? 'ok' : k === 'udsat' ? 'warn' : 'bad']])) };
 const pill = (st) => `<span class="pill ${STATUS[st]?.[1] ?? ''}">${esc(STATUS[st]?.[0] ?? st)}</span>`;
 const PAY = { bank: 'Bankoverførsel', mobilepay: 'MobilePay', betalingsservice: 'Betalingsservice', kontant: 'Kontant' };
-const INV = { afventer: 'warn', kladde: '', bogført: 'ok', fejl: 'bad' };
+const INV = { afventer: 'warn', kladde: '', bogført: 'ok', fejl: 'bad', erstattet: 'mute' };
 
 function toast(msg) { const t = document.getElementById('toast'); t.textContent = msg; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), msg.includes('⚠️') ? 9000 : 3200); }
 const $view = document.getElementById('view');
@@ -1816,13 +1816,21 @@ function remindDialog() {
   openDlg(`<h2>Betalingspåmindelse (${ui._remList.length})</h2><p class="small mute">Tryk på hver kunde – telefonens SMS-app åbner med teksten. Påmindelsen noteres på fakturaen.</p>
     ${ui._remList.map((x, i) => { const tel = D.normalizePhone(x.c?.phone); return `<div class="row" style="border-bottom:1px solid var(--line);padding:6px 0"><div class="sp"><b>${esc(x.c?.name)}</b><div class="small mute">${esc(x.text)}</div></div>${tel ? `<a class="btn pri" data-remi="${i}" href="${smsLink(tel, x.text)}">📱 Send</a>` : '<span class="pill bad">intet mobilnr.</span>'}</div>`; }).join('')}`, null, 'Færdig');
 }
+/** Hvilken enhed kører automatikken – og advarsel, hvis den ikke har kørt (#111 fare 7a). */
+function autoRunnerHtml() {
+  const e = db.settings.economic || {}; const mine = e.autoDevice === thisDevice().id; const late = S.autoBacklog(db);
+  const wait = mine && !S.mayRunAuto(db.settings, thisDevice()) ? Math.ceil((Date.parse(e.autoDeviceAt) + S.AUTO_SETTLE_MS - Date.now()) / 60000) : 0;
+  return (mine ? `<b>denne enhed</b>${wait > 0 ? ` (starter om ${wait} min)` : ''}` : e.autoDevice ? `<b>${esc(e.autoDeviceName || 'en anden enhed')}</b> (ikke denne) <button class="small" data-act="autoHere">Kør automatikken her i stedet</button>`
+      : `<b class="bad">ingen enhed – automatikken er sat på pause</b> <button class="small pri" data-act="autoHere">Kør automatikken på denne enhed</button>`)
+    + (late ? ` <span class="pill bad">${late} besøg venter i over 2 timer</span>` : '');
+}
 function faktura() {
   const q = invQueue().sort((a, b) => a.completion.at.localeCompare(b.completion.at));
   const links = [...liveLinks()].reverse();
   $view.innerHTML = ecoTabs() + overdueCard() + `<div class="card"><div class="row"><h2 class="sp">Faktureringskø (${q.length})</h2><label class="small"><input type="checkbox" id="perC" ${db.settings.perCustomerInvoice ? 'checked' : ''}> Samlefaktura pr. kunde</label></div>
     ${q.length ? `<table><tr><th><input type="checkbox" id="all" checked></th><th>Udført</th><th>Kunde</th><th class="hide-m">Ydelse</th><th>Af</th><th>Pris</th></tr>${q.map((v) => `<tr><td><input type="checkbox" class="qv" value="${v.id}" checked></td><td>${fmt(v.completion.at.slice(0, 10))}</td><td>${esc(cust(v.customerId).name)}${cust(v.customerId).billTo ? `<div class="small mute">💳 faktureres via ${esc(cust(cust(v.customerId).billTo)?.name)}</div>` : ''}</td><td class="hide-m small">${esc(v.service)}${v.status === 'delvis' ? ' (delvis)' : ''}${v.completion.priceChanged ? ' <span class="pill warn">pris ændret</span>' : ''}${v.completion.note ? `<br>💬 ${esc(v.completion.note)}` : ''}</td><td>${esc(emp(v.completion.by)?.name ?? v.completion.by)}<div class="small mute">${esc(PAY[cust(v.customerId).paymentMethod] ?? '')}${v.completion.cashPaid ? ` <span class="pill ok">${v.completion.payMethod === 'mobilepay' ? 'MobilePay' : 'kontant'} modtaget</span>` : ''}</div></td><td>${kr(v.price)}</td></tr>`).join('')}</table>
     <div class="row" style="margin-top:10px"><button class="${ecoReal() ? '' : 'pri'}" data-act="approve">${ecoReal() ? 'Fakturér valgte nu' : 'Godkend valgte → opret kladder (øve-udgave)'}</button>${ecoReal() ? '' : `<label class="small"><input type="checkbox" id="fail" ${eco.failNext ? 'checked' : ''}> Simulér timeout ved næste kald</label>`}</div>
-    ${ecoReal() ? `<p class="small"><b>Automatisk:</b> færdigmeldte besøg faktureres af sig selv efter 5 minutter (så fejl kan nå at rettes). Kunder med "samlet pr. måned" faktureres den 1. i næste måned. Det sker, mens appen er åben hos en admin.</p><p class="small mute">Fakturaerne bogføres og ${db.settings.economic.sendEmail === false ? '<b>sendes ikke</b> (slået fra under Admin)' : 'sendes pr. mail til kunder med e-mail og "Email"-faktura'}. Kontant betalt på stedet lægges i kassekladden; bank og MobilePay afstemmes i e-conomic.</p>` : '<p class="small mute">⚠️ e-conomic er ikke forbundet – dette er en øve-udgave uden rigtige fakturaer. Opsætning: Admin → e-conomic.</p>'}` : '<p class="mute">Intet klar til fakturering. Registrér et besøg som udført i 📱 Dagsrute.</p>'}</div>
+    ${ecoReal() ? `<p class="small"><b>Automatisk:</b> færdigmeldte besøg faktureres af sig selv efter 5 minutter (så fejl kan nå at rettes). Kunder med "samlet pr. måned" faktureres den 1. i næste måned. Det sker, mens appen er åben på ${autoRunnerHtml()}.</p><p class="small mute">Fakturaerne bogføres og ${db.settings.economic.sendEmail === false ? '<b>sendes ikke</b> (slået fra under Admin)' : 'sendes pr. mail til kunder med e-mail og "Email"-faktura'}. Kontant betalt på stedet lægges i kassekladden; bank og MobilePay afstemmes i e-conomic.</p>` : '<p class="small mute">⚠️ e-conomic er ikke forbundet – dette er en øve-udgave uden rigtige fakturaer. Opsætning: Admin → e-conomic.</p>'}` : '<p class="mute">Intet klar til fakturering. Registrér et besøg som udført i 📱 Dagsrute.</p>'}</div>
   <div class="card"><div class="row"><h2 class="sp">Fakturaer${ecoReal() ? '' : ' (øve-udgave)'}</h2><button data-act="syncPay">Hent betalingsstatus</button></div>
     ${links.length ? `<table><tr><th>Kunde</th><th>Besøg</th><th>Beløb</th><th>e-conomic</th><th>Status</th><th></th></tr>${links.map((l) => `<tr><td>${esc(cust(l.customerId)?.name)}</td><td>${l.visitIds.length}</td><td>${kr(l.total)}${l.gross ? `<div class="small mute">${kr(l.gross)} inkl. moms</div>` : ''}</td><td class="small">${l.invoiceNumber ? 'Faktura ' + l.invoiceNumber : l.draftNumber ? 'Kladde ' + l.draftNumber : '–'}${l.error ? `<div style="color:var(--bad)">${esc(l.error)}</div>` : ''}</td>
       <td><span class="pill ${INV[l.status]}">${l.status}</span> ${l.payment ? `<span class="pill ${l.payment === 'betalt' ? 'ok' : l.dueDate && l.dueDate < todayIso() ? 'bad' : 'warn'}">${l.payment === 'betalt' ? 'betalt' : l.dueDate && l.dueDate < todayIso() ? 'forfalden ' + fmt(l.dueDate) : l.payment}</span>` : ''}${l.sentBy === 'Email' ? ' <span class="pill">✉️ sendt</span>' : ''}${l.paymentRegistered ? ` <span class="pill ok" title="Indbetaling lagt i kassekladden">${l.paymentRegistered.method === 'kontant' ? '💵' : '📱'} ${kr(l.paymentRegistered.amount)}</span>` : ''}</td>
@@ -2221,6 +2229,7 @@ document.addEventListener('click', async (e) => {
         const n = (st) => r.filter((l) => l.status === st).length; toast(real ? `${n('bogført')} faktura(er) bogført${n('kladde') ? ', ' + n('kladde') + ' kladde(r) mangler bogføring' : ''}${n('fejl') ? ', ' + n('fejl') + ' fejl' : ''}` : `${n('kladde')} kladde(r) oprettet${n('fejl') ? ', ' + n('fejl') + ' fejl' : ''}`); break; }
       case 'retry': { b.disabled = true; const l = await S.retryInvoice(db, ui.user, id, ecoApi()); if (ecoReal() && l.status === 'kladde') await S.bookInvoice(db, ui.user, id, ecoApi()); break; }
       case 'book': b.disabled = true; await S.bookInvoice(db, ui.user, id, ecoApi()); break;
+      case 'autoHere': if (!confirm('Lad denne enhed stå for automatisk fakturering? Den starter om 10 minutter, så en anden enhed når at stoppe.')) return; S.moveAutoRunner(db.settings, thisDevice()); break;
       case 'pay': eco.simulatePayment(db.invoiceLinks.find((l) => l.id === id).invoiceNumber); await S.syncPayments(db, eco); break;
       case 'syncPay': try { await S.syncPayments(db, ecoApi(), ui.user); toast('Betalingsstatus hentet'); } catch (er) { toast('Fejl: ' + er.message); } break;
       case 'fakeInbound': return openDlg(`<h2>Simulér indgående SMS</h2><label><span>Fra nummer</span><select name="from">${db.customers.filter((c) => !c.deleted).map((c) => `<option value="${esc(c.phone)}">${esc(c.name)} (${esc(c.phone)})</option>`).join('')}<option value="+4599887766">Ukendt: +45 99 88 77 66</option></select></label><label><span>Tekst</span><input name="text" value="Det passer fint, tak!" required></label>`, (f) => { S.receiveSms(db, { providerId: S.uid('in'), from: f.from, text: f.text }); });
@@ -2604,13 +2613,21 @@ async function pushCard() {
     <p class="small mute">Sikkerhed: ingen hemmeligheder i appen eller i SQL'en – den private nøgle ligger kun i Supabase. Kun admin kan tilmelde sig.</p>`;
   const hs = document.getElementById('pushHour'); if (hs) hs.onchange = async () => { try { await PU.setHour(cloud.c, +hs.value); db.settings.pushHour = +hs.value; save(); toast(`Påmindelse kl. ${hs.value}`); pushCard(); } catch (e) { toast(e.message); } };
 }
-/** Automatik (kun admin, kun når e-conomic er slået til): fakturér færdigmeldte besøg og hent betalingsstatus. */
+/** Denne enheds id og et genkendeligt navn (til "automatikken kører på …"). */
+function thisDevice() {
+  let d; try { d = JSON.parse(localStorage.getItem('vindue-device')); } catch {}
+  if (!d?.id) { const ua = navigator.userAgent; const kind = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android' : /Mac/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows-pc' : 'Computer';
+    d = { id: 'dev_' + Math.random().toString(36).slice(2, 10), name: kind + ' ' + Math.random().toString(36).slice(2, 5).toUpperCase() }; localStorage.setItem('vindue-device', JSON.stringify(d)); }
+  return d;
+}
+/** Automatik (kun admin, kun når e-conomic er slået til, kun på én enhed): fakturér færdigmeldte besøg og hent betalingsstatus. */
 let autoBusy = false;
 async function autoEconomic() {
   if (autoBusy || !ecoReal() || gate || !navigator.onLine) return; autoBusy = true;
   try {
     if (!db.settings.economic.autoFrom) { db.settings.economic.autoFrom = new Date().toISOString(); await save(); } // allerede slået til før denne version
-    const api = ecoApi(); const r = await S.autoInvoice(db, ui.user, api, { from: db.settings.economic.autoFrom });
+    if (!S.mayRunAuto(db.settings, thisDevice())) return; // kun på den valgte automatik-enhed (#117 R3) – også betalingsstatus
+    const api = ecoApi(); const r = await S.autoInvoice(db, ui.user, api, { from: db.settings.economic.autoFrom, device: thisDevice() });
     const last = +(localStorage.getItem('vindue-paysync') || 0);
     if (Date.now() - last > 3 * 3600e3 && liveLinks().some((l) => l.status === 'bogført' && l.payment !== 'betalt')) { await S.syncPayments(db, api, ui.user); localStorage.setItem('vindue-paysync', String(Date.now())); r.push(1); }
     if (r.length) { await save(); softRender(); }
