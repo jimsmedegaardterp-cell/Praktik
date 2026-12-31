@@ -166,3 +166,62 @@ test('forældet forslag: fingeraftrykket er motorens eget problem (rytmedato, va
   // workerens fingeraftryk (før søgningen) = det appen regner igen før Gennemfør
   const res = O.optimizeAll(clone(db), { ...opts, saMs: 200, timeMs: 200 }); assert.equal(res.fp, f0);
 });
+
+/* --- #108 review: huller i horisonten efter fortryd (manuelt flyttet/afsluttet senere gang) --- */
+/** Aftale med anker 4/1-2027 planlagt til 4/7; optimeret til 11/1 (samme horisont); "Planlæg mere" længere frem. */
+function holeCase(W) {
+  const db = seedDb(T); const a = ag4(db); a.intervalWeeks = W; a.anchorDate = '2027-01-04'; a.seasonMonths = []; delete a.idPrefix;
+  db.visits = db.visits.filter((v) => v.agreementId !== a.id); S.planAhead(db, '2027-07-04', T);
+  const o1 = op(db, () => S.applyRouteMoves(db, admin, [{ agreementIds: [a.id], addressId: a.addressId, anchors: { [a.id]: '2027-01-11' } }], D.addDays(T, 7), '2027-07-04', {}));
+  const H = D.addDays('2027-07-04', 2 * W * 7 + 5); S.planAhead(db, H, T); // "Planlæg mere" – nye gange i optimeringens rytme
+  const gen = db.visits.filter((v) => v.agreementId === a.id && !o1.delta.visits.some((e) => e.id === v.id)).sort((x, y) => (x.rhythmDate < y.rhythmDate ? -1 : 1));
+  assert.ok(gen.length >= 2, 'mindst to gange dannet efter optimeringen');
+  return { db, a, o1, H, last: gen[gen.length - 1], h: Math.round((W * 7) / 2) };
+}
+/** Invarianter: hver gang i den gamle rytme frem til horisonten har præcis ét besøg inden for en halv periode – ingen huller, ingen dubletter. */
+function noHoles(db, a, until, h, msg) {
+  const mine = db.visits.filter((v) => v.agreementId === a.id).map((v) => v.rhythmDate || v.plannedDate).sort();
+  for (let i = 1; i < mine.length; i++) assert.ok(D.diffDays(mine[i - 1], mine[i]) > h, `${msg}: dublet ${mine[i - 1]} / ${mine[i]}`);
+  for (let k = 0; ; k++) { const r = D.rhythmDate(a, k); if (r > until) break;
+    assert.ok(mine.some((d) => Math.abs(D.diffDays(d, r)) <= h), `${msg}: hul ved ${r} (${mine.join(', ')})`); }
+  return mine.length;
+}
+for (const W of [4, 8, 12, 16]) for (const kind of ['flyttet', 'udført']) test(`fortryd med ${kind} senere gang (${W} uger): ingen huller og ingen dubletter – straks, efter Planlæg mere og efter genindlæsning`, () => {
+  const { db, a, o1, H, last, h } = holeCase(W);
+  if (kind === 'flyttet') S.moveVisit(db, admin, last.id, D.addDays(last.plannedDate, 1), 'keep');
+  else S.registerVisit(db, admin, last.id, { result: 'udfoert', opId: 'q' + W });
+  const r = S.undoOps(db, admin, [o1], T);
+  const ag = db.agreements.find((x) => x.id === a.id); assert.equal(ag.anchorDate, '2027-01-04');
+  const kept = db.visits.find((v) => v.id === last.id); assert.ok(kept, `den ${kind}e gang er bevaret`);
+  if (kind === 'flyttet') assert.equal(kept.plannedDate, D.addDays(last.plannedDate, 1)); else assert.equal(kept.status, 'udfoert');
+  const until = last.rhythmDate; const n = noHoles(db, ag, until, h, 'straks efter fortryd');
+  if (W === 4 && kind === 'flyttet') { assert.equal(n, 9, 'ChatGPTs eksempel: 4/1 … 19/7 + det flyttede besøg'); assert.ok(r.regenerated >= 1); }
+  S.planAhead(db, H, T); assert.equal(noHoles(db, ag, until, h, 'efter Planlæg mere'), n);
+  S.planAhead(db, D.addDays(T, 120)); assert.equal(noHoles(db, ag, until, h, 'efter genindlæsning'), n);
+});
+
+test('fortryd genskaber ikke en gang, der er slettet efter optimeringen (heller ikke i et hul), og fylder stadig de øvrige', () => {
+  const { db, a, o1, last, h } = holeCase(4);
+  S.moveVisit(db, admin, last.id, D.addDays(last.plannedDate, 1), 'keep');
+  const gone = o1.delta.visits.filter((e) => e.add && e.add.agreementId === a.id).map((e) => e.add).sort((x, y) => (x.rhythmDate < y.rhythmDate ? -1 : 1))[2];
+  db.visits = db.visits.filter((v) => v.id !== gone.id); // slettet siden (fx fra en anden enhed)
+  S.undoOps(db, admin, [o1], T);
+  const mine = db.visits.filter((v) => v.agreementId === a.id).map((v) => v.rhythmDate).sort();
+  assert.ok(!mine.some((d) => Math.abs(D.diffDays(d, gone.rhythmDate)) <= h), 'den slettede gang kommer ikke igen');
+  assert.ok(mine.includes('2027-07-19'), 'hullet efter den flyttede gang er stadig fyldt');
+});
+
+test('fortryd genskaber ikke en gang i serien dannet efter optimeringen, som er slettet siden (hul i serien)', () => {
+  const db = seedDb(T); const a = ag4(db); a.anchorDate = '2027-01-04'; a.seasonMonths = []; delete a.idPrefix;
+  db.visits = db.visits.filter((v) => v.agreementId !== a.id); S.planAhead(db, '2027-07-04', T);
+  const o1 = op(db, () => S.applyRouteMoves(db, admin, [{ agreementIds: [a.id], addressId: a.addressId, anchors: { [a.id]: '2027-01-11' } }], D.addDays(T, 7), '2027-07-04', {}));
+  S.planAhead(db, '2027-10-20', T); // dannet i optimeringens rytme: 26/7, 23/8, 20/9, 18/10
+  const gen = db.visits.filter((v) => v.agreementId === a.id && !o1.delta.visits.some((e) => e.id === v.id)).sort((x, y) => (x.rhythmDate < y.rhythmDate ? -1 : 1));
+  assert.deepEqual(gen.map((v) => v.rhythmDate), ['2027-07-26', '2027-08-23', '2027-09-20', '2027-10-18']);
+  db.visits = db.visits.filter((v) => v.id !== gen[1].id); // 23/8 slettet siden
+  S.moveVisit(db, admin, gen[3].id, '2027-10-19', 'keep'); // sidste gang flyttet i hånden
+  S.undoOps(db, admin, [o1], T);
+  const mine = db.visits.filter((v) => v.agreementId === a.id).map((v) => v.rhythmDate).sort();
+  assert.deepEqual(mine, ['2027-01-04', '2027-02-01', '2027-03-01', '2027-03-29', '2027-04-26', '2027-05-24', '2027-06-21', '2027-07-19', '2027-09-13', '2027-10-18'],
+    'gamle rytme fyldt (19/7, 13/9), 16/8 udeladt som den slettede gang, den flyttede gang bevaret');
+});

@@ -536,16 +536,31 @@ export function undoDelta(db, delta, todayIso, out = { reverted: 0, restored: 0,
     const pristine = v.status === 'planlagt' && !v.manual && !v.completion && !(v.history || []).length && Object.keys(v).every((k) => gen.has(k)) && v.price === a?.price && v.service === a?.service && v.durationMin === (a?.durationMin ?? 15);
     if (pristine) { drop.add(v.id); out.removed++; } else conflict('besøg', v.id, 'dannet efter optimeringen og ændret siden');
   }
-  // horisonten, der fandtes for hver aftale (også besøg dannet bagefter), før de fjernes – genskabes nedenfor i den gamle rytme
-  const horizon = new Map(); for (const v of db.visits) if (drop.has(v.id) && v.agreementId && !agBlocked.has(v.agreementId)) { const h = horizon.get(v.agreementId); if (!h || v.rhythmDate > h) horizon.set(v.agreementId, v.rhythmDate); }
+  // vinduet, operationen (og besøg dannet bagefter i dens rytme) dækkede for hver aftale, før de fjernes – fyldes nedenfor i den gamle rytme
+  const win = new Map(); for (const v of db.visits) if (drop.has(v.id) && v.agreementId && !agBlocked.has(v.agreementId)) { const d = key(v), w = win.get(v.agreementId);
+    if (!w) win.set(v.agreementId, { lo: d, hi: d }); else { if (d < w.lo) w.lo = d; if (d > w.hi) w.hi = d; } }
+  // gange slettet efter operationen må ikke komme igen: operationens egne besøg, der mangler nu, og huller i serien dannet i dens rytme
+  const tomb = new Map(); const addT = (agId, d) => (tomb.get(agId) || tomb.set(agId, []).get(agId)).push(d);
+  for (const e of delta.visits) if (e.add && !vById.has(e.id)) addT(e.add.agreementId, key(e.add));
+  for (const [agId, pre] of agPrefix) {
+    const a = ags.get(agId), ae = delta.agreements.find((x) => x.id === agId && x.ks); if (!a || !ae) continue;
+    const after = { ...a }; for (const k of ae.ks) setKey(after, k, ae.a); // aftalen, som operationen efterlod den
+    const ids = new Set(delta.visits.map((e) => e.add?.id).filter(Boolean)); for (const v of db.visits) ids.add(v.id);
+    const ks = [...ids].filter((id) => id.startsWith(pre + '#')).map((id) => Number(id.slice(pre.length + 1))).filter(Number.isInteger);
+    if (ks.length && after.intervalWeeks) { const have = new Set(ks); for (let k = Math.min(...ks); k < Math.max(...ks); k++) if (!have.has(k)) { const r = D.rhythmDate(after, k); if (D.inSeason(after, r)) addT(agId, r); } }
+  }
   db.visits = db.visits.filter((v) => !drop.has(v.id)).concat(push);
-  // samme undo: aftalens serie dannes i den tilbageførte rytme frem til den horisont, der fandtes (som "Planlæg mere" ville),
-  // så der hverken mangler eller står dobbelte gange efter fortryd eller efter genindlæsning
-  for (const [agId, until] of horizon) {
+  // samme undo: aftalens gange i den tilbageførte rytme over hele det berørte vindue – hver gang dækkes af præcis ét besøg (samme id,
+  // ellers det nærmeste inden for en halv periode: bevaret, flyttet, afsluttet eller slettet siden); kun udækkede gange dannes, så der
+  // hverken mangler eller står dobbelte gange efter fortryd eller efter genindlæsning
+  for (const [agId, w] of win) {
     const a = db.agreements.find((x) => x.id === agId); if (!a?.active || !a.intervalWeeks) continue;
-    const mine = db.visits.filter((v) => v.agreementId === agId); const last = mine.reduce((m, v) => (v.rhythmDate && v.rhythmDate > m ? v.rhythmDate : m), '');
-    const from = last ? D.addDays(last, 1) : a.anchorDate; const nv = D.generateVisits(a, from < a.anchorDate ? a.anchorDate : from, until, mine, db.closedDays);
-    db.visits.push(...nv); out.regenerated += nv.length;
+    const h = half(agId); const lo = D.addDays(w.lo, 1 - h), hi = D.addDays(w.hi, h - 1);
+    const covers = [...db.visits.filter((v) => v.agreementId === agId).map((v) => ({ id: v.id, d: key(v) })), ...(tomb.get(agId) || []).map((d) => ({ id: null, d }))];
+    const occ = D.generateVisits(a, lo < a.anchorDate ? a.anchorDate : lo, hi, [], db.closedDays); const used = new Set(); const rest = [];
+    for (const o of occ) { const c = covers.find((x) => x.id === o.id); if (c) used.add(c); else rest.push(o); }
+    for (const o of rest) { let best = null, bd = h + 1; for (const c of covers) { if (used.has(c)) continue; const dd = Math.abs(D.diffDays(c.d, o.rhythmDate)); if (dd < bd) { best = c; bd = dd; } }
+      if (best) used.add(best); else { db.visits.push(o); out.regenerated++; } }
   }
   // 3) ruter: felt for felt; ruter oprettet af operationen fjernes kun, hvis de er urørte og intet bruger dem
   const used = (id) => db.agreements.some((a) => a.routeId === id) || db.visits.some((v) => v.routeId === id);
