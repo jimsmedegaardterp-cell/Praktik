@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-31 #125';
+export const VERSION = '2026-12-31 #126';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -2136,13 +2136,23 @@ document.addEventListener('click', async (e) => {
         const staleMsg = 'Kalenderen eller indstillingerne er ændret, siden forslaget blev beregnet (fx synk fra en anden enhed, et udført besøg, en ny fridag eller en anden maks.-dag).\n\nBeregn forslaget igen, før det gennemføres.';
         if (stale()) return alert(staleMsg);
         const fm = O.finalMoves(o.P, sel); const nR = o.routeMoves.filter((m) => !o.routeOff.has(m.key)).length;
-        const overD = Object.values(O.evaluate(o.P, sel).perDate).filter((x) => x.work + x.drive > o.maxH * 60).length;
-        if (overD && !confirm(`OBS: forslaget har ${overD} dage over ${o.maxH} t – der er ikke plads nok inden for reglerne (se kapacitetstabellen). Udjævningen skubber overskuddet frem.\n\nVil du alligevel fortsætte?`)) return;
         if (!confirm(`${o.free ? `Flyt ${fm.moves.length} kunder til nye dage permanent fra ${fmt(o.start)}? Bagefter bygges nye ruter ud fra kalenderen.` : `Flyt ${nR} hele ruter og ${sel.length} enkeltkunder permanent (${fm.moves.length} kunder i alt) fra ${fmt(o.start)}?`}\n\nDet kan fortrydes bagefter med "Fortryd optimering", og backup-filen kan altid gendannes.`)) return;
-        // tjek igen lige før (dialogerne kan have stået åbne), og ingen await mellem tjek, kopi og ændring
+        // tjek igen lige før (dialogerne kan have stået åbne); herfra ingen await mellem tjek, kapacitetskontrol, kopi og ændring
         if (stale()) return alert(staleMsg);
-        const before = optPlanCopy();
+        // #107: kapacitetskontrollen kører LIGE FØR ændringen på de data, der er nu, og måler hele den færdige kalender
+        // (helligdagsbånd + udjævning). Forslag, der giver en ny dag over 9 t eller gør en fuld dag værre, gennemføres ikke.
         const until = db.visits.reduce((m, v) => (v.plannedDate > m ? v.plannedDate : m), D.addDays(o.start, 180));
+        const capMin = S.hardCapMin(o.maxH);
+        const chk = S.optApplyCheck(db, ui.user, fm, { startIso: o.start, untilIso: until, todayIso: todayIso(), level: levelOpts(), measure: { start: startPoint(), factor: db.settings.driveFactor || 1, stopMin: Number(db.settings.stopMin) || 0, isOther }, capMin });
+        if (chk.violations.length) {
+          const ev = O.evaluate(o.P, sel); const blocks = O.capacity(o.P).map((bl) => ({ ...bl, drive: Object.entries(ev.perDate).filter(([d]) => d >= bl.from && d <= bl.to).reduce((s2, [, x]) => s2 + x.drive, 0) }));
+          const full = blocks.filter((bl) => bl.work + bl.drive > Math.min(bl.cap, bl.days * capMin)); const ex = chk.violations.slice(0, 6).map((x) => `${fmt(x.d)} ${D.hm(x.total)}${x.base > capMin ? ` (i dag ${D.hm(x.base)})` : ''}`).join(', ');
+          S.audit(db, ui.user.id, 'routes.optimize.refused', '-', { days: chk.violations.length, max: Math.max(...chk.violations.map((x) => x.total)) });
+          return alert(`Forslaget gennemføres ikke: den færdige kalender (efter helligdagsflytning og udjævning) får ${chk.violations.length} dag(e) over ${D.hm(capMin)} eller gør en allerede fuld dag værre: ${ex}${chk.violations.length > 6 ? ' …' : ''}.\n\n`
+            + (full.length ? `Der er mere arbejde end plads inden for reglerne i ${full.map((bl) => `${fmt(bl.from)}–${fmt(bl.to)}`).join(', ')} (se kapacitetstabellen). Muligheder: længere vindue, flere arbejdsdage (færre lukkedage), færre kunder i perioden – eller en bevidst beslutning om overtid, som ikke kan træffes her.`
+              : 'Der burde være plads inden for reglerne. Beregn igen, gerne med længere tid.') + (chk.diag.length ? `\n\n(${chk.diag.length} dag(e) er allerede over grænsen i dag uden forslaget, fx fulde af manuelle besøg – de er ikke gjort værre.)` : ''));
+        }
+        const before = optPlanCopy(); // kopi lige før ændringen (kontrollen ovenfor ændrer intet)
         const r = S.applyRouteMoves(db, ui.user, fm.moves, o.start, until, fm.routeAnchors);
         for (const d of new Set(fm.moves.flatMap((m) => [...m.fromDates, ...m.toDates]))) if (db.dayPlans?.[d]) delete db.dayPlans[d];
         const delta = S.planDelta(before, db); // synkront lige efter ændringen – før enhver await (synk kan ikke nå at blande sig)
