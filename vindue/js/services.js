@@ -477,7 +477,7 @@ export function applyRouteMoves(db, user, moves, startIso, untilIso, routeAnchor
   require_(user, 'agreement.edit');
   const addrOf = (id) => db.addresses.find((a) => a.id === id);
   const dist = (x, y) => { const a = addrOf(x), b = addrOf(y); if (a?.lat == null || b?.lat == null) return 0; const dx = (a.lng - b.lng) * Math.cos(a.lat * Math.PI / 180), dy = a.lat - b.lat; return Math.hypot(dx, dy); };
-  let moved = 0, visits = 0;
+  let moved = 0, visits = 0; const fromR = D.rhythmStart(startIso, db.closedDays || []); // besøg dannes ud fra rytmen: første rytmedag, der kører fra startIso
   for (const m of moves) {
     const r = m.toRoute ? db.routes.find((x) => x.id === m.toRoute) : null; if (m.toRoute && !r) continue; // fri optimering: kun ny dato, ruten bygges bagefter
     const ags = db.agreements.filter((a) => m.agreementIds.includes(a.id)); if (!ags.length) continue;
@@ -489,7 +489,7 @@ export function applyRouteMoves(db, user, moves, startIso, untilIso, routeAnchor
       const orig = a.optBase?.at === a.anchorDate ? a.optBase.orig : wkdayOf(a.anchorDate); a.optBase = { orig, at: anchor };
       if (r) a.routeId = r.id; a.anchorDate = anchor; a.idPrefix = `${a.id}~${anchor}`;
       db.visits = db.visits.filter((v) => !(v.agreementId === a.id && v.status === 'planlagt' && !v.manual && v.plannedDate >= startIso));
-      const nv = D.generateVisits(a, startIso, untilIso, db.visits.filter((v) => v.agreementId === a.id), db.closedDays); db.visits.push(...nv); visits += nv.length;
+      const nv = D.generateVisits(a, fromR, untilIso, db.visits.filter((v) => v.agreementId === a.id), db.closedDays); db.visits.push(...nv); visits += nv.length;
       if (r) for (const v of db.visits) if (v.agreementId === a.id && v.manual && v.status === 'planlagt' && v.plannedDate >= startIso) v.routeId = r.id;
     }
     if (!r || oldRoute === r.id) { moved++; continue; } // samme rute, ny dato – rækkefølgen er uændret

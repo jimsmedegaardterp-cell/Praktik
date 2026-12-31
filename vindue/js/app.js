@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-31 #138';
+export const VERSION = '2026-12-31 #139';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -2169,7 +2169,7 @@ document.addEventListener('click', async (e) => {
         }
         const before = optPlanCopy(); // kopi lige før ændringen (kontrollen ovenfor ændrer intet)
         const r = S.applyRouteMoves(db, ui.user, fm.moves, o.start, until, fm.routeAnchors);
-        for (const d of new Set(fm.moves.flatMap((m) => [...m.fromDates, ...m.toDates]))) if (db.dayPlans?.[d]) delete db.dayPlans[d];
+        for (const d of new Set(fm.moves.flatMap((m) => [...m.fromDates, ...m.toDates]).map((x) => D.plannedFor(x, db.closedDays)))) if (db.dayPlans?.[d]) delete db.dayPlans[d];
         const delta = S.planDelta(before, db); // synkront lige efter ændringen – før enhver await (synk kan ikke nå at blande sig)
         await optSaveOp('optimering', delta); o.res = null; o.backupOk = false; ui._google = {}; KV.set('vindue-gcache', {}).catch(() => {});
         toast(`${r.moved} kunder flyttet (${r.visits} besøg planlagt)`); render();
