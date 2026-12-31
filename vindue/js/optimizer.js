@@ -219,15 +219,21 @@ export function runOptimizer(P, { seed = 1, now = () => Date.now() } = {}) {
   const before = summary(S, o);
   let rnd = seed >>> 0 || 1; const rand = () => ((rnd = (rnd * 1664525 + 1013904223) >>> 0) / 4294967296);
   /** Fjern alle stop for nøglerne (husk positioner, så genindsættelse giver præcis samme ture). */
+  const itemByKey = new Map(P.items.map((it) => [it.key, it]));
   const removeKeys = (keys) => { const removed = []; let delta = 0;
-    const ds = []; for (const [d, dy] of S.days) if (dy.tour.some((x) => keys.has(x.item))) ds.push(d); const aff = S.affected(ds); const g0 = S.gapSum(aff);
-    for (const [d, dy] of S.days) for (let i = dy.tour.length - 1; i >= 0; i--) if (keys.has(dy.tour[i].item)) {
+    // kun de dage nøglerne ligger på (kendt fra valget) – ikke alle periodens dage
+    const dset = new Set(); for (const k of keys) { const it = itemByKey.get(k); if (it) for (const c of (choice.get(k)?.occ || it.cur)) dset.add(c.date); }
+    const ds = [...dset]; const aff = o.gap ? S.affected(ds) : null; const g0 = aff ? S.gapSum(aff) : 0;
+    for (const d of ds) { const dy = S.days.get(d); if (!dy) continue; for (let i = dy.tour.length - 1; i >= 0; i--) if (keys.has(dy.tour[i].item)) {
       const b = dy.drive + dayCost(dy, dy.work, dy.drive, o); const g = removeGain(S, dy.tour, i); const [x] = dy.tour.splice(i, 1);
-      dy.drive -= g; dy.work -= x.min; removed.push({ d, i, x, g }); delta += dy.drive + dayCost(dy, dy.work, dy.drive, o) - b; }
-    delta += S.gapSum(aff) - g0;
+      dy.drive -= g; dy.work -= x.min; removed.push({ d, i, x, g }); delta += dy.drive + dayCost(dy, dy.work, dy.drive, o) - b; } }
+    if (aff) delta += S.gapSum(aff) - g0;
     return { removed, delta }; };
   const restore = (removed) => { for (const r of [...removed].reverse()) { const dy = S.days.get(r.d); dy.tour.splice(r.i, 0, r.x); dy.drive += r.g; dy.work += r.x.min; } };
-  const costOf = (occ) => { // indsæt midlertidigt pr. dato (billigste indsættelse, ét stop ad gangen) og fjern igen
+  const costOf = (occ, bound = Infinity, distinct = false) => { // indsæt midlertidigt pr. dato (billigste indsættelse, ét stop ad gangen) og fjern igen
+    if (distinct && !o.gap) { let s = 0; // hurtig vej: højst ét stop pr. dato (fri tilstand) – stop tidligt, når det allerede er dyrere end det bedste
+      for (const c of occ) { const dy = S.day(c.date); const x = insertCost(S, dy.tour, c.pt); s += x.cost + dayCost(dy, dy.work + c.min, dy.drive + x.cost, o) - dayCost(dy, dy.work, dy.drive, o); if (s > bound) return Infinity; }
+      return s; }
     const byDate = new Map(); for (const c of occ) byDate.set(c.date, [...(byDate.get(c.date) || []), c]);
     let s = 0; const ov = new Map(); for (const [d, cs] of byDate) { const dy = S.day(d); let ic = 0, min = 0; const added = [];
       for (const c of cs) { const x = insertCost(S, dy.tour, c.pt); const e = { pt: c.pt, min: c.min, item: '~' }; dy.tour.splice(x.at, 0, e); added.push(e); ic += x.cost; min += c.min; }
@@ -299,13 +305,14 @@ export function runOptimizer(P, { seed = 1, now = () => Date.now() } = {}) {
       // hver på sin bedste dag i vinduet. Eller flyt en hel dag til en anden dato. Midlertidigt dårligere løsninger accepteres (annealing).
       const inPool = new Set(pool.map((x) => x.key));
       const near = new Map(pool.map((a) => [a.key, pool.filter((b) => b !== a).map((b) => [S.dist(a.pt, b.pt), b]).sort((x, y) => x[0] - y[0]).slice(0, 30).map((x) => x[1])]));
-      const usedDates = () => { const out = []; for (const [d, dy] of S.days) if (dy.tour.some((x) => inPool.has(x.item))) out.push(d); return out; };
+      const usedDates = () => { const out = []; for (const [d, dy] of S.days) if (dy.tour.some((x) => inPool.has(x.item))) out.push(d); return out; }; // ingen cache: en forældet liste gav målbart dårligere planer (vindue/bench/regress.mjs)
       const itemsOn = (d) => [...new Set((S.days.get(d)?.tour || []).map((x) => x.item).filter((k) => inPool.has(k)))].map((k) => byKey.get(k));
       const occOf = (it, c) => (c ? c.occ : it.cur);
       const insertBest = (it, forced, ban) => { let best = null, bc = Infinity, bs = Infinity;
         const all = forced !== undefined ? [forced] : [null, ...it.cands];
         const ok = ban ? all.filter((c) => !occOf(it, c).some((x) => ban.has(x.date))) : all; // luk dag: helst ikke tilbage på den lukkede dato
-        for (const c of ok.length ? ok : all) { const v = costOf(occOf(it, c)) + extra(it, c); const vs = v + (rand() < 0.08 ? rand() * 6 : 0); if (vs < bs) { bs = vs; bc = v; best = c; } }
+        for (const c of ok.length ? ok : all) { const e = extra(it, c); const v = costOf(occOf(it, c), bs - e + 6, true) + e; if (v === Infinity) continue; const vs = v + (rand() < 0.08 ? rand() * 6 : 0); if (vs < bs) { bs = vs; bc = v; best = c; } }
+        if (bc === Infinity) { best = (ok.length ? ok : all)[0]; bc = costOf(occOf(it, best)) + extra(it, best); }
         place(it.key, occOf(it, best)); if (best) choice.set(it.key, best); else choice.delete(it.key); return bc; };
       const pick = (a) => a[Math.floor(rand() * a.length)];
       const ruin = () => { const r = rand(); const ds = usedDates(); if (!ds.length) return null;
@@ -324,10 +331,10 @@ export function runOptimizer(P, { seed = 1, now = () => Date.now() } = {}) {
         const its = itemsOn(d); const forced = new Map();
         for (const it of its) { const cs = (choice.get(it.key)?.shift ?? 0) + delta; const c = cs === 0 ? null : it.cands.find((k) => k.shift === cs); if (c !== undefined) forced.set(it.key, c); }
         return { its, forced }; };
-      let obj = exact(), best = obj, bestCh = new Map(choice); const t1 = now(); const T0 = o.lnsT0 ?? 8; let tRe = now();
+      let obj = exact(), best = obj, bestCh = new Map(choice); const t1 = now(); const T0 = o.lnsT0 ?? 8; let tRe = now(); let nIt = 0;
       while (now() - t1 < o.saMs) {
         const T = T0 * Math.pow(0.02, (now() - t1) / o.saMs);
-        const R = ruin(); if (!R || !R.its.length) continue;
+        const R = ruin(); nIt++; if (!R || !R.its.length) continue;
         const its = [...new Set(R.its)]; const keys = new Set(its.map((x) => x.key)); const old = new Map(its.map((x) => [x.key, choice.get(x.key) || null]));
         const { removed, delta } = removeKeys(keys); let d = delta; for (const x of its) { d -= extra(x, old.get(x.key)); choice.delete(x.key); }
         const order = its.map((x) => [R.forced?.has(x.key) ? -1 : rand(), x]).sort((a, b) => a[0] - b[0]).map((y) => y[1]);
@@ -336,6 +343,7 @@ export function runOptimizer(P, { seed = 1, now = () => Date.now() } = {}) {
         else { removeKeys(keys); restore(removed); for (const [k, c] of old) { if (c) choice.set(k, c); else choice.delete(k); } }
         if (now() - tRe > 1500) { tRe = now(); for (const dy of S.days.values()) reorder(S, dy); obj = exact(); if (obj < best - 1e-6) { best = obj; bestCh = new Map(choice); } }
       }
+      if (o.debug) o.debug.lnsIter = (o.debug.lnsIter || 0) + nIt;
       rebuild(bestCh); greedy(o.timeMs);
     } else {
     let obj = exact(), best = obj, bestCh = new Map(choice); const t1 = now(); const T0 = o.saT0 ?? 15; let iter = 0;
@@ -434,9 +442,21 @@ export function capacity(P) {
 export const FREE = { lns: true, overW: 400, overRamp: 0, dayFix: 60, early: 0.06, gap: 0, moveCost: 2, horizonDays: 336, margin: 10 };
 /** Fri optimering: ruterne ignoreres – hver kunde må lægges på enhver hverdag i sit vindue (højst windowBack dage før / windowFwd efter
  *  næste besøg, rytmen bevares). Dagens maksimum (arbejde + kørsel) er en hård grænse. Nye ruter bygges bagefter ud fra kalenderen. */
+/** Præcis det problem, motoren løser for disse data og indstillinger (fri tilstand, eller ruter med givne ruteflytninger). */
+export function problemFor(db, opts, { routeShifts } = {}) {
+  return opts.mode === 'free' ? buildProblem(db, { ...FREE, ...opts, maxDay: opts.maxDay - (opts.margin ?? FREE.margin), mode: 'free' }) : buildProblem(db, { ...opts, routeShifts });
+}
+/** Fingeraftryk af et problem: alt motoren bygger forslaget på (aftaler, besøg, rytmer, koordinater, lukkedage, indstillinger) –
+ *  men ikke beregningstid/seed. Samme fingeraftryk ⇔ motoren ser præcis de samme data. Tages FØR søgningen (den ændrer ikke data, men for en sikkerheds skyld). */
+export function problemHash(P) {
+  const { saMs, timeMs, seed, ...o } = P.opts || {};
+  const str = JSON.stringify({ ...P, opts: o }, (k, v) => (v instanceof Map ? { M: [...v.entries()] } : v instanceof Set ? { S: [...v] } : v));
+  let h = 0x811c9dc5; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(36) + ':' + str.length;
+}
 export function optimizeFree(db, opts, { now } = {}) {
-  const P = buildProblem(db, { ...FREE, ...opts, maxDay: opts.maxDay - (opts.margin ?? FREE.margin), mode: 'free' }); const r = runOptimizer(P, { now, seed: opts.seed ?? 1 });
-  return { P, routeShifts: {}, routeMoves: [], moves: r.moves, before: r.before, after: r.after };
+  const P = problemFor(db, opts); const fp = problemHash(P); const r = runOptimizer(P, { now, seed: opts.seed ?? 1 });
+  return { P, fp, routeShifts: {}, routeMoves: [], moves: r.moves, before: r.before, after: r.after };
 }
 export function optimizeAll(db, opts, { routeShifts, now } = {}) {
   if (opts.mode === 'free') return optimizeFree(db, opts, { now });
@@ -446,9 +466,9 @@ export function optimizeAll(db, opts, { routeShifts, now } = {}) {
     routeMoves = r1.moves.map((m) => ({ key: m.key, routeId: m.toRoute, shift: m.shift, fromDate: m.fromDate, toDate: m.toDate, n: m.n })); before0 = r1.before;
     routeShifts = Object.fromEntries(routeMoves.map((m) => [m.key, m.shift]));
   }
-  const P = buildProblem(db, { ...opts, routeShifts }); const r2 = runOptimizer(P, { now });
+  const P = problemFor(db, opts, { routeShifts }); const fp = problemHash(P); const r2 = runOptimizer(P, { now });
   if (!before0) before0 = evaluate(buildProblem(db, opts), []);
-  return { P, routeShifts, routeMoves, moves: r2.moves, before: before0, after: r2.after };
+  return { P, fp, routeShifts, routeMoves, moves: r2.moves, before: before0, after: r2.after };
 }
 /**
  * Alle flytninger der skal gennemføres: de valgte kundeflytninger + kunder der følger med deres rute.
