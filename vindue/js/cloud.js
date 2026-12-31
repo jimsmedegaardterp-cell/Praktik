@@ -88,8 +88,19 @@ export class SupabaseCloud {
       const { data: cur, error: e2 } = await this.c.from('records').select(sel).eq('org_id', orgId).eq('kind', r.kind).eq('id', r.id).maybeSingle();
       err(e2); return { ok: false, server: cur || null };
     };
-    const out = new Array(rows.length); let next = 0;
-    await Promise.all(Array.from({ length: Math.min(8, rows.length) }, async () => { while (next < rows.length) { const i = next++; out[i] = await one(rows[i]); } }));
+    const out = new Array(rows.length);
+    const parallel = async (n, list, f) => { let next = 0; await Promise.all(Array.from({ length: Math.min(n, list.length) }, async () => { while (next < list.length) await f(list[next++]); })); };
+    // nye poster indsættes samlet (alt eller intet): første upload efter en import er ellers én forespørgsel pr. post. Findes eller afvises
+    // blot én (23505/42501), er intet skrevet, og pakken køres enkeltvis, så hver post får sit eget svar.
+    const single = [], fresh = []; rows.forEach((r, i) => (r.ver ? single : fresh).push(i));
+    const packs = []; if (fresh.length < 10) single.push(...fresh); else for (let i = 0; i < fresh.length; i += 100) packs.push(fresh.slice(i, i + 100));
+    await parallel(4, packs, async (pack) => {
+      const { data, error } = await this.c.from('records').insert(pack.map((i) => { const r = rows[i]; return { org_id: orgId, kind: r.kind, id: r.id, data: r.data, deleted: !!r.deleted, emps: r.emps ?? null }; })).select('kind, id, updated_at');
+      if (error) { if (error.code !== '23505' && error.code !== '42501') err(error); single.push(...pack); return; }
+      const at = new Map(data.map((x) => [x.kind + '/' + x.id, x.updated_at]));
+      for (const i of pack) { const t = at.get(rows[i].kind + '/' + rows[i].id); if (t) out[i] = { ok: true, updated_at: t }; else single.push(i); }
+    });
+    await parallel(8, single, async (i) => { out[i] = await one(rows[i]); });
     return out;
   }
   async pull(orgId, since) {
