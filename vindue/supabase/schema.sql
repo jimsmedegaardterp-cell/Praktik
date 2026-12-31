@@ -74,7 +74,8 @@ create trigger records_touch before insert or update on public.records for each 
 --    ser, med aftale og adresse, der hører til kunden, og ikke i en andens navn – ellers afvist (42501, appen journaliserer);
 --  * identitet: postens id i data skal være rækkens id (krævet for besøg).
 -- Fordeling til en kollega (split) ved registrering er tilladt delegation; admins enhed giver kollegaen adgang ved næste synk.
--- Bagudkompatibel: appen sender kun sådanne skrivninger; ældre app-versioner virker uændret (afvigelser ignoreres).
+-- RÆKKEFØLGE: app-version #122 eller nyere skal køre på ALLE enheder, før denne del køres. Den nye app virker også uden den;
+-- en ældre medarbejder-app sender planlagte besøg fra planAhead, som her afvises (42501) og får dens synk til at fejle.
 create or replace function public.visit_rank(d jsonb) returns int language sql immutable as $$
   select case d ->> 'status' when 'udfoert' then 4 when 'delvis' then 4 when 'forgaeves' then 3 when 'aflyst' then 2 when 'udsat' then 1 else 0 end $$;
 create or replace function public.records_guard() returns trigger language plpgsql security definer set search_path = public as $$
