@@ -450,9 +450,10 @@ export function capacity(P) {
   for (const it of P.items) for (const c of it.cur) { const bl = at(c.date); if (!bl) continue; bl.work += c.min; if (it.nOf && [...it.nOf.values()].every((n) => n * 2 <= Math.ceil(blocks.length))) bl.w8 += c.min; }
   return blocks.map((b) => ({ ...b, cap: b.days * o.maxDay }));
 }
-/** Standard for fri optimering (målt på syntetiske data, se tests): fast pris pr. brugt dag, tidlighed, ingen hul-straf, lineær periode på 48 uger
- *  (4/8/12/16 uger går op), LNS-søgning. margin = planlægningsbuffer i min. under maks. (appens dagsskøn er lidt grovere end motorens). */
-export const FREE = { lns: true, overW: 400, overRamp: 0, dayFix: 60, early: 0.06, gap: 0, moveCost: 2, horizonDays: 336, margin: 10 };
+/** Standard for fri optimering (målt på syntetiske data, se tests): fast pris pr. brugt dag, ingen hul-straf, lineær periode på 48 uger
+ *  (4/8/12/16 uger går op), LNS-søgning. early er slået fra (Jims valg 1a, #120): den gælder alle besøg i hele perioden, ikke kun starten,
+ *  og kostede ca. 11 % flere dage og 20 % mere kørsel (syntetiske data) for ca. 15 timer mere i de første to uger. margin = planlægningsbuffer i min. under maks. (appens dagsskøn er lidt grovere end motorens). */
+export const FREE = { lns: true, overW: 400, overRamp: 0, dayFix: 60, early: 0, gap: 0, moveCost: 2, horizonDays: 336, margin: 10 };
 /** Fri optimering: ruterne ignoreres – hver kunde må lægges på enhver hverdag i sit vindue (højst windowBack dage før / windowFwd efter
  *  næste besøg, rytmen bevares). Dagens maksimum (arbejde + kørsel) er en hård grænse. Nye ruter bygges bagefter ud fra kalenderen. */
 /** Præcis det problem, motoren løser for disse data og indstillinger (fri tilstand, eller ruter med givne ruteflytninger). */

@@ -444,3 +444,16 @@ test('#107: syntetiske data – normal giver ingen brud, overbooket giver brud; 
   }
   D.setHolidayShift(null);
 });
+
+test('fri optimering: en kunde trækkes ikke frem til en dyrere dag blot for at ligge tidligere (#120, valg 1a)', () => {
+  // To faste dage: mandag (N) og torsdag (S). X ligger torsdag på S's adresse; mandag koster ca. 3 min. omvej pr. besøg.
+  const db = S.emptyDb(); const add = (id, routeId, lat, lng, dur, anchorDate) => {
+    db.addresses.push({ id: 'a' + id, customerId: 'c' + id, street: id, lat, lng });
+    db.agreements.push({ id, customerId: 'c' + id, addressId: 'a' + id, routeId, service: 'Vinduer', price: 200, intervalWeeks: 4, durationMin: dur, anchorDate, seasonMonths: [], active: true }); };
+  db.routes = [{ id: 'F1', name: 'Fast man', intervalWeeks: 4, anchorDate: '2027-03-01', order: [] }, { id: 'F2', name: 'Fast tor', intervalWeeks: 4, anchorDate: '2027-03-04', order: [] }, { id: 'X', name: 'Fri', intervalWeeks: 4, anchorDate: '2027-03-04', order: [] }];
+  add('N', 'F1', 57.561, 10.2, 200, '2027-03-01'); add('S', 'F2', 57.57, 10.2, 200, '2027-03-04'); add('X', 'X', 57.57, 10.2, 30, '2027-03-04');
+  S.planAhead(db, '2028-03-31', '2027-01-01');
+  const run = (extra) => O.optimizeAll(db, { mode: 'free', start: START, startPoint: { lat: 57.47, lng: 10.2 }, excludeRouteIds: ['F1', 'F2'], maxDay: 540, timeMs: 200, saMs: 100, ...extra }).moves.map((m) => m.shift);
+  assert.deepEqual(run({}), [], 'standard: X bliver på den billigste dag');
+  assert.deepEqual(run({ early: 0.06 }), [-3], 'kontrast: den gamle vægt trak X frem trods mere kørsel');
+});
