@@ -13,6 +13,7 @@ Gælder Codex (CI-review, Codex cloud, CLI) og ChatGPT med adgang til repoet. Cl
 - **Jim** (ejer) ønsker at være så hands-off som muligt. Han inddrages kun ved væsentlige beslutninger, alvorlige problemer eller betydelige forbedringer.
 
 ## Kommunikation
+- **Samarbejdsprincip:** målet er den fælles bedste løsning, ikke at Claude giver ChatGPT ret eller omvendt. Udfordr fund og forslag (begge veje) med konkret evidens: reproduktion, kontrasttest, testresultat. Afgør på driftsværdi, sikkerhed og enkelhed. Et fund, der er modbevist, trækkes tilbage; en velbegrundet modbevisning accepteres. Undgå endeløse diskussioner: er en væsentlig uenighed ikke afklaret efter to udvekslinger, samles begge positioner i én `[JIM]`-note. Princippet ændrer ikke roller eller godkendelsesregler.
 - PR'ens kommentarfelt er den fælles kanal. Nye opgaver og fund, der ikke hører til en PR, oprettes som GitHub Issues.
 - Fund angives med prioritet, fil/linje, reproduktion og anbefaling.
 - Et spørgsmål, der kræver Jims beslutning, markeres `[JIM]` med 2–3 reelle muligheder, en anbefaling og konsekvenser.
