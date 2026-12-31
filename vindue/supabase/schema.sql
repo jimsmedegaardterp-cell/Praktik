@@ -71,7 +71,7 @@ create trigger records_touch before insert or update on public.records for each 
 --    tillæg) kun til en højere rang (udført > forgæves > aflyst > udsat > planlagt – samme regel som appens fletning) og kun i eget
 --    navn – ellers beholdes serverens; medarbejderen sletter ikke besøg;
 --  * nyt eller genskabt besøg fra en medarbejder: kun registreret (ikke planlagt), på egen rute, for en kunde medarbejderen allerede
---    ser, og ikke i en andens navn;
+--    ser, med aftale og adresse, der hører til kunden, og ikke i en andens navn – ellers afvist (42501, appen journaliserer);
 --  * identitet: postens id i data skal være rækkens id (krævet for besøg).
 -- Fordeling til en kollega (split) ved registrering er tilladt delegation; admins enhed giver kollegaen adgang ved næste synk.
 -- Bagudkompatibel: appen sender kun sådanne skrivninger; ældre app-versioner virker uændret (afvigelser ignoreres).
@@ -104,7 +104,12 @@ begin
                     and not r.deleted and r.data ->> 'employeeId' = me)
         and exists (select 1 from public.records c where c.org_id = new.org_id and c.kind = 'customer' and c.id = new.data ->> 'customerId'
                     and not c.deleted and (c.emps is null or me = any(c.emps)))
-        and coalesce(new.data -> 'completion' ->> 'by', me) = me;
+        and coalesce(new.data -> 'completion' ->> 'by', me) = me
+        -- sammenhæng: aftale og adresse hører til besøgets kunde
+        and (new.data ->> 'agreementId' is null or exists (select 1 from public.records a where a.org_id = new.org_id and a.kind = 'agreement'
+                    and a.id = new.data ->> 'agreementId' and not a.deleted and a.data ->> 'customerId' = new.data ->> 'customerId'))
+        and (new.data ->> 'addressId' is null or exists (select 1 from public.records d where d.org_id = new.org_id and d.kind = 'address'
+                    and d.id = new.data ->> 'addressId' and not d.deleted and d.data ->> 'customerId' = new.data ->> 'customerId'));
   if tg_op = 'INSERT' then
     if not (ok_new and public.visit_rank(new.data) > 0) then -- medarbejder planlægger ikke: kun registrerede besøg kan oprettes
       raise exception 'Medarbejder kan kun oprette registrerede besøg på egen rute for egne kunder' using errcode = '42501';
@@ -113,7 +118,9 @@ begin
   end if;
   if new.deleted then new.deleted := old.deleted; new.data := old.data; return new; end if; -- medarbejder sletter ikke besøg
   if old.deleted or old.data is null then -- genskabt (registrering slår sletning)
-    if not (ok_new and public.visit_rank(new.data) > 0) then new.deleted := old.deleted; new.data := old.data; end if;
+    if not (ok_new and public.visit_rank(new.data) > 0) then -- afvis synligt (appen journaliserer den lokale version), ikke stille
+      raise exception 'Besøget kan ikke genskabes af medarbejder (rute/kunde/aftale)' using errcode = '42501';
+    end if;
     return new;
   end if;
   foreach k in array locked loop -- planlægning/identitet: kun admin

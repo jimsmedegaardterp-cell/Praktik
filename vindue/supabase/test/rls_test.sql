@@ -21,6 +21,10 @@ insert into public.records(org_id, kind, id, data, emps) values
   ('11111111-1111-1111-1111-111111111111', 'route', 'r3', '{"employeeId":"e3"}', null),
   ('11111111-1111-1111-1111-111111111111', 'customer', 'k2', '{"name":"K2"}', '{e2}'),
   ('11111111-1111-1111-1111-111111111111', 'customer', 'k3', '{"name":"K3"}', '{e3}'),
+  ('11111111-1111-1111-1111-111111111111', 'agreement', 'g2', '{"id":"g2","customerId":"k2"}', '{e2}'),
+  ('11111111-1111-1111-1111-111111111111', 'agreement', 'g3', '{"id":"g3","customerId":"k3"}', '{e3}'),
+  ('11111111-1111-1111-1111-111111111111', 'address', 'a2', '{"id":"a2","customerId":"k2"}', '{e2}'),
+  ('11111111-1111-1111-1111-111111111111', 'address', 'a3', '{"id":"a3","customerId":"k3"}', '{e3}'),
   ('11111111-1111-1111-1111-111111111111', 'visit', 'w1', '{"id":"w1","status":"planlagt","routeId":"r2","customerId":"k2","plannedDate":"2027-01-05"}', '{e2}'),
   ('11111111-1111-1111-1111-111111111111', 'visit', 'w2', '{"id":"w2","status":"aflyst","routeId":"r2","customerId":"k2","plannedDate":"2027-01-06"}', '{e2}'),
   ('11111111-1111-1111-1111-111111111111', 'visit', 'w3', null, '{e2}'),
@@ -99,10 +103,14 @@ do $$ declare v timestamptz; v2 timestamptz; v3 timestamptz; n int; begin
   update public.records set deleted = true where kind = 'vdraft' and id = 'd1';
   if not (select deleted from public.records where kind = 'vdraft' and id = 'd1') then raise exception 'FEJL 38: e2 kunne ikke slette egen kladde'; end if;
   -- 13. genskabelse af et slettet besøg: kun med registrering og kun på egen rute/kunde
-  update public.records set deleted = false, data = '{"id":"w3","status":"planlagt","routeId":"r2","customerId":"k2"}' where kind = 'visit' and id = 'w3';
-  if not (select deleted from public.records where kind = 'visit' and id = 'w3') then raise exception 'FEJL 39: planlagt besøg genskabt af medarbejder'; end if;
-  update public.records set deleted = false, data = '{"id":"w3","status":"udfoert","routeId":"r3","customerId":"k2","completion":{"by":"e2"}}' where kind = 'visit' and id = 'w3';
-  if not (select deleted from public.records where kind = 'visit' and id = 'w3') then raise exception 'FEJL 40: genskabt på en kollegas rute'; end if;
+  -- (afvises synligt med 42501 – appen journaliserer den lokale version – og rækken er uændret)
+  begin update public.records set deleted = false, data = '{"id":"w3","status":"planlagt","routeId":"r2","customerId":"k2"}' where kind = 'visit' and id = 'w3';
+    raise exception 'FEJL 39: planlagt besøg genskabt af medarbejder'; exception when insufficient_privilege then null; end;
+  begin update public.records set deleted = false, data = '{"id":"w3","status":"udfoert","routeId":"r3","customerId":"k2","completion":{"by":"e2"}}' where kind = 'visit' and id = 'w3';
+    raise exception 'FEJL 40: genskabt på en kollegas rute'; exception when insufficient_privilege then null; end;
+  begin update public.records set deleted = false, data = '{"id":"w3","status":"udfoert","routeId":"r2","customerId":"k2","agreementId":"g3","completion":{"by":"e2"}}' where kind = 'visit' and id = 'w3';
+    raise exception 'FEJL 50: genskabt med en anden kundes aftale'; exception when insufficient_privilege then null; end;
+  if not (select deleted from public.records where kind = 'visit' and id = 'w3') then raise exception 'FEJL 51: afvist genskabelse ændrede rækken'; end if;
   update public.records set deleted = false, data = '{"id":"w3","status":"udfoert","routeId":"r2","customerId":"k2","completion":{"by":"e2"}}' where kind = 'visit' and id = 'w3';
   if (select deleted from public.records where kind = 'visit' and id = 'w3') then raise exception 'FEJL 41: registreret besøg kunne ikke genskabes'; end if;
   -- 14. nyt besøg: kun egen rute, egen kunde, eget navn
@@ -123,6 +131,12 @@ do $$ declare v timestamptz; v2 timestamptz; v3 timestamptz; n int; begin
     raise exception 'FEJL 48: planlagt besøg oprettet af medarbejder'; exception when insufficient_privilege then null; end;
   begin update public.records set data = data || '{"id":"zz"}' where kind = 'vdraft' and id = 'd1'; raise exception 'FEJL 49: kladde med andet data-id';
   exception when insufficient_privilege then null; end;
+  -- 16. sammenhæng: aftale og adresse skal høre til besøgets kunde
+  begin insert into public.records(org_id, kind, id, data, emps) values ('11111111-1111-1111-1111-111111111111', 'visit', 'n10', '{"id":"n10","status":"udfoert","routeId":"r2","customerId":"k2","agreementId":"g3","completion":{"by":"e2"}}', '{e2}');
+    raise exception 'FEJL 52: besøg oprettet med en anden kundes aftale'; exception when insufficient_privilege then null; end;
+  begin insert into public.records(org_id, kind, id, data, emps) values ('11111111-1111-1111-1111-111111111111', 'visit', 'n11', '{"id":"n11","status":"udfoert","routeId":"r2","customerId":"k2","addressId":"a3","completion":{"by":"e2"}}', '{e2}');
+    raise exception 'FEJL 53: besøg oprettet med en anden kundes adresse'; exception when insufficient_privilege then null; end;
+  insert into public.records(org_id, kind, id, data, emps) values ('11111111-1111-1111-1111-111111111111', 'visit', 'n12', '{"id":"n12","status":"udfoert","routeId":"r2","customerId":"k2","agreementId":"g2","addressId":"a2","completion":{"by":"e2"}}', '{e2}');
   insert into public.records(org_id, kind, id, data, emps) values ('11111111-1111-1111-1111-111111111111', 'visit', 'n4', '{"id":"n4","status":"udfoert","routeId":"r2","customerId":"k2","completion":{"by":"e2"}}', '{e2}');
 end $$;
 reset role;
@@ -174,4 +188,4 @@ set role anon;
 do $$ begin perform 1 from public.records; raise exception 'FEJL 20: anon kan læse records';
 exception when insufficient_privilege then null; end $$;
 reset role;
-select 'RLS-TEST OK: 49 kontroller bestået' as resultat;
+select 'RLS-TEST OK: 53 kontroller bestået' as resultat;

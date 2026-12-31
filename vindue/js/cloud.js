@@ -76,6 +76,9 @@ export class SupabaseCloud {
       const body = { data: r.data, deleted: !!r.deleted, emps: r.emps ?? null };
       if (r.ver) {
         const { data, error } = await this.c.from('records').update(body).eq('org_id', orgId).eq('kind', r.kind).eq('id', r.id).eq('updated_at', r.ver).select('updated_at');
+        if (error?.code === '42501') { // afvist af databasen (records_guard/RLS): hent rækken – appen journaliserer den lokale version
+          const { data: cur, error: e3 } = await this.c.from('records').select(sel).eq('org_id', orgId).eq('kind', r.kind).eq('id', r.id).maybeSingle();
+          err(e3); return { ok: false, server: cur || null, denied: true }; }
         err(error); if (data?.length) return { ok: true, updated_at: data[0].updated_at };
       } else {
         const { data, error } = await this.c.from('records').insert({ org_id: orgId, kind: r.kind, id: r.id, ...body }).select('updated_at');

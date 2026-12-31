@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-31 #121';
+export const VERSION = '2026-12-31 #122';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -2484,7 +2484,8 @@ async function afterLogin(joined = false, created = false) {
   // ny bruger på enheden; har brugeren synket før uden egne lokale data (ældre version), overtages enhedens data
   const first = !own && !st?.lastPull && !st?.hashes;
   st ||= { orgId: m.orgId }; st.orgId = m.orgId;
-  syncer = new SY.SyncEngine({ backend: cloud.backend, state: st, role: m.role }); syncer._key = sk;
+  // konflikter journaliseres i auditloggen i samme øjeblik, de opstår (før den tabende værdi kan gemmes overskrevet)
+  syncer = new SY.SyncEngine({ backend: cloud.backend, state: st, role: m.role, onConflict: (d, c) => { S.auditSyncConflict(d, member?.userId || ui.user?.id, c); stampAudit(); } }); syncer._key = sk;
   if (created) { dbKey = uk; await persist(); KV.del(KEY); gate = 'firstdata'; return render(); }
   if (first) {
     // ny enhed/bruger: data på enheden erstattes af firmaets data
@@ -2509,11 +2510,14 @@ async function doSync(force) {
   syncInfo.status = 'syncing'; renderNet();
   try { stampAudit(); const r = await syncer.sync(db); syncInfo.status = 'ok'; syncInfo.at = Date.now(); syncInfo.error = null;
     // konflikter (løst automatisk) → auditloggen (synkes med op) + besked; kommer med i næste synk
-    const nc = syncer.newConflicts.splice(0); if (nc.length) { for (const c of nc) S.audit(db, member?.userId || ui.user?.id || '-', 'sync.conflict', `${c.kind}/${c.id}`, { take: c.take, note: c.note, local: c.local ?? null, server: c.server ?? null }); /* begge versioner fuldt – auditloggen synkes til serveren */ stampAudit(); toast(`${nc.length} synk-konflikt(er) løst automatisk – se Admin → Brugere og adgang`); scheduleSync(); }
+    const nc = syncer.newConflicts.splice(0); if (nc.length) { toast(`${nc.length} synk-konflikt(er) løst automatisk – se Admin → Brugere og adgang`); scheduleSync(); } // allerede i auditloggen (onConflict)
     await persist(); await KV.set(syncer._key, syncer.s);
     if (r.pulled) { S.planAhead(db, D.addDays(todayIso(), 120)); softRender(); } else renderNet();
     autoEconomic(); notifyFlags(); uploadPushPlan();
-  } catch (e) { syncInfo.status = 'error'; syncInfo.error = e.message; renderNet(); if (force) toast('Synkronisering fejlede: ' + e.message); }
+  } catch (e) { syncInfo.status = 'error'; syncInfo.error = e.message; renderNet(); if (force) toast('Synkronisering fejlede: ' + e.message);
+    // gem straks (også ved fejl): konflikter fra denne synk ligger i auditloggen i db, og kvitterede skrivninger i synktilstanden
+    try { await persist(); await KV.set(syncer._key, syncer.s); } catch {}
+    const nc = syncer.newConflicts.splice(0); if (nc.length) toast(`${nc.length} synk-konflikt(er) løst automatisk – se Admin → Brugere og adgang`); }
 }
 /** SMS til kunderne på næste arbejdsdag (fra advarselsbjælken eller push-beskeden). */
 function smsTomorrowDialog() {

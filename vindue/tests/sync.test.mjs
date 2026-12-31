@@ -328,10 +328,65 @@ test('identitet: en inkonsistent "udført"-række for en optimeret-væk gang udl
   }
 });
 
+test('rytmeafløser kræver sammenhæng: en registrering med en anden kundes aftale ændrer ikke den aftales kalender; en sammenhængende gør (kontrast)', async () => {
+  for (const consistent of [false, true]) {
+    const { pc, pcS, server } = await twoDevices();
+    const A = pc.agreements.find((x) => x.routeId === 'r1' && x.intervalWeeks === 4);
+    const B = pc.agreements.find((x) => x.customerId !== A.customerId && x.intervalWeeks && pc.visits.some((v) => v.agreementId === x.id && v.status === 'planlagt' && v.plannedDate >= '2026-11-09'));
+    const bv = pc.visits.filter((v) => v.agreementId === B.id && v.status === 'planlagt' && v.plannedDate >= '2026-11-09').sort((x, y) => (x.plannedDate < y.plannedDate ? -1 : 1))[0];
+    pc.visits.push({ ...JSON.parse(JSON.stringify(bv)), id: 'old-x' }); await pcS.sync(pc); // en gammel gang, admin kendte …
+    pc.visits = pc.visits.filter((v) => v.id !== 'old-x'); await pcS.sync(pc); // … og fjernede (fx ved optimering)
+    const k = Object.keys(server.store.rows).find((x) => x.endsWith('|visit/old-x'));
+    const data = { ...bv, id: 'old-x', status: 'udfoert', completion: { opId: 'q', by: 'e2', at: '2026-11-10T10:00:00Z' }, ...(consistent ? {} : { customerId: A.customerId, addressId: A.addressId }) };
+    server.store.rows[k] = { ...server.store.rows[k], deleted: false, data, updated_at: new Date(Date.UTC(2026, 0, 1) + ++server.store.clock * 1000).toISOString() };
+    await pcS.sync(pc); await pcS.sync(pc);
+    const srvB = Object.values(server.store.rows).find((r) => r.kind === 'visit' && r.id === bv.id);
+    if (!consistent) {
+      assert.ok(pc.visits.some((v) => v.id === bv.id && v.status === 'planlagt'), 'den anden aftales gang er bevaret hos admin'); assert.ok(!srvB.deleted, 'og på serveren');
+      assert.equal(pc.visits.find((v) => v.id === 'old-x')?.status, 'udfoert', 'registreringen selv er bevaret');
+      assert.ok(pcS.s.conflicts.some((c) => /hører ikke til besøgets kunde/.test(c.note || '')), 'inkonsistensen er logget');
+    } else assert.ok(!pc.visits.some((v) => v.id === bv.id) && srvB.deleted, 'sammenhængende gammel gang afløser som før');
+  }
+});
+
+test('holdbar konfliktjournal: tabende registrering + netfejl i hentningen + genstart → registreringen ligger i auditloggen og når serveren', async () => {
+  const server = new SY.MemoryBackend(); const hook = (d, c) => S.auditSyncConflict(d, 'u1', c);
+  const A = seedDb('2026-11-02'); const AS = new SY.SyncEngine({ backend: server.as('admin'), state: { orgId: 'o' }, role: 'admin', onConflict: hook }); await AS.sync(A);
+  const B = freshDb(); let BS = new SY.SyncEngine({ backend: server.as('admin'), state: { orgId: 'o' }, role: 'admin', onConflict: hook }); await BS.sync(B);
+  const v = planned(B);
+  S.registerVisit(A, adm, v.id, { result: 'udfoert', opId: 'a1', payMethod: 'kontant', cashPaid: true, cashAmount: 300 }); await AS.sync(A);
+  S.registerVisit(B, adm, v.id, { result: 'udfoert', opId: 'b1', payMethod: 'mobilepay' });
+  const persisted = JSON.parse(JSON.stringify(BS.s)); // sidst gemte synktilstand
+  const realPull = BS.b.pull.bind(BS.b); BS.b.pull = async () => { throw new Error('netværk'); };
+  await assert.rejects(BS.sync(B), /netværk/);
+  assert.equal(B.visits.find((x) => x.id === v.id).completion.opId, 'a1', 'kalenderen har den første registrering');
+  const saved = JSON.parse(JSON.stringify(B)); // db gemt ved skjul af appen
+  const j = saved.audit.find((a) => a.action === 'sync.conflict' && a.ref === 'visit/' + v.id); assert.ok(j, 'konflikten er journaliseret i db, før den blev gemt');
+  assert.equal(j.detail.local.completion.opId, 'b1'); assert.equal(j.detail.local.completion.payMethod ?? j.detail.local.payMethod ?? 'mobilepay', 'mobilepay');
+  BS.b.pull = realPull; BS = new SY.SyncEngine({ backend: server.as('admin'), state: persisted, role: 'admin', onConflict: hook }); // genstart
+  await BS.sync(saved); await BS.sync(saved); await AS.sync(A);
+  const onServer = Object.values(server.store.rows).find((r) => r.kind === 'audit' && r.data.action === 'sync.conflict' && r.data.detail?.local?.completion?.opId === 'b1');
+  assert.ok(onServer, 'den tabende registrering er på serveren'); assert.ok(A.audit.some((a) => a.detail?.local?.completion?.opId === 'b1'), 'og hos den anden admin');
+});
+
+test('afvist genskabelse (ruten er nu en kollegas) → medarbejderens registrering journaliseres, ikke tabt i stilhed', async () => {
+  const { pc, pcS, ph, server } = await twoDevices(); const hook = (d, c) => { S.auditSyncConflict(d, 'u2', c); d.audit.forEach((a) => (a.byEmp ||= 'e2')); };
+  const phS = new SY.SyncEngine({ backend: server.as('medarbejder', 'e2'), state: JSON.parse(JSON.stringify((await (async () => { const e = new SY.SyncEngine({ backend: server.as('medarbejder', 'e2'), state: { orgId: 'o' }, role: 'medarbejder' }); await e.sync(ph); return e; })()).s)), role: 'medarbejder', onConflict: hook });
+  const v = ph.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt' && x.agreementId);
+  complete(ph, v.id);
+  pc.visits = pc.visits.filter((x) => x.id !== v.id); await pcS.sync(pc); // admin fjerner gangen …
+  pc.routes.find((r) => r.id === 'r1').employeeId = 'e3'; await pcS.sync(pc); // … og giver ruten til en kollega
+  await phS.sync(ph).catch(() => {}); await phS.sync(ph).catch(() => {}); await phS.sync(ph).catch(() => {});
+  const j = ph.audit.find((a) => a.action === 'sync.conflict' && a.ref === 'visit/' + v.id && a.detail?.local?.completion);
+  assert.ok(j, 'registreringen er journaliseret på telefonen'); assert.equal(j.detail.local.status, 'udfoert');
+  assert.ok(Object.values(server.store.rows).some((r) => r.kind === 'audit' && r.data.ref === 'visit/' + v.id && r.data.detail?.local?.completion), 'og på serveren (admin kan se den)');
+});
+
 test('identitet og planlægning i databasen: medarbejder kan ikke skrive et andet data-id eller oprette et planlagt besøg', async () => {
   const { ph, phS, server } = await twoDevices(); const [v1, v2] = ph.visits.filter((x) => x.routeId === 'r1' && x.status === 'planlagt');
   const r1 = Object.values(server.store.rows).find((r) => r.kind === 'visit' && r.id === v1.id);
-  await assert.rejects(phS.b.pushCas('o', [{ kind: 'visit', id: v1.id, data: { ...v2, note: 'x' }, deleted: false, emps: r1.emps, ver: r1.updated_at }]), /row-level/, 'opdatering med andet data-id');
+  const d = (await phS.b.pushCas('o', [{ kind: 'visit', id: v1.id, data: { ...v2, note: 'x' }, deleted: false, emps: r1.emps, ver: r1.updated_at }]))[0];
+  assert.ok(!d.ok && d.denied && d.server.data.id === v1.id, 'opdatering med andet data-id afvises (42501) – rækken er uændret');
   const mk = (id, d) => ({ kind: 'visit', id, data: { ...v1, id, completion: { opId: id, by: 'e2' }, ...d }, deleted: false, emps: ['e2'], ver: null });
   assert.deepEqual((await phS.b.pushCas('o', [mk('n7', { id: v2.id, status: 'udfoert' })]))[0], { ok: false, server: null }, 'oprettelse med andet data-id');
   assert.deepEqual((await phS.b.pushCas('o', [mk('n8', { status: 'planlagt', completion: undefined })]))[0], { ok: false, server: null }, 'planlagt besøg');

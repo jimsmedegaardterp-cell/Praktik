@@ -141,9 +141,12 @@ const dayNo = (iso) => Math.round(Date.parse(iso + 'T00:00:00Z') / 864e5);
 export function dropReplacedOccurrence(db, v) {
   if (!isFinal(v) || v.manual || !v.agreementId || !v.rhythmDate) return null;
   const a = (db.agreements || []).find((x) => x.id === v.agreementId); if (!a?.intervalWeeks) return null;
+  const adr = (db.addresses || []).find((x) => x.id === v.addressId);
+  if (a.customerId !== v.customerId || (v.addressId && adr?.customerId !== v.customerId)) // aftale/adresse hører ikke til besøgets kunde
+    return { note: `"${v.status}" besøg ${v.id}: aftale/adresse hører ikke til besøgets kunde – ingen anden gang ændret` };
   const pre = a.idPrefix || a.id; if (String(v.id).startsWith(pre + '#')) return null; // samme rytme som nu → ingen afløser
   const half = Math.max(1, Math.round((a.intervalWeeks * 7) / 2)); const dist = (w) => Math.abs(dayNo(w.rhythmDate) - dayNo(v.rhythmDate));
-  const cands = (db.visits || []).filter((w) => w.id !== v.id && w.agreementId === v.agreementId && w.status === 'planlagt' && !w.manual && String(w.id).startsWith(pre + '#')
+  const cands = (db.visits || []).filter((w) => w.id !== v.id && w.agreementId === v.agreementId && w.customerId === v.customerId && w.status === 'planlagt' && !w.manual && String(w.id).startsWith(pre + '#')
     && !(w.history || []).some((h) => h.action === 'flyttet') && w.rhythmDate && dist(w) <= half).sort((x, y) => dist(x) - dist(y));
   if (!cands.length) return null;
   if (cands.length > 1 && dist(cands[1]) === dist(cands[0]))
@@ -172,15 +175,15 @@ const MAX_CONFLICTS = 100;
  * Medarbejdere laver en fuld afstemning første gang pr. opstart: poster de ikke længere har adgang til, fjernes lokalt.
  */
 export class SyncEngine {
-  constructor({ backend, state, role }) {
-    this.b = backend; this.s = state; this.role = role;
+  constructor({ backend, state, role, onConflict = null }) {
+    this.b = backend; this.s = state; this.role = role; this.onConflict = onConflict; // (db, konflikt) → fx auditlog i db (holdbar sammen med db)
     if (this.s.v !== STATE_V) { this.s.v = STATE_V; this.s.lastPull = null; this.s.hashes = {}; }
     this.s.hashes ||= {}; this.reconciled = false;
     // versioner til betinget skrivning; mangler de (ældre version), hentes alt først, så de kendes, før der skrives
     if (!this.s.ver) { this.s.ver = {}; if (this.s.lastPull) { this.s.lastPull = null; this.pullFirst = true; } }
     this.s.conflicts ||= []; this.newConflicts = [];
   }
-  logConflict(c) { this.newConflicts.push(c); this.s.conflicts.push(c); if (this.s.conflicts.length > MAX_CONFLICTS) this.s.conflicts.splice(0, this.s.conflicts.length - MAX_CONFLICTS); }
+  logConflict(c, db) { if (db && this.onConflict) this.onConflict(db, c); this.newConflicts.push(c); this.s.conflicts.push(c); if (this.s.conflicts.length > MAX_CONFLICTS) this.s.conflicts.splice(0, this.s.conflicts.length - MAX_CONFLICTS); }
   /** Hvad er ændret lokalt siden sidste synk? */
   pending(db) {
     const now = toRecords(db); const seen = new Set(); const changed = [];
@@ -235,16 +238,23 @@ export class SyncEngine {
             return;
           }
           const r = { ...cur, ver: s0.ver };
+          if (x.denied) { // databasen afviste skrivningen (fx genskabelse på en rute, der ikke længere er medarbejderens): intet tabes uset
+            const sv = x.server;
+            this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: 'server', note: 'afvist af databasen – den lokale version er gemt i loggen', local: r.deleted ? null : r.data, server: sv && !sv.deleted ? sv.data : null }, db);
+            if (sv) { applyRecords(db, [sv]); this.s.ver[k] = sv.updated_at; if (sv.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = rhash(sv.data, sv.emps ?? null); }
+            else { applyRecords(db, [{ kind: r.kind, id: r.id, deleted: true }]); delete this.s.hashes[k]; delete this.s.ver[k]; }
+            return;
+          }
           if (!x.server) {
             if (this.role === 'admin') { delete this.s.ver[k]; retry.push({ ...r, ver: null }); return; } // rækken findes ikke → indsæt
             // medarbejder: posten ses ikke længere (adgang ændret af admin). Ændringen kasseres ikke uset: den gemmes fuldt i
             // konfliktloggen (appen lægger den i auditloggen, som admin ser), og posten fjernes fra enheden.
-            this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: 'server', note: 'adgangen er ændret – den usynkede ændring er gemt i loggen', local: r.deleted ? null : r.data, server: null });
+            this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: 'server', note: 'adgangen er ændret – den usynkede ændring er gemt i loggen', local: r.deleted ? null : r.data, server: null }, db);
             applyRecords(db, [{ kind: r.kind, id: r.id, deleted: true }]); delete this.s.hashes[k]; delete this.s.ver[k]; return;
           }
           const sv = x.server;
           if (!sv.deleted && LIST_KINDS.has(r.kind) && String(sv.data?.id) !== r.id) { // serverrækken er inkonsistent → isolér, skriv lokal version
-            this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: 'local', note: `rækken på serveren har et andet id i data (${String(sv.data?.id)}) – erstattet`, local: r.deleted ? null : r.data, server: sv.data });
+            this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: 'local', note: `rækken på serveren har et andet id i data (${String(sv.data?.id)}) – erstattet`, local: r.deleted ? null : r.data, server: sv.data }, db);
             retry.push({ ...r, ver: sv.updated_at }); return; }
           // adgangen styres af admin: en medarbejder skriver altid med serverens aktuelle adgangsliste (aldrig en forældet lokal)
           const emps = this.role === 'admin' ? r.emps ?? null : sv.emps ?? null;
@@ -255,11 +265,11 @@ export class SyncEngine {
           const base = this.s.hashes[k]?.split('|')[0];
           if (base && !sv.deleted && hash(sv.data) === base) { retry.push({ ...r, emps, _h: r.deleted ? r._h : rhash(r.data, emps), ver: sv.updated_at }); return; }
           const m = resolveConflict(r, sv);
-          this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: m.take, note: m.note, local: r.deleted ? null : r.data, server: sv.deleted ? null : sv.data });
+          this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: m.take, note: m.note, local: r.deleted ? null : r.data, server: sv.deleted ? null : sv.data }, db);
           if (m.take === 'server') {
             const had = this.role === 'admin' && r.kind === 'visit' && r.deleted; applyRecords(db, [sv]); this.s.ver[k] = sv.updated_at;
             if (sv.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = rhash(sv.data, sv.emps ?? null);
-            if (had && !sv.deleted) { const g = dropReplacedOccurrence(db, sv.data); if (g) { if (g.removed) { this._dropped = true; nowMap = null; } this.logConflict({ at: new Date().toISOString(), kind: 'visit', id: g.removed || r.id, take: 'server', note: g.note }); } }
+            if (had && !sv.deleted) { const g = dropReplacedOccurrence(db, sv.data); if (g) { if (g.removed) { this._dropped = true; nowMap = null; } this.logConflict({ at: new Date().toISOString(), kind: 'visit', id: g.removed || r.id, take: 'server', note: g.note }, db); } }
             return;
           }
           applyRecords(db, [{ kind: r.kind, id: r.id, data: m.data, deleted: m.deleted }]);
@@ -300,8 +310,8 @@ export class SyncEngine {
     const good = bad.length ? incoming.filter((r) => !bad.includes(r)) : incoming;
     const back = this.role !== 'admin' ? [] : good.filter((r) => r.kind === 'visit' && !r.deleted && isFinal(r.data) && !local.has(key(r)) && this.s.ver[key(r)]);
     applyRecords(db, good, bad);
-    for (const r of bad) this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: 'local', note: `rækken på serveren har et andet id i data (${String(r.data?.id)}) – ikke anvendt`, local: null, server: r.data });
-    for (const r of back) { const g = dropReplacedOccurrence(db, r.data); if (!g) continue; if (g.removed) this._dropped = true; this.logConflict({ at: new Date().toISOString(), kind: 'visit', id: g.removed || r.id, take: 'server', note: g.note }); }
+    for (const r of bad) this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: 'local', note: `rækken på serveren har et andet id i data (${String(r.data?.id)}) – ikke anvendt`, local: null, server: r.data }, db);
+    for (const r of back) { const g = dropReplacedOccurrence(db, r.data); if (!g) continue; if (g.removed) this._dropped = true; this.logConflict({ at: new Date().toISOString(), kind: 'visit', id: g.removed || r.id, take: 'server', note: g.note }, db); }
     // isolerede rækker noteres ikke som kendt (næste lokale skrivning konflikter og erstatter dem) – heller ikke, når hentningen
     // ikke regnede dem som "nye" (fx samme data som lokalt, bortset fra id)
     const badK = new Set([...bad, ...rows.filter((r) => !r.deleted && LIST_KINDS.has(r.kind) && String(r.data?.id) !== r.id)].map(key));
@@ -342,13 +352,16 @@ export class MemoryBackend {
     const as = (x) => ({ emps: x.emps ?? null, deleted: !!x.deleted, data: x.data ?? null });
     if (this.role !== 'admin' && r.data && (r.kind === 'visit' || 'id' in r.data) && String(r.data.id) !== r.id) return null; // identitet
     if (this.role === 'admin' || r.kind !== 'visit') return old ? { ...as(r), emps: this.role === 'admin' ? r.emps ?? null : old.emps ?? null } : as(r);
-    const okNew = (d) => { const route = this.store.rows[orgId + '|route/' + d?.routeId]; const cust = this.store.rows[orgId + '|customer/' + d?.customerId];
+    const rowOf = (kind, id) => this.store.rows[orgId + '|' + kind + '/' + id];
+    const linked = (d) => { const ag = d?.agreementId ? rowOf('agreement', d.agreementId) : null; const ad = d?.addressId ? rowOf('address', d.addressId) : null;
+      return (!d?.agreementId || (ag && !ag.deleted && ag.data?.customerId === d.customerId)) && (!d?.addressId || (ad && !ad.deleted && ad.data?.customerId === d.customerId)); };
+    const okNew = (d) => { if (!linked(d)) return false; const route = this.store.rows[orgId + '|route/' + d?.routeId]; const cust = this.store.rows[orgId + '|customer/' + d?.customerId];
       return !!route && !route.deleted && route.data?.employeeId === this.emp && !!cust && !cust.deleted && (cust.emps == null || cust.emps.includes(this.emp))
         && (d?.completion?.by == null || d.completion.by === this.emp); };
     if (!old) return okNew(r.data) && visitRank(r.data) > 0 ? as(r) : null; // medarbejder planlægger ikke
     const keep = as(old);
     if (r.deleted) return keep; // medarbejder sletter ikke besøg
-    if (old.deleted || !old.data) return okNew(r.data) && visitRank(r.data) > 0 ? { ...as(r), emps: old.emps ?? null } : keep; // genskabt med registrering
+    if (old.deleted || !old.data) return okNew(r.data) && visitRank(r.data) > 0 ? { ...as(r), emps: old.emps ?? null } : null; // genskabt med registrering – ellers afvist
     const data = { ...r.data }; const put = (k) => { if (k in old.data) data[k] = old.data[k]; else delete data[k]; };
     VISIT_LOCKED.forEach(put);
     if (!(visitRank(r.data) > visitRank(old.data) && (canon(r.data.completion ?? null) === canon(old.data.completion ?? null) || r.data.completion?.by === this.emp))) VISIT_REG.forEach(put);
@@ -373,6 +386,7 @@ export class MemoryBackend {
       if (old ? r.ver !== old.updated_at : r.ver) { out.push({ ok: false, server: old ? JSON.parse(JSON.stringify(old)) : null }); continue; }
       const g = this.guard(orgId, r, old); // som records_guard i databasen
       if (this.role !== 'admin' && !old && !g) { out.push({ ok: false, server: null }); continue; } // 42501 ved indsættelse → som usynlig
+      if (this.role !== 'admin' && old && !g) { out.push({ ok: false, server: JSON.parse(JSON.stringify(old)), denied: true }); continue; } // 42501 ved opdatering
       if (this.role !== 'admin' && (!g || !EMPLOYEE_KINDS.has(r.kind) || !(g.emps || []).includes(this.emp))) throw new Error('new row violates row-level security policy');
       const t = new Date(Date.UTC(2026, 0, 1) + ++this.store.clock * 1000).toISOString();
       const { ver, ...row } = r; this.store.rows[k] = { ...JSON.parse(JSON.stringify(row)), ...g, data: jsonb(g.data), org_id: orgId, updated_at: t };
