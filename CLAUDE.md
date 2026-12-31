@@ -17,7 +17,13 @@
 
 ## Merge
 - Claude merger kun med en almindelig PR-merge, når **alle** påkrævede checks (`gate/test`, `gate/policy`, `gate/codex-review`) er grønne på PR'ens aktuelle head-commit. Alt andet – manglende, afbrudt, rødt eller ubekræftet resultat – er blokering.
-- **Indtil gaten er verificeret** (docs/merge-gate.md, trin 2), er der ingen automatisk merge. Kun manuel release efter Jims udtrykkelige OK pr. PR.
+- **Indtil gaten er verificeret** (docs/merge-gate.md, trin 2), gælder dette i stedet for punktet ovenfor: ingen automatisk merge (heller ikke GitHubs auto-merge). Claude må selv lave en almindelig PR-merge (Jims stående OK, 31/12-2026), når **alle** fire betingelser er opfyldt på PR'ens aktuelle head-SHA:
+  1. ChatGPT har skrevet "teknisk vurdering klar" for præcis den SHA, og der er ingen åbne P0/P1.
+  2. `test` (node + PostgreSQL/RLS) er grøn på den SHA.
+  3. PR'en rører ingen høj-risiko-områder (listen nedenfor, inkl. filerne i `PROTECTED` i `.github/scripts/gate.mjs`) og har ikke label `needs-jim`.
+  4. Der er ingen ubesvarede `[JIM]`-spørgsmål i tråden.
+
+  Claude skriver i PR'en før merge, at 1–4 er opfyldt. Alt andet kræver Jims udtrykkelige OK pr. PR. Det er en procesregel, ikke en sikkerhedsmekanisme: alle skriver fra Jims konto, så intet håndhæver den teknisk. Den håndhævede gate (model A) etableres senere.
 - Høj-risiko-ændringer får label `needs-jim` og merges kun, når Jim har godkendt den aktuelle commit med sit eget GitHub-review ("Approve"), selv når alt er grønt. At fjerne `needs-jim` igen ophæver ikke kravet, og ændringen må ikke flyttes til en ny PR for at slippe for labelen. Høj risiko er:
   - databaseskema/migrationer (`vindue/supabase/`),
   - kundedata,

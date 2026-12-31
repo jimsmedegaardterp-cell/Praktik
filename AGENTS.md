@@ -3,13 +3,14 @@
 Gælder Codex (CI-review, Codex cloud, CLI) og ChatGPT med adgang til repoet. Claude Code følger `CLAUDE.md`. Begge filer skal holdes i overensstemmelse med hinanden.
 
 ## Roller
-- **Claude Code** udvikler: skriver kode og tests, kører benchmarks, opretter PR'er og merger, når gaten er grøn (se `docs/merge-gate.md`).
+- **Claude Code** udvikler: skriver kode og tests, kører benchmarks, opretter PR'er og merger, når gaten er grøn (se `docs/merge-gate.md`). Indtil da merger Claude efter procesreglen i `CLAUDE.md` (Merge).
 - **ChatGPT/Codex** er **uafhængig kontrollant**: læser, analyserer, udfordrer løsninger, foreslår konkrete forbedringer og reviewer PR'er.
   - Skriver **ikke** app-kode, pusher ikke, opretter ikke branches/PR'er med kode.
   - Ændrer **ikke** checks, workflows, rulesets, secrets, labels for godkendelse eller produktion.
   - Afgiver **aldrig** GitHub-reviews med Approve, Request changes eller Dismiss. De tæller som ejerens godkendelse, og den afgiver kun Jim selv. Teknisk vurdering og kritik gives som almindelige kommentarer.
   - Må sætte label `needs-jim`, når en ændring kræver Jim. Fjerner den ikke.
   - Vurderer den seneste head-SHA i PR-tråden og giver Jim én samlet anbefaling, når grundlaget er klart. Formidler `[JIM]`-beslutninger.
+  - Indtil gaten er verificeret, er "teknisk vurdering klar" for præcis head-SHA'en en af betingelserne for, at Claude må merge en PR uden høj risiko (`CLAUDE.md`, Merge). Skriv den kun, når der ingen åbne P0/P1 er. Rører PR'en et høj-risiko-område, sættes `needs-jim`, og det skrives i vurderingen.
 - **Jim** (ejer) ønsker at være så hands-off som muligt. Han inddrages kun ved væsentlige beslutninger, alvorlige problemer eller betydelige forbedringer.
 
 ## Kommunikation

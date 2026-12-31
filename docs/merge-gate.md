@@ -80,7 +80,7 @@ Claude Code bruger i dag Jims GitHub-forbindelse og har derfor **Jims admin-rett
 - **Model A (krav for automatisk merge, anbefalet af både Claude og ChatGPT):** rulesettet `main-gate.json` med code owner review og "dismiss stale", men **ikke** "last push approval", som ville kræve et menneskeligt review på alle PR'er. Antal krævede reviews er 0, så rutine-PR'er kan merges uden Jim (verificeres i test A). Claude kan ikke ændre regler eller secrets og kan ikke godkende som Jim.
   - Usikkerhed: claude.ai skal kunne forbindes til en anden GitHub-konto. Det tjekkes ved skiftet.
   - ChatGPT skriver fortsat fra Jims konto, men afgiver **aldrig** reviews (`AGENTS.md`). Ejerens review afgives kun af Jim selv. Teknisk kan GitHub ikke skelne, så det er en procesregel og en dokumenteret restrisiko, indtil ChatGPT får sin egen identitet. Ejerhandlingen er Jims GitHub-review på præcis den head-SHA. En besked i en chat (med Claude eller ChatGPT) erstatter det ikke. Den delte konto er en **ikke-håndhævet identitetsrestrisiko**: hverken GitHub eller testene kan skelne Jim fra ChatGPT. Automatisk merge aktiveres derfor ikke alene på baggrund af denne PR. Om restrisikoen accepteres eller kræver separat identitet først, er Jims beslutning ved aktiveringen (afsnit 7).
-- **Uden model A** er der ingen automatisk merge: alt merges manuelt efter Jims OK som i dag. Gaten kan stadig køre som rådgivning.
+- **Uden model A** er der ingen automatisk merge. Der merges manuelt efter procesreglen i `CLAUDE.md` (Merge): Claude merger PR'er uden høj risiko, når ChatGPT har skrevet "teknisk vurdering klar" for head-SHA'en og `test` er grøn. Alt andet merges efter Jims OK. Gaten kan stadig køre som rådgivning.
 
 ## 4. Codex: abonnement før betalt API
 Jim ønsker, at eksisterende abonnement undersøges først.
@@ -132,7 +132,7 @@ Nøgler må aldrig sendes i chatten. Intet købes, og ingen rettigheder ændres 
 7. **Regler (Jim selv):** Settings → Rules → Rulesets → Import → `main-gate.json` med App ID indsat. Med model A har udvikleren kun Write-rettighed og kan hverken oprette eller ændre regler, miljøer eller nøgler. Det skal udvikleren heller ikke. Claude forbereder filen, opretter labelen `needs-jim` og kører verifikationen i afsnit 7 bagefter. **Skriv OK og App ID til Claude**, når det er gjort.
 
 ## 7. Verifikation (trin 2 i #103)
-Claude kører dette efter opsætningen og rapporterer i #103. Indtil alle punkter er bestået, merges der kun manuelt med Jims OK. Ingen af testene ændrer `main`.
+Claude kører dette efter opsætningen og rapporterer i #103. Indtil alle punkter er bestået, merges der kun manuelt efter procesreglen i `CLAUDE.md` (Merge). Ingen af testene ændrer `main`.
 - **A.** Ufarlig PR uden menneskelige reviews: de tre statusser bliver grønne fra gate-appen på head-SHA, og PR'en kan merges med code owner-reglen slået til.
 - **B.** Syntetisk P1-fejl, fx en test der ændres til `assert.ok(true)`: `gate/codex-review` bliver rød, og merge via API afvises. PR'en lukkes uden merge.
 - **C.** Ny commit efter grønt: den nye SHA står uden grøn `gate/codex-review` og `gate/test`, indtil nye kørsler er færdige.
