@@ -16,8 +16,9 @@ import { SUPABASE } from './config.js';
 import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
+import { restoreBackup } from './restore.js';
 
-export const VERSION = '2026-12-31 #142';
+export const VERSION = '2026-12-31 #143';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -2107,7 +2108,9 @@ function admin() {
   $view.querySelectorAll('[data-rf]').forEach((el) => (el.onchange = () => { const r = route(el.dataset.r); const f = el.dataset.rf; r[f] = f === 'intervalWeeks' ? Math.max(1, +el.value || 1) : el.value; if (f === 'anchorDate') delete r.anchorUnknown; S.audit(db, ui.user.id, 'route.edit', r.id, { [f]: r[f] }); render(); }));
   $view.querySelectorAll('[data-rfree]').forEach((el) => (el.onchange = () => { const r = route(el.dataset.rfree); r.free = el.checked; if (ui.opt) el.checked ? ui.opt.ign.add(r.id) : ui.opt.ign.delete(r.id); S.audit(db, ui.user.id, 'route.free', r.id, { free: r.free }); save(); render(); toast(el.checked ? `${r.name}: fri rute – påvirkes ikke af andet` : `${r.name}: almindelig rute`); }));
   $view.querySelectorAll('[data-tpl]').forEach((t) => (t.onchange = () => { db.templates[t.dataset.tpl] = t.value; save(); toast('Skabelon gemt'); }));
-  document.getElementById('restore').onchange = async (e) => { const f = e.target.files[0]; if (!f) return; try { const d = JSON.parse(await f.text()); if (!Array.isArray(d.customers) || !Array.isArray(d.visits)) throw new Error('Ugyldig backup'); if (!confirm(`Gendan ${d.customers.length} kunder? Nuværende data overskrives.`)) return; db = d; await save(); location.reload(); } catch (err) { toast(err.message); } };
+  document.getElementById('restore').onchange = async (e) => { const f = e.target.files[0]; if (!f) return; try { const d = JSON.parse(await f.text()); if (!Array.isArray(d.customers) || !Array.isArray(d.visits)) throw new Error('Ugyldig backup'); const r = restoreBackup(db, d); const k = r.kept; const keep = [k.visits && `${k.visits} registrerede besøg`, k.invoices && `${k.invoices} fakturaer`, k.deleted && `${k.deleted} slettede kunder (forbliver slettet)`].filter(Boolean);
+    if (!confirm(`Gendan ${d.customers.length} kunder${d.settings?.lastBackupAt ? ' fra ' + fmtTs(d.settings.lastBackupAt) : ''}?${syncer ? ' Det gælder alle enheder.' : ''}\n\nPlan, kunder, aftaler og priser går tilbage til backuppen.${keep.length ? `\n\nBeholdes, fordi det er sket siden: ${keep.join(', ')}.` : ''}`)) return;
+    db = r.db; S.audit(db, ui.user.id, 'backup.restore', '-', { from: d.settings?.lastBackupAt || null, ...k }); await save(); location.reload(); } catch (err) { toast(err.message); } };
 }
 
 /* ---------------- Dialog-hjælper ---------------- */
