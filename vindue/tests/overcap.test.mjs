@@ -36,3 +36,19 @@ test('samme mål som kapacitetskontrollen: kørsel og stoptid tæller med', () =
   assert.deepEqual(S.overCapDays(db, ['2027-03-09'], 540, { ...M, stopMin: 3 }), [{ d: '2027-03-09', total: Math.round(t), over: Math.round(t) - 540 }]);
   assert.deepEqual(S.overCapDays(db, ['2027-03-09'], 540, M).length, 1);
 });
+
+test('permanent flytning advarer også for de senere besøg, den flytter; "kun denne gang" ændrer kun den ene dag (ChatGPT P2 #115)', () => {
+  const run = (mode) => { const db = S.emptyDb(); db.customers.push({ id: 'c', name: 'K' }); db.addresses.push({ id: 'a', customerId: 'c', street: 'Vej', ...PT });
+    db.agreements.push({ id: 'g', customerId: 'c', addressId: 'a', routeId: null, service: 'V', price: 200, intervalWeeks: 4, durationMin: 60, anchorDate: '2027-03-09', seasonMonths: [], active: true });
+    S.planAhead(db, '2027-06-30', '2027-03-01');
+    for (let i = 0; i < 5; i++) { db.customers.push({ id: 'o' + i, name: 'O' }); db.addresses.push({ id: 'b' + i, customerId: 'o' + i, street: 'Vej', ...PT });
+      db.visits.push({ id: 'x' + i, customerId: 'o' + i, addressId: 'b' + i, routeId: null, plannedDate: '2027-04-07', rhythmDate: '2027-04-07', status: 'planlagt', durationMin: 100, history: [], price: 0, manual: true }); }
+    const v = db.visits.find((x) => x.agreementId === 'g' && x.plannedDate === '2027-03-09');
+    const sn = S.dateSnap(db); S.moveVisit(db, admin, v.id, '2027-03-10', mode); const ds = S.changedDates(db, sn);
+    return { ds, ow: S.overCapDays(db, ds, 540, M), load: S.dayTotals(db, '2027-04-07', '2027-04-07', M)['2027-04-07'].total };
+  };
+  const shift = run('shift'), keep = run('keep');
+  assert.ok(shift.ds.includes('2027-03-10') && shift.ds.includes('2027-04-07') && shift.ds.length > 2, 'de faktisk ændrede måldatoer: ' + shift.ds);
+  assert.deepEqual(shift.ow, [{ d: '2027-04-07', total: 560, over: 20 }], '6/4 → 7/4 giver 560 – advarsel');
+  assert.deepEqual(keep.ds, ['2027-03-10']); assert.deepEqual(keep.ow, []); assert.equal(keep.load, 500, 'kun denne gang: 7/4 forbliver 500');
+});
