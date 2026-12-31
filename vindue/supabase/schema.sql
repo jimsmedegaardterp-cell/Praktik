@@ -64,6 +64,81 @@ end $$;
 drop trigger if exists records_touch on public.records;
 create trigger records_touch before insert or update on public.records for each row execute function public.records_touch();
 
+-- Medarbejderes skrivninger begrænses i databasen (en medarbejder registrerer besøg; kun admin planlægger og styrer adgang):
+--  * adgangslisten (emps) og nøglen ændres kun af admin – en medarbejders ændring af emps ignoreres, nøgleændring afvises;
+--  * besøg: planlægning/identitet (rute, kunde, adresse, aftale, dato, rytme, manuel, varighed) beholdes fra serveren, så en medarbejder
+--    ikke indirekte kan ændre det, admins enhed beregner adgang ud fra; registrering (status, færdigmelding, fordeling, pris, ydelse,
+--    tillæg) kun til en højere rang (udført > forgæves > aflyst > udsat > planlagt – samme regel som appens fletning) og kun i eget
+--    navn – ellers beholdes serverens; medarbejderen sletter ikke besøg;
+--  * nyt eller genskabt besøg fra en medarbejder: kun registreret (ikke planlagt), på egen rute, for en kunde medarbejderen allerede
+--    ser, med aftale og adresse, der hører til kunden, og ikke i en andens navn – ellers afvist (42501, appen journaliserer);
+--  * identitet: postens id i data skal være rækkens id (krævet for besøg).
+-- Fordeling til en kollega (split) ved registrering er tilladt delegation; admins enhed giver kollegaen adgang ved næste synk.
+-- RÆKKEFØLGE: app-version #122 eller nyere skal køre på ALLE enheder, før denne del køres. Den nye app virker også uden den;
+-- en ældre medarbejder-app sender planlagte besøg fra planAhead, som her afvises (42501) og får dens synk til at fejle.
+create or replace function public.visit_rank(d jsonb) returns int language sql immutable as $$
+  select case d ->> 'status' when 'udfoert' then 4 when 'delvis' then 4 when 'forgaeves' then 3 when 'aflyst' then 2 when 'udsat' then 1 else 0 end $$;
+create or replace function public.records_guard() returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  me text; k text; ok_new boolean;
+  locked text[] := array['routeId', 'customerId', 'addressId', 'agreementId', 'plannedDate', 'rhythmDate', 'manual', 'durationMin'];
+  reg text[] := array['status', 'completion', 'split', 'price', 'service', 'extras'];
+begin
+  -- admin, og databasens egen kontekst uden login (SQL Editor/vedligehold; anon har ingen adgang til tabellen), begrænses ikke
+  if auth.uid() is null or public.is_admin(new.org_id) then return new; end if;
+  me := public.my_employee(new.org_id);
+  if tg_op = 'UPDATE' then
+    if new.org_id is distinct from old.org_id or new.kind is distinct from old.kind or new.id is distinct from old.id then
+      raise exception 'Kun admin kan flytte en post' using errcode = '42501';
+    end if;
+    new.emps := old.emps;
+  elsif exists (select 1 from public.records x where x.org_id = new.org_id and x.kind = new.kind and x.id = new.id) then
+    return new; -- findes allerede: databasen svarer 23505 (appen henter rækken og fletter)
+  end if;
+  -- identitet: postens id i data er altid rækkens id (ellers forveksles/dubleres poster hos admin); for besøg skal det være der
+  if new.data is not null and (new.data ? 'id' or new.kind = 'visit') and (new.data ->> 'id') is distinct from new.id then
+    raise exception 'Postens id stemmer ikke med rækken' using errcode = '42501';
+  end if;
+  if new.kind <> 'visit' then return new; end if;
+  -- nyt/genskabt besøg: kun på egen rute, for en kunde medarbejderen ser, og ikke i en andens navn
+  ok_new := exists (select 1 from public.records r where r.org_id = new.org_id and r.kind = 'route' and r.id = new.data ->> 'routeId'
+                    and not r.deleted and r.data ->> 'employeeId' = me)
+        and exists (select 1 from public.records c where c.org_id = new.org_id and c.kind = 'customer' and c.id = new.data ->> 'customerId'
+                    and not c.deleted and (c.emps is null or me = any(c.emps)))
+        and coalesce(new.data -> 'completion' ->> 'by', me) = me
+        -- sammenhæng: aftale og adresse hører til besøgets kunde
+        and (new.data ->> 'agreementId' is null or exists (select 1 from public.records a where a.org_id = new.org_id and a.kind = 'agreement'
+                    and a.id = new.data ->> 'agreementId' and not a.deleted and a.data ->> 'customerId' = new.data ->> 'customerId'))
+        and (new.data ->> 'addressId' is null or exists (select 1 from public.records d where d.org_id = new.org_id and d.kind = 'address'
+                    and d.id = new.data ->> 'addressId' and not d.deleted and d.data ->> 'customerId' = new.data ->> 'customerId'));
+  if tg_op = 'INSERT' then
+    if not (ok_new and public.visit_rank(new.data) > 0) then -- medarbejder planlægger ikke: kun registrerede besøg kan oprettes
+      raise exception 'Medarbejder kan kun oprette registrerede besøg på egen rute for egne kunder' using errcode = '42501';
+    end if;
+    return new;
+  end if;
+  if new.deleted then new.deleted := old.deleted; new.data := old.data; return new; end if; -- medarbejder sletter ikke besøg
+  if old.deleted or old.data is null then -- genskabt (registrering slår sletning)
+    if not (ok_new and public.visit_rank(new.data) > 0) then -- afvis synligt (appen journaliserer den lokale version), ikke stille
+      raise exception 'Besøget kan ikke genskabes af medarbejder (rute/kunde/aftale)' using errcode = '42501';
+    end if;
+    return new;
+  end if;
+  foreach k in array locked loop -- planlægning/identitet: kun admin
+    new.data := case when old.data ? k then jsonb_set(new.data, array[k], old.data -> k) else new.data - k end;
+  end loop;
+  -- registrering: kun til en højere rang (udført > forgæves > aflyst > udsat > planlagt) og kun i eget navn
+  if not (public.visit_rank(new.data) > public.visit_rank(old.data)
+          and ((new.data -> 'completion') is not distinct from (old.data -> 'completion') or new.data -> 'completion' ->> 'by' = me)) then
+    foreach k in array reg loop
+      new.data := case when old.data ? k then jsonb_set(new.data, array[k], old.data -> k) else new.data - k end;
+    end loop;
+  end if;
+  return new;
+end $$;
+drop trigger if exists records_guard on public.records;
+create trigger records_guard before insert or update on public.records for each row execute function public.records_guard();
+
 -- To-trinslogin: har brugeren en godkendt enhed (TOTP), kræves at koden er indtastet i denne session (aal2)
 create or replace function public.mfa_ok() returns boolean language sql stable security definer set search_path = public as $$
   select coalesce(auth.jwt() ->> 'aal', 'aal1') = 'aal2'

@@ -16,6 +16,11 @@ export function audit(db, by, action, ref, detail = {}) {
   if (db.audit.length > 2000) db.audit.length = 2000;
 }
 
+/** Synk-konflikt i auditloggen med begge versioner fuldt (holdbar sammen med db; synkes til serveren). */
+export function auditSyncConflict(db, by, c) {
+  audit(db, by || '-', 'sync.conflict', `${c.kind}/${c.id}`, { take: c.take, note: c.note, local: c.local ?? null, server: c.server ?? null });
+}
+
 /* --------- Rolle-tjek (i produktion: på serveren for hver handling) --------- */
 export function can(user, action) {
   const admin = ['customer.edit', 'agreement.edit', 'invoice.approve', 'invoice.book', 'sms.send', 'visit.correct', 'visit.move', 'audit.view', 'economy.view', 'route.edit'];
