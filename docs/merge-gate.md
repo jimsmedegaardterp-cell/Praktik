@@ -46,9 +46,9 @@ GitHub vurderer påkrævede checks på commit-SHA'en, så to PR'er med samme hea
   - Historikken læses fra commit-statusserne, som ikke kan slettes, og kun statusser fra gate-appen tæller.
   - Kørsler for samme SHA står i kø og afbrydes aldrig. Et blokerende fund er derfor skrevet, før næste kørsel læser historikken.
   - Fejl og timeout er ikke klæbende.
-- **Rest-risiko (accepteret):**
+- **Rest-risiko (foreslået, endnu ikke besluttet af Jim – afgøres ved aktiveringen, afsnit 7):**
   - En ny commit giver et nyt review. En kosmetisk commit uden reel rettelse kan i princippet slippe igennem. Alle blokerende fund står i PR-tråden, hvor ChatGPT ser dem og kan sætte `needs-jim`. Grænsen på 3 runder er en procesregel.
-  - `needs-jim` følger PR'en, ikke indholdet. Lukker en udvikler PR'en og genopretter ændringen i en ny commit i en ny PR, skal labelen sættes igen. Det kan kun ske bevidst og ses i historikken. **Reel håndhævelse af høj risiko ligger i de beskyttede filer** (GitHubs code owner-regel), som gælder enhver PR.
+  - `needs-jim` er en procesregel, ikke en teknisk garanti uden for de beskyttede filer. Labelen følger PR'en, ikke indholdet. Lukker en udvikler PR'en og genopretter ændringen i en ny commit i en ny PR, skal labelen sættes igen. Det kan kun ske bevidst og ses i historikken. **Reel håndhævelse af høj risiko ligger i de beskyttede filer** (GitHubs code owner-regel), som gælder enhver PR.
   - Skal fakturalogikken også håndhæves teknisk, er den enkleste vej at flytte den fra `services.js` til en egen beskyttet fil (fx `billing.js`). Så kræver GitHub selv Jims review. Det er en senere, separat ændring.
   - Fra Jims tilbagekaldelse til policy-kørslen er færdig, går der sekunder til minutter. For beskyttede filer håndhæver GitHub straks.
 
@@ -79,7 +79,7 @@ Claude Code bruger i dag Jims GitHub-forbindelse og har derfor **Jims admin-rett
 
 - **Model A (krav for automatisk merge, anbefalet af både Claude og ChatGPT):** rulesettet `main-gate.json` med code owner review og "dismiss stale", men **ikke** "last push approval", som ville kræve et menneskeligt review på alle PR'er. Antal krævede reviews er 0, så rutine-PR'er kan merges uden Jim (verificeres i test A). Claude kan ikke ændre regler eller secrets og kan ikke godkende som Jim.
   - Usikkerhed: claude.ai skal kunne forbindes til en anden GitHub-konto. Det tjekkes ved skiftet.
-  - ChatGPT skriver fortsat fra Jims konto, men afgiver **aldrig** reviews (`AGENTS.md`). Ejerens review afgives kun af Jim selv. Teknisk kan GitHub ikke skelne, så det er en procesregel og en dokumenteret restrisiko, indtil ChatGPT får sin egen identitet. Claude behandler derfor heller ikke et Approve fra Jims konto som en beslutning i sig selv. Jims beslutning i chatten med Claude er det, der tæller.
+  - ChatGPT skriver fortsat fra Jims konto, men afgiver **aldrig** reviews (`AGENTS.md`). Ejerens review afgives kun af Jim selv. Teknisk kan GitHub ikke skelne, så det er en procesregel og en dokumenteret restrisiko, indtil ChatGPT får sin egen identitet. Ejerhandlingen er Jims GitHub-review på præcis den head-SHA. En besked i en chat (med Claude eller ChatGPT) erstatter det ikke. Den delte konto er en **ikke-håndhævet identitetsrestrisiko**: hverken GitHub eller testene kan skelne Jim fra ChatGPT. Automatisk merge aktiveres derfor ikke alene på baggrund af denne PR. Om restrisikoen accepteres eller kræver separat identitet først, er Jims beslutning ved aktiveringen (afsnit 7).
 - **Uden model A** er der ingen automatisk merge: alt merges manuelt efter Jims OK som i dag. Gaten kan stadig køre som rådgivning.
 
 ## 4. Codex: abonnement før betalt API
