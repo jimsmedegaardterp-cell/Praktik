@@ -78,6 +78,10 @@ export function rhythmFor(p, extraClosed = []) {
   return p;
 }
 
+/** Første rytmedag, der kører på eller efter en kalenderdato. Efter lukkede dage kører båndet bagud: fx kører mandag 15/3 det, der i
+ *  rytmen ligger 8/3. En beregning "fra 15/3" skal derfor begynde på rytmedagen 8/3, ellers springes dagene efter 15/3 over. */
+export function rhythmStart(iso, extraClosed = []) { return !SHIFT_FROM || iso < SHIFT_FROM ? iso : rhythmFor(nextWorkday(iso, extraClosed), extraClosed); }
+
 /* ---------------- Besøgsplan ----------------
  * En aftale har en grundrytme: anchorDate + k * intervalWeeks.
  * Besøget får et deterministisk id `${agreementId}#${k}` → samme besøg kan aldrig dannes to gange.

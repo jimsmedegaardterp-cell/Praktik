@@ -52,7 +52,7 @@ function occN(a, anchor, n, end, slack, wrap = (p) => p) {
  * Returnerer { pts, dates, items, fixed, routes, opts }.
  */
 export function buildProblem(db, opts = {}) {
-  const o = { ...DEFAULTS, ...opts }; const free = o.mode === 'free'; const start = o.start; const H = Math.max(28, Math.round(o.horizonDays / 28) * 28); const end = D.addDays(start, H - 1); const closed = db.closedDays || [];
+  const o = { ...DEFAULTS, ...opts }; const free = o.mode === 'free'; const closed = db.closedDays || [];
   // Lukkedage (#109): motoren regner i "rytmerum" (hverdage). Med transportbåndet (appens standard) kører den k-te hverdag på den
   // k-te åbne dag – samme besøg pr. dag, kun datoen rykker – så alt, der dannes ud fra rytmen, ligger rigtigt. Et LÅST besøg – ekstra
   // enkeltbesøg (D.manualVisit) eller flyttet i hånden "kun denne gang" (D.handMoved) – har derimod en faktisk dato, som er Jims valg;
@@ -61,6 +61,8 @@ export function buildProblem(db, opts = {}) {
   // Uden båndet ignoreres lukkedage bevidst (en engangsferie må ikke flytte kunder permanent). shiftFrom i opts holder
   // beregnings-workeren i takt med appen.
   if ('shiftFrom' in o) D.setHolidayShift(o.shiftFrom);
+  // o.start = den valgte kalenderdato; start = motorens første dag i rytmerum (tidligere end o.start, når båndet er bagud efter lukkede dage)
+  const start = D.rhythmStart(o.start, closed); const H = Math.max(28, Math.round(o.horizonDays / 28) * 28); const end = D.addDays(start, H - 1);
   const conv = !!D.holidayShiftFrom(); const invMemo = new Map();
   const inv = (p) => { if (!conv) return p; let r = invMemo.get(p); if (r === undefined) { r = D.rhythmFor(p, closed); invMemo.set(p, r); } return r; }; // faktisk dato → motorens hverdag
   // ring: efter slutningen → starten (H er hele uger, så ugedagen bevares). Fri tilstand: lineær (som den rigtige kalender) – besøg efter
@@ -83,12 +85,12 @@ export function buildProblem(db, opts = {}) {
   const routes = db.routes.filter((r) => r.intervalWeeks && (visDays.has(r.id) || (r.anchorDate && !r.anchorUnknown)));
   const runsOn = (r, d) => (visDays.has(r.id) ? visDays.get(r.id).has(d) : D.routeRuns(r, d));
   const nextRun = (r, from) => (visDays.has(r.id) ? [...visDays.get(r.id)].filter((d) => d >= from).sort()[0] || null : D.nextRouteDate(r, from));
-  const firstPlanned = (a) => db.visits.filter((x) => x.agreementId === a.id && x.status === 'planlagt' && !x.manual && x.plannedDate >= start).sort((x, y) => (x.plannedDate < y.plannedDate ? -1 : 1))[0];
+  const firstPlanned = (a) => db.visits.filter((x) => x.agreementId === a.id && x.status === 'planlagt' && !x.manual && x.plannedDate >= o.start).sort((x, y) => (x.plannedDate < y.plannedDate ? -1 : 1))[0];
   const routeById = new Map(routes.map((r) => [r.id, r]));
   // flytbare: aktive faste aftaler på en ikke-udelukket rute, med koordinater
   const groups = new Map(); const skipped = [];
   // en aftale med et kommende besøg, der er flyttet i hånden, flyttes ikke: Gennemfør genskaber hele serien og ville slette Jims valg
-  const pinnedAg = new Set(db.visits.filter((v) => (v.status === 'planlagt' || v.status === 'udsat') && v.plannedDate >= start && !v.manual && D.handMoved(v)).map((v) => v.agreementId));
+  const pinnedAg = new Set(db.visits.filter((v) => (v.status === 'planlagt' || v.status === 'udsat') && v.plannedDate >= o.start && !v.manual && D.handMoved(v)).map((v) => v.agreementId));
   for (const a of db.agreements) {
     const why = !a.active ? 'aftalen er ikke aktiv' : !a.intervalWeeks ? 'ikke fast interval' : !a.routeId && !free ? 'ikke på en fast rute' : ign.has(a.routeId) ? 'ruten udføres af en anden og tæller ikke med' : excl.has(a.routeId) ? 'ruten er sat til "flyttes ikke"'
       : !free && !routeById.has(a.routeId) ? 'ruten mangler dato/interval' : pinnedAg.has(a.id) ? 'har et besøg, der er flyttet i hånden – det bevares, så kunden flyttes ikke' : null;

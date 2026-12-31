@@ -65,9 +65,9 @@ test('båndets start: et manuelt besøg på startdagen tælles præcis én gang,
   }
 });
 
-test('start efter en lukket uge: hver motordag i perioden har præcis de minutter, der faktisk kører på dens dato (fast, flytbart og manuelt)', () => withShift(SHIFT, () => {
+test('start efter en lukket uge: motoren begynder på rytmedagen for startdatoen, og hver motordag i perioden har præcis de minutter, der faktisk kører på dens dato (fast, flytbart og manuelt)', () => withShift(SHIFT, () => {
   const S1 = '2027-03-15'; const db = mkDb(WEEK); const ign = new Set();
-  const drift = [extra(db, 'ag16', '2027-03-17'), extra(db, 'ag1', '2027-03-18')]; // i "drivdagene" (faktisk før båndets dag for start)
+  const drift = [extra(db, 'ag16', '2027-03-17'), extra(db, 'ag1', '2027-03-18')]; // i ugen lige efter startdatoen (rytmedag 10/3 og 11/3)
   extra(db, 'ag16', '2027-04-07'); extra(db, 'ag0', '2027-04-14', 45); // inde i perioden (fast rute og flytbar kunde)
   // flyttet i hånden "kun denne gang": fast rute og en ellers flytbar kunde (som så ikke flyttes)
   S.moveVisit(db, admin, db.visits.find((x) => x.agreementId === 'ag16' && x.rhythmDate === '2027-03-29').id, '2027-04-07', 'keep');
@@ -81,7 +81,8 @@ test('start efter en lukket uge: hver motordag i perioden har præcis de minutte
     const real = db.visits.filter((v) => (v.status === 'planlagt' || v.status === 'udsat') && !ign.has(v.routeId) && v.plannedDate === pd).reduce((s, v) => s + (v.durationMin ?? 15), 0);
     assert.equal(motor.get(d) || 0, real, `motordag ${d} = faktisk ${pd}`); if (real) checked++; }
   assert.ok(checked > 20, 'testen dækker mange arbejdsdage');
-  assert.ok(drift.every((x) => !P.fixed.some((f) => f.visitId === x.id)), 'drivdagene ligger før periodens første motordag');
+  assert.equal(P.start, '2027-03-08'); assert.equal(D.plannedFor(P.dates[0], WEEK), S1, 'første motordag er den valgte startdato');
+  assert.deepEqual(drift.map((x) => P.fixed.filter((f) => f.visitId === x.id).map((f) => f.date)), [['2027-03-10'], ['2027-03-11']], 'besøg i de første dage tæller med, præcis én gang');
 }));
 
 test('manuelt valg over grænsen: 500 + 60 manuelle min. før kørsel vises som 560 med 20 min. overskridelse – besøget tælles én gang (ChatGPT/Jim #113)', () => {
@@ -144,3 +145,37 @@ test('advarslens arbejde = kalenderens dagsskøn: ét stop pr. adresse og tillæ
     assert.deepEqual(mk(day, 0, 20), [{ date: day, work: 550, over: 10 }], `${day}: 2 × 265 + tillæg 20 = 550`);
   }
 }));
+
+test('dagene lige efter en lukket uge optimeres: en fuld første dag fordeles i samme uge, og ingen besøg tabes eller lægges før startdatoen (#118)', () => withShift(SHIFT, () => {
+  const S1 = '2027-03-15'; const db = S.emptyDb(); db.closedDays = WEEK;
+  db.routes = [{ id: 'A', name: 'A', intervalWeeks: 4, anchorDate: '2027-02-08', order: [] }];
+  for (let i = 0; i < 14; i++) { db.customers.push({ id: 'c' + i, name: 'K' + i }); db.addresses.push({ id: 'ad' + i, customerId: 'c' + i, street: 'Vej ' + i, lat: 57.47 + i * 0.001, lng: 10.2 });
+    db.agreements.push({ id: 'ag' + i, customerId: 'c' + i, addressId: 'ad' + i, routeId: 'A', service: 'V', price: 200, intervalWeeks: 4, durationMin: 50, anchorDate: '2027-02-08', seasonMonths: [], active: true }); }
+  S.planAhead(db, '2027-12-31', '2027-02-01'); const until = '2027-12-31';
+  assert.equal(db.visits.filter((v) => v.rhythmDate === '2027-03-08' && v.plannedDate === S1).length, 14, '14 × 50 min. mandag 15/3');
+  const before = clone(db); const o = { mode: 'free', start: S1, startPoint: { lat: 57.47, lng: 10.2 }, maxDay: 540, timeMs: 300, saMs: 200 };
+  const r = O.optimizeAll(db, o); const it = r.P.items[0];
+  assert.ok([1, 2, 3, 4].every((k) => it.cands.some((c) => c.shift === k)) && it.cands.every((c) => c.shift > 0), 'tirsdag–fredag i samme uge er mulige; intet før startdatoen');
+  const fm = O.finalMoves(r.P, r.moves); S.applyRouteMoves(db, admin, fm.moves, S1, until, fm.routeAnchors);
+  const wk = db.visits.filter((v) => v.plannedDate >= S1 && v.plannedDate <= '2027-03-26');
+  assert.equal(wk.length, 14, 'alle 14 besøg findes stadig, præcis én gang'); assert.equal(new Set(wk.map((v) => v.agreementId)).size, 14);
+  const sum = {}; for (const v of wk) sum[v.plannedDate] = (sum[v.plannedDate] || 0) + v.durationMin; assert.ok(Math.max(...Object.values(sum)) <= 540, JSON.stringify(sum));
+  const old = (d) => d.visits.filter((v) => v.plannedDate < S1).map((v) => v.id + v.plannedDate).sort(); assert.deepEqual(old(db), old(before), 'før startdatoen er intet ændret');
+  for (const a of db.agreements) { const vs = db.visits.filter((v) => v.agreementId === a.id && v.plannedDate >= S1).map((v) => v.rhythmDate).sort(); for (let i = 1; i < vs.length; i++) assert.equal(D.diffDays(vs[i - 1], vs[i]), 28); }
+  const plan = (d) => d.visits.map((v) => `${v.agreementId}|${v.rhythmDate}|${v.plannedDate}`).sort();
+  const op = { kind: 'optimering', at: '2027-03-13T10:00:00Z', delta: S.planDelta(before, db) }; assert.notDeepEqual(plan(db), plan(before));
+  S.undoOps(db, admin, [op], '2027-03-13'); assert.deepEqual(plan(db), plan(before), 'fortryd giver præcis den gamle plan');
+}));
+
+test('en kunde flyttet inden for ugen efter en lukket uge mister ikke sit første besøg ved Gennemfør (#118)', () => withShift(SHIFT, () => {
+  const S1 = '2027-03-15'; const db = mkDb(WEEK); const a = db.agreements.find((x) => x.id === 'ag12'); // rytme 10/3 → kører 17/3
+  S.applyRouteMoves(db, admin, [{ agreementIds: ['ag12'], addressId: a.addressId, toRoute: null, anchors: { ag12: '2027-03-11' } }], S1, '2027-12-31');
+  const first = db.visits.filter((v) => v.agreementId === 'ag12' && v.plannedDate >= S1).sort((x, y) => (x.plannedDate < y.plannedDate ? -1 : 1))[0];
+  assert.equal(first.plannedDate, '2027-03-18');
+}));
+
+test('rhythmStart: første rytmedag, der kører på eller efter datoen; uændret uden bånd, før båndet og uden forskydning', () => {
+  withShift(SHIFT, () => { assert.equal(D.rhythmStart('2027-03-15', WEEK), '2027-03-08'); assert.equal(D.rhythmStart('2027-03-10', WEEK), '2027-03-08', 'start på en lukkedag');
+    assert.equal(D.rhythmStart('2027-03-01', WEEK), '2027-03-01'); assert.equal(D.rhythmStart('2027-01-15', WEEK), '2027-01-15'); });
+  withShift(null, () => assert.equal(D.rhythmStart('2027-03-15', WEEK), '2027-03-15'));
+});
