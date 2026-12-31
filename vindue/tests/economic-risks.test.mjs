@@ -62,10 +62,17 @@ function done(db, n, at) {
   return vs.map((v) => v.id);
 }
 function linked(db) { const c = db.customers.find((x) => x.id === db.visits.find((v) => v.status === 'planlagt').customerId); return c; }
-/** Antal bogførte fakturaer pr. besøg (via vores reference SV-<link-id>). */
-function perVisit(st, ...dbs) {
-  const links = new Map(dbs.flatMap((d) => d.invoiceLinks).map((l) => ['SV-' + l.id, l.visitIds]));
-  const n = {}; for (const b of Object.values(st.booked)) for (const id of links.get(b.reference) || []) n[id] = (n[id] || 0) + 1; return n;
+/** Antal bogførte fakturaer pr. besøg (via vores reference SV-<link-id>). En ukendt reference er en fejl i sig selv. */
+export function perVisit(booked, links) {
+  const byRef = new Map(links.map((l) => ['SV-' + l.id, l.visitIds]));
+  const n = {}; for (const b of Object.values(booked)) { const ids = byRef.get(b.reference); if (!ids) throw new Error('ukendt reference ' + b.reference); for (const id of ids) n[id] = (n[id] || 0) + 1; }
+  return n;
+}
+/** Præcis de forventede besøg er bogført – hvert én gang; intet mangler, intet ekstra. */
+export function assertExactlyOnce(booked, links, expected) {
+  const n = perVisit(booked, links);
+  assert.deepEqual(Object.keys(n).sort(), [...expected].sort(), `faktureret: ${JSON.stringify(n)}, forventet: ${JSON.stringify(expected)}`);
+  for (const id of expected) assert.equal(n[id], 1, `besøg ${id} faktureret ${n[id]} gange`);
 }
 const draftsWith = (st, ref) => Object.values(st.drafts).filter((d) => d.reference === ref).length;
 
@@ -108,8 +115,7 @@ test('HUL 1: samlefaktura fejler, og en ny samlefaktura tager de samme besøg me
     assert.equal(l1.status, 'fejl');
     S.registerVisit(db, admin, vs[2].id, { result: 'udfoert', opId: 'm2', at: '2026-11-05T10:00:00Z' }); // et tredje besøg i november
     await S.autoInvoice(db, admin, f.api(), { from: '2000-01-01', nowMs: Date.parse('2026-12-01T08:00:00Z') }); // månedsskifte
-    const n = perVisit(f.st, db);
-    assert.ok(Object.values(n).every((x) => x === 1), `besøg faktureret flere gange: ${JSON.stringify(n)}`);
+    assertExactlyOnce(f.st.booked, db.invoiceLinks, vs.map((v) => v.id));
   });
 
 test('HUL 2: appen lukkes, mens kladden oprettes → linket hænger i "afventer", og besøget faktureres aldrig',
@@ -152,3 +158,24 @@ test('HUL 5: en fejlet faktura prøves igen hvert minut via køen, ikke højst h
     for (let m = 1; m <= 5; m++) await S.autoInvoice(db, admin, f.api(), { from: '2000-01-01', nowMs: t + m * 60e3 });
     assert.equal(f.st.calls.filter(([op]) => op === 'createDraft').length, n0, 'nye kald inden for 10 minutter');
   });
+
+test('HUL 6: to enheder fakturerer samtidig OVERLAPPENDE grupper ([a,b] og [a,b,c]) → a og b faktureres to gange, også med perfekt deduplikering',
+  { todo: 'valg B før fase 3: atomisk reservation pr. (org, besøg) for hele gruppen, før e-conomic kaldes' }, async () => {
+    const a = seedDb('2026-11-02'); a.settings.economic = cfg; const f = fakeEconomic({ dedupeInFlight: true });
+    const c = a.customers[0]; f.st.customers[7001] = { name: c.name }; c.economicNumber = 7001; c.economicSynced = true;
+    const vs = a.visits.filter((v) => v.customerId === c.id && v.status === 'planlagt').slice(0, 3);
+    vs.forEach((v, i) => S.registerVisit(a, admin, v.id, { result: 'udfoert', opId: 'p' + i, at: `2026-11-0${3 + i}T10:00:00Z` }));
+    const b = clone(a); const ids = vs.map((v) => v.id);
+    // enhed A har kun set de to første besøg, enhed B alle tre (synk-forsinkelse); begge fakturerer samlet for kunden
+    await Promise.all([S.approveAndBook(a, admin, ids.slice(0, 2), f.api(), { perCustomer: true }), S.approveAndBook(b, admin, ids, f.api(), { perCustomer: true })]);
+    assertExactlyOnce(f.st.booked, [...a.invoiceLinks, ...b.invoiceLinks], ids);
+  });
+
+test('kontrol af selve tjekket: manglende besøg, dobbelt besøg og ukendt reference afvises', () => {
+  const links = [{ id: 'L1', visitIds: ['a', 'b'] }, { id: 'L2', visitIds: ['c'] }];
+  assert.doesNotThrow(() => assertExactlyOnce({ 1: { reference: 'SV-L1' }, 2: { reference: 'SV-L2' } }, links, ['a', 'b', 'c']));
+  assert.throws(() => assertExactlyOnce({ 1: { reference: 'SV-L1' } }, links, ['a', 'b', 'c']), /forventet/, 'c mangler');
+  assert.throws(() => assertExactlyOnce({}, links, ['a', 'b', 'c']), /forventet/, 'tomt resultat');
+  assert.throws(() => assertExactlyOnce({ 1: { reference: 'SV-L1' }, 2: { reference: 'SV-L1' }, 3: { reference: 'SV-L2' } }, links, ['a', 'b', 'c']), /2 gange/, 'dobbelt');
+  assert.throws(() => assertExactlyOnce({ 1: { reference: 'SV-L1' }, 2: { reference: 'SV-L2' }, 3: { reference: 'SV-X' } }, links, ['a', 'b', 'c']), /ukendt reference/);
+});
