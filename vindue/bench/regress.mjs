@@ -4,6 +4,9 @@
 // Samme datasæt (gen.mjs, fast frø 7) og samme beregningstid for den version, der måles. --opt gør det muligt at
 // måle en ældre version (fx udtrukket med `git archive <sha> vindue/js`). Søgningen er tidsstyret, så tal varierer
 // lidt mellem maskiner; regler og grænser (afsnit "Regler") skal altid holde.
+// Analyse af 8-ugers aftaler (kun i benchmarken – appen tilbyder det ikke): --phase8 lader 8-ugers kunder skifte omgang én gang
+// (28 dage frem/tilbage, derefter −4/+10 dage). Det bryder datovinduet én gang pr. flyttet kunde og tælles i rules.phaseMoved.
+// --early 0 fjerner motorens "tidligt er bedre", som ellers favoriserer 28 dage frem i tiden. --phasecost = pris pr. skift (min.).
 // Udskriver én JSON-linje med alle tal og en kort tekst.
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
@@ -17,6 +20,7 @@ const optPath = resolve(arg('opt', new URL('../js/optimizer.js', import.meta.url
 const O = await import(pathToFileURL(optPath).href);
 const secs = Number(arg('secs', 90)), seed = Number(arg('seed', 1)), mode = arg('mode', 'random'), strict = process.argv.includes('--strict');
 const scale = Number(arg('scale', 1)), durMul = Number(arg('durmul', 0.8));
+const phase8 = process.argv.includes('--phase8'), early = Number(arg('early', NaN)), phaseCost = Number(arg('phasecost', 15));
 const START = '2027-01-06', ST = { lat: 57.4705, lng: 10.2005 }, CAP = 540, TOL = 15, END = D.addDays(START, 48 * 7 - 1);
 const user = { id: 'u', role: 'admin' }; const isOther = (v) => v.routeId === 'RT';
 
@@ -28,11 +32,30 @@ const rhythmOf = () => { const m = new Map(); for (const v of db.visits) if (liv
 const r0 = rhythmOf();
 
 const t0 = Date.now();
-const res = O.optimizeAll(db, { mode: 'free', start: START, startPoint: ST, ignoreRouteIds: ['RT'], maxDay: CAP, factor: 1, timeMs: 3000, saMs: secs * 1000, seed, windowBack: 4, windowFwd: 10 });
+const optOpts = { mode: 'free', start: START, startPoint: ST, ignoreRouteIds: ['RT'], maxDay: CAP, factor: 1, timeMs: 3000, saMs: secs * 1000, seed, windowBack: 4, windowFwd: 10, ...(Number.isNaN(early) ? {} : { early }) };
+/** Tilføj kandidater, hvor en ren 8-ugers kunde skifter omgang: tidligere, hvis der er plads efter START, ellers senere. Samme antal besøg. */
+function addPhase8(P) {
+  const iv = new Map(db.agreements.map((a) => [a.id, a.intervalWeeks]));
+  for (const it of P.items) { if (it.pt < 0 || !it.cur.length || it.agreementIds.some((id) => iv.get(id) !== 8)) continue;
+    for (const j of [-28, 28]) for (let s = -4; s <= 10; s++) { const shift = j + s; if (it.cands.some((c) => c.shift === shift)) continue;
+      const move = (d) => D.addDays(d, shift); const anchors = new Map([...it.d0].map(([id, d]) => [id, move(d)]));
+      const occ = it.cur.map((x) => ({ ...x, date: move(x.date) }));
+      if ([...anchors.values()].some((d) => d < START || D.weekday(d) >= 5) || occ.some((x) => x.date > D.addDays(END, 10))) continue;
+      it.cands.push({ routeId: null, shift, anchors, phase: true, occ }); } }
+  return P;
+}
+let res;
+if (phase8) { const P = addPhase8(O.problemFor(db, { ...optOpts, phaseCost })); res = { P, moves: O.runOptimizer(P, { seed }).moves }; } else res = O.optimizeAll(db, optOpts);
 const ms = Date.now() - t0;
 const ev = O.evaluate(res.P, res.moves); const inH = (d) => d >= START && d <= END;
 const optDays = Object.entries(ev.perDate).filter(([d, x]) => inH(d) && x.n);
 const optOver = (lim) => optDays.filter(([, x]) => x.work + x.drive > lim).length;
+
+// 8-ugers arbejde (min.) i ulige/lige 4-ugers blokke i motorens plan – viser skævheden mellem de to omgange
+const iv8 = new Set(db.agreements.filter((a) => a.intervalWeeks === 8).map((a) => a.id)); const halves = [0, 0], halvesBefore = [0, 0]; const chosen = new Map(res.moves.map((m) => [m.key, m]));
+for (const it of res.P.items) { if (!it.agreementIds.every((id) => iv8.has(id))) continue; const m = chosen.get(it.key); const c = m && it.cands.find((k) => k.shift === m.shift);
+  const add = (h, occ) => { for (const x of occ) if (inH(x.date)) h[Math.floor(D.diffDays(START, x.date) / 28) % 2] += x.min; }; add(halvesBefore, it.cur); add(halves, c ? c.occ : it.cur); }
+const phaseMoved = res.moves.filter((m) => m.phase); const phaseIds = new Set(phaseMoved.flatMap((m) => m.agreementIds));
 
 const fm = O.finalMoves(res.P, res.moves);
 S.applyRouteMoves(db, user, fm.moves, START, '2028-03-31', fm.routeAnchors);
@@ -61,15 +84,20 @@ for (const a of db.agreements.filter((g) => g.active && g.intervalWeeks && g.rou
   if (b.length !== n.length) { countChanged++; const inner = (xs) => xs.filter((x) => x >= D.addDays(START, 14) && x <= D.addDays(END, -14)).length; if (Math.abs(inner(b) - inner(n)) > 0) countChangedInner++; }
   const k = Math.min(b.length, n.length); const sh = new Set(); for (let i = 0; i < k; i++) sh.add(D.diffDays(b[i], n[i])); if (sh.size > 1) shiftNotConst++;
 }
-const moved = db.agreements.filter((a) => a.optBase); const win = moved.map((a) => O.movedSoFar(a));
+const moved = db.agreements.filter((a) => a.optBase && !phaseIds.has(a.id)); const win = moved.map((a) => O.movedSoFar(a));
 const lv = db.visits.filter((v) => live(v) && v.lvl && inH(v.plannedDate));
 const T = days.map((x) => x.min);
+// Uden randeffekter: uge 5–44 (5 hele 8-ugers cyklusser) – kun her kan planer med forskellig forskydning sammenlignes direkte
+const inner = days.filter((x) => x.d >= D.addDays(START, 28) && x.d < D.addDays(START, 28 + 280)); const sum = (xs, f) => xs.reduce((a, x) => a + f(x), 0);
+const first = days.filter((x) => x.d < D.addDays(START, 14));
+const steady = { usedDays: inner.length, workH: +(sum(inner, (x) => x.min - x.drive) / 60).toFixed(1), driveH: +(sum(inner, (x) => x.drive) / 60).toFixed(1), under6h: inner.filter((x) => x.min < 360).length, first2wH: +(sum(first, (x) => x.min) / 60).toFixed(1), first2wDays: first.length };
 const out = {
-  version: optPath, secs, seed, mode, ms,
+  version: optPath, secs, seed, mode, ms, phase8, early: res.P.opts.early, phaseCost: phase8 ? phaseCost : undefined, w8Halves: { before: halvesBefore, after: halves },
   optimizer: { objective: ev.objective, usedDays: optDays.length, over530: optOver(530), over540: optOver(CAP), driveH: +(optDays.reduce((s, [, x]) => s + x.drive, 0) / 60).toFixed(1) },
   calendar: { usedDays: days.length, avgH: +(T.reduce((a, b) => a + b, 0) / T.length / 60).toFixed(2), under6h: T.filter((t) => t < 360).length, under4h: T.filter((t) => t < 240).length,
     over540: T.filter((t) => t > CAP).length, over555: T.filter((t) => t > CAP + TOL).length, maxMin: Math.round(Math.max(...T)), driveH: +(days.reduce((s, x) => s + x.drive, 0) / 60).toFixed(1) },
-  rules: { visitsOnClosedDays: days.filter((x) => x.closed).length, movedAgreements: moved.length, windowMin: Math.min(0, ...win), windowMax: Math.max(0, ...win), outsideWindow: win.filter((s) => s < -4 || s > 10).length,
+  steady,
+  rules: { visitsOnClosedDays: days.filter((x) => x.closed).length, movedAgreements: moved.length, phaseMoved: phaseIds.size, phaseEarlier: phaseMoved.filter((m) => m.shift < 0).length, windowMin: Math.min(0, ...win), windowMax: Math.max(0, ...win), outsideWindow: win.filter((s) => s < -4 || s > 10).length,
     rhythmBroken, shiftNotConstant: shiftNotConst, visitCountChanged: countChanged, visitCountChangedInside: countChangedInner, seriesWrong, levelled: lv.length, maxLevel: Math.max(0, ...lv.map((v) => v.lvl)) },
 };
 const violations = { over540: out.calendar.over540, visitsOnClosedDays: out.rules.visitsOnClosedDays, outsideWindow: out.rules.outsideWindow, rhythmBroken, shiftNotConstant: shiftNotConst, visitCountChangedInside: countChangedInner, seriesWrong };
