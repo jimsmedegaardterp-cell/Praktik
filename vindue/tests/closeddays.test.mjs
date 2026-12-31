@@ -79,3 +79,19 @@ test('start efter en lukket uge: hver motordag i perioden har præcis de minutte
   assert.ok(checked > 20, 'testen dækker mange arbejdsdage');
   assert.ok(drift.every((x) => !P.fixed.some((f) => f.visitId === x.id)), 'drivdagene ligger før periodens første motordag');
 }));
+
+test('manuelt valg over grænsen: 500 + 60 manuelle min. før kørsel vises som 560 med 20 min. overskridelse – besøget tælles én gang (ChatGPT/Jim #113)', () => {
+  const S0 = '2027-03-08';
+  for (const closed of [[], ['2027-03-05']]) for (const preset of [S0, null]) {
+    const r = withShift(preset, () => { const db = S.emptyDb(); db.closedDays = closed; db.routes = [{ id: 'M', name: 'M', intervalWeeks: 4, anchorDate: S0, order: [] }];
+      for (let i = 0; i < 10; i++) { db.addresses.push({ id: 'm' + i, customerId: 'k' + i, street: 'Vej ' + i, lat: 57.47 + i * 0.001, lng: 10.2 });
+        db.agreements.push({ id: 'g' + i, customerId: 'k' + i, addressId: 'm' + i, routeId: 'M', service: 'V', price: 200, intervalWeeks: 4, durationMin: 50, anchorDate: S0, seasonMonths: [], active: true }); }
+      S.planAhead(db, '2027-12-31', '2027-01-01'); const v = extra(db, 'g0', S0, 60);
+      const P = O.buildProblem(db, { start: S0, shiftFrom: S0, stopMin: 0, startPoint: { lat: 57.47, lng: 10.2 } });
+      return { v, P, ow: O.overWork(P, S.hardCapMin(9)) }; });
+    const tag = `lukket ${closed.join() || '-'}, preset ${preset}`;
+    assert.equal(r.P.fixed.filter((f) => f.visitId === r.v.id).length, 1, tag);
+    assert.deepEqual(r.ow.filter((x) => x.date === S0), [{ date: S0, work: 560, over: 20 }], tag);
+    assert.ok(r.ow.every((x) => x.date === S0), 'kun den manuelt overfyldte dag');
+  }
+});

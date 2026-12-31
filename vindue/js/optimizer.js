@@ -445,6 +445,13 @@ export function capacity(P) {
   for (const it of P.items) for (const c of it.cur) { const bl = at(c.date); if (!bl) continue; bl.work += c.min; if (it.nOf && [...it.nOf.values()].every((n) => n * 2 <= Math.ceil(blocks.length))) bl.w8 += c.min; }
   return blocks.map((b) => ({ ...b, cap: b.days * o.maxDay }));
 }
+/** Dage, hvor arbejdet FØR kørsel allerede er over grænsen i den nuværende plan (fx bevidste manuelle besøg). Det er tilladt –
+ *  appen advarer uden at blokere, og optimeringen må ikke gøre dem værre (se services.optApplyCheck). [{ date, work, over }] */
+export function overWork(P, capMin) {
+  const w = new Map(); const add = (d, m) => w.set(d, (w.get(d) || 0) + m);
+  for (const x of P.fixed) add(x.date, x.min); for (const it of P.items) for (const c of it.cur) add(c.date, c.min);
+  return P.dates.filter((d) => (w.get(d) || 0) > capMin).map((d) => ({ date: d, work: w.get(d), over: w.get(d) - capMin }));
+}
 /** Standard for fri optimering (målt på syntetiske data, se tests): fast pris pr. brugt dag, tidlighed, ingen hul-straf, lineær periode på 48 uger
  *  (4/8/12/16 uger går op), LNS-søgning. margin = planlægningsbuffer i min. under maks. (appens dagsskøn er lidt grovere end motorens). */
 export const FREE = { lns: true, overW: 400, overRamp: 0, dayFix: 60, early: 0.06, gap: 0, moveCost: 2, horizonDays: 336, margin: 10 };
