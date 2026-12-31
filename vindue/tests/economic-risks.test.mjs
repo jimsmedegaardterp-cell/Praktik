@@ -9,7 +9,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EconomicApi } from '../js/adapters.js';
 import * as S from '../js/services.js';
-import { seedDb } from '../js/seed.js';
+import * as SY from '../js/sync.js';
+import { seedDb, freshDb } from '../js/seed.js';
 
 const admin = { id: 'u1', role: 'admin', employeeId: 'e1' };
 const cfg = { layout: 21, paymentTerms: 1, vatZone: 1, customerGroup: 1, product: '1', journal: 1, cashAccount: 5800, enabled: true };
@@ -285,4 +286,25 @@ test('#117 R3: ingen automatisk overtagelse – to enheder uden valgt automatik-
   assert.equal(S.mayRunAuto(a.settings, devA, t + 40 * 60e3), false, 'gammel ejer stopper');
   assert.equal(S.mayRunAuto(b2.settings, devB, t + 25 * 60e3), false, 'B venter 10 min efter skiftet');
   assert.equal(S.mayRunAuto(b2.settings, devB, t + 31 * 60e3), true);
+});
+
+test('#117 R4: valget af automatik-enhed når den anden enhed gennem synken – også når den gamle ejer har en usynket ændring i indstillingerne', async () => {
+  for (const pending of [false, true]) {
+    const server = new SY.MemoryBackend(); const engine = () => new SY.SyncEngine({ backend: server.as('admin'), state: { orgId: 'o' }, role: 'admin' }); const t = Date.parse('2026-12-01T08:00:00Z'); const min = 60e3;
+    const a = seedDb('2026-11-02'); a.settings.economic = { ...cfg }; S.moveAutoRunner(a.settings, devA, t); const aS = engine(); await aS.sync(a);
+    const b = freshDb(); const bS = engine(); await bS.sync(b); assert.equal(b.settings.economic.autoDevice, devA.id);
+    S.moveAutoRunner(b.settings, devB, t + 60 * min); await bS.sync(b); // B overtager
+    if (pending) { a.settings.stopMin = 7; a.settings.economic.sendEmail = false; } // A har ikke hentet skiftet og har ændret noget andet
+    await aS.sync(a);
+    assert.equal(S.mayRunAuto(a.settings, devA, t + 75 * min), false, `gammel ejer stopper efter synk (usynket ændring: ${pending})`);
+    await bS.sync(b); const c = freshDb(); await engine().sync(c); // c = ny app-session, der kun har serverens data
+    for (const d of [a, b, c]) { assert.equal(d.settings.economic.autoDevice, devB.id); assert.equal(d.settings.economic.autoDeviceAt, new Date(t + 60 * min).toISOString());
+      if (pending) { assert.equal(d.settings.stopMin, 7, 'A\'s anden ændring er bevaret'); assert.equal(d.settings.economic.sendEmail, false); } }
+    assert.equal(S.mayRunAuto(b.settings, devB, t + 75 * min), true);
+  }
+});
+
+test('#117 R4: et nyere lokalt valg af automatik-enhed vinder over et ældre på serveren', () => {
+  const rec = (dev, at) => { const s = { economic: { ...cfg } }; S.moveAutoRunner(s, dev, at); return { kind: 'settings', id: 'main', data: { settings: s } }; };
+  const m = SY.resolveConflict(rec(devA, 2000), rec(devB, 1000)); assert.equal(m.data.settings.economic.autoDevice, devA.id);
 });
