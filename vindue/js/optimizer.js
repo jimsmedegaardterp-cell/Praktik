@@ -54,12 +54,13 @@ function occN(a, anchor, n, end, slack, wrap = (p) => p) {
 export function buildProblem(db, opts = {}) {
   const o = { ...DEFAULTS, ...opts }; const free = o.mode === 'free'; const start = o.start; const H = Math.max(28, Math.round(o.horizonDays / 28) * 28); const end = D.addDays(start, H - 1); const closed = db.closedDays || [];
   // Lukkedage (#109): motoren regner i "rytmerum" (hverdage). Med transportbåndet (appens standard) kører den k-te hverdag på den
-  // k-te åbne dag – samme besøg pr. dag, kun datoen rykker – så alt, der dannes ud fra rytmen, ligger rigtigt. Et MANUELT flyttet
-  // besøg har derimod en faktisk dato; den føres tilbage til den hverdag, båndet lægger på den dato. Uden båndet ignoreres
-  // lukkedage bevidst (en engangsferie må ikke flytte kunder permanent). shiftFrom i opts holder beregnings-workeren i takt med appen.
+  // k-te åbne dag – samme besøg pr. dag, kun datoen rykker – så alt, der dannes ud fra rytmen, ligger rigtigt. Et MANUELT besøg
+  // (ekstra enkeltbesøg, D.manualVisit) har derimod en faktisk dato; den føres tilbage med båndets egen inverse (D.rhythmFor: før båndets start, på en lukkedag
+  // eller i weekenden bruges datoen som den er). Uden båndet ignoreres lukkedage bevidst (en engangsferie må ikke flytte kunder
+  // permanent). shiftFrom i opts holder beregnings-workeren i takt med appen.
   if ('shiftFrom' in o) D.setHolidayShift(o.shiftFrom);
-  const inv = D.holidayShiftFrom() ? (() => { const m = new Map(); for (let d = D.addDays(start, -(o.windowBack || 0) - 70); d <= D.addDays(end, (o.windowFwd || 0) + 70); d = D.addDays(d, 1))
-    if (!isOff(d)) { const p = D.plannedFor(d, closed); if (!m.has(p)) m.set(p, d); } return (x) => m.get(x) ?? x; })() : (x) => x; // faktisk dato → motorens hverdag
+  const conv = !!D.holidayShiftFrom(); const invMemo = new Map();
+  const inv = (p) => { if (!conv) return p; let r = invMemo.get(p); if (r === undefined) { r = D.rhythmFor(p, closed); invMemo.set(p, r); } return r; }; // faktisk dato → motorens hverdag
   // ring: efter slutningen → starten (H er hele uger, så ugedagen bevares). Fri tilstand: lineær (som den rigtige kalender) – besøg efter
   // slutningen lander på "hale-dage", der kun tæller kørsel/overtid; ellers ville ringen fylde de første dage med besøg, der i virkeligheden kommer efter perioden.
   const wrap = free && o.linear !== false ? (p) => p : (p) => { while (p > end) p = D.addDays(p, -H); return p; };
@@ -69,7 +70,7 @@ export function buildProblem(db, opts = {}) {
   const ptOf = (addressId) => { const a = addrById.get(addressId); if (a?.lat == null) return -1; if (!ptIdx.has(addressId)) { ptIdx.set(addressId, pts.length); pts.push({ lat: a.lat, lng: a.lng }); } return ptIdx.get(addressId); };
   // Rutens dage = de dage ruten faktisk har planlagte besøg i kalenderen (rutens egen dato/rytme kun hvis den ingen besøg har)
   const visDays = new Map(); const hi = D.addDays(end, o.windowFwd);
-  const rd = (v) => (v.manual ? inv(v.plannedDate) : wkday(v.rhythmDate || v.plannedDate)); // rytmedagen (uden helligdagsflytning); manuelt flyttet: se inv
+  const rd = (v) => (v.manual ? inv(v.plannedDate) : wkday(v.rhythmDate || v.plannedDate)); // rytmedagen (uden helligdagsflytning); manuelt besøg: se inv
   for (const v of db.visits) { if (!v.routeId || !(v.status === 'planlagt' || v.status === 'udsat')) continue; const d = rd(v); if (d < D.addDays(start, -o.windowBack) || d > hi) continue; if (!visDays.has(v.routeId)) visDays.set(v.routeId, new Set()); visDays.get(v.routeId).add(d); }
   // ruteflytning gælder en "rutedag" = rutens kunder med samme dag i rutens rytme (nøgle `${ruteId}@${dag i rytmen}`)
   const shifts = o.routeShifts || {}; const BASE = '2000-01-03';

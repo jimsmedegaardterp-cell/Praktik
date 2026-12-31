@@ -18,6 +18,8 @@ function mkDb(closed = []) {
   S.planAhead(db, '2027-12-31', '2027-01-01'); return db;
 }
 const opts = { start: START, startPoint: { lat: 57.47, lng: 10.2 }, excludeRouteIds: ['T'], timeMs: 500 };
+// Manuelt besøg = ekstra enkeltbesøg på en bestemt dato (D.manualVisit), som i appen.
+const extra = (db, agId, date, min) => { const v = D.manualVisit(db.agreements.find((a) => a.id === agId), date, db.visits); if (min) v.durationMin = min; db.visits.push(v); return v; };
 const withShift = (from, fn) => { const was = D.holidayShiftFrom(); D.setHolidayShift(from); try { return fn(); } finally { D.setHolidayShift(was); } };
 
 test('med transportbåndet: lukkedage ændrer ikke motorens problem (k-te hverdag = k-te åbne dag; samme besøg pr. dag)', () => withShift(SHIFT, () => {
@@ -26,10 +28,10 @@ test('med transportbåndet: lukkedage ændrer ikke motorens problem (k-te hverda
   let prev = ''; for (let d = SHIFT; d < '2027-12-31'; d = D.addDays(d, 1)) if (D.weekday(d) < 5) { const p = D.plannedFor(d, WEEK); assert.ok(p > prev && !D.isClosedDay(p, WEEK), d); prev = p; }
 }));
 
-test('med transportbåndet: et manuelt flyttet besøg belaster den hverdag, båndet lægger på dets faktiske dato (ikke en uge for sent)', () => withShift(SHIFT, () => {
-  const db = mkDb(WEEK); const v = db.visits.find((x) => x.routeId === 'T' && x.rhythmDate === '2027-03-15');
+test('med transportbåndet: et manuelt (ekstra) besøg belaster den hverdag, båndet lægger på dets faktiske dato (ikke en uge for sent)', () => withShift(SHIFT, () => {
+  const db = mkDb(WEEK);
   assert.equal(D.plannedFor('2027-03-10', WEEK), '2027-03-17', 'onsdag i den lukkede uge kører onsdag ugen efter');
-  Object.assign(v, { manual: true, plannedDate: '2027-03-17' });
+  const v = extra(db, 'ag16', '2027-03-17');
   const P = O.buildProblem(db, opts); const f = P.fixed.find((x) => x.visitId === v.id);
   assert.equal(f.date, '2027-03-10', 'samme motordag som de besøg, der faktisk kører 17/3');
   const onDay = P.items.filter((it) => it.cur.some((c) => c.date === '2027-03-10')).flatMap((it) => it.agreementIds);
@@ -39,12 +41,12 @@ test('med transportbåndet: et manuelt flyttet besøg belaster den hverdag, bån
 
 test('uden transportbåndet: lukkedage ignoreres bevidst (en engangsferie flytter ikke kunder permanent); manuel dato bruges som den er', () => withShift(null, () => {
   assert.equal(O.problemHash(O.buildProblem(mkDb(WEEK), opts)), O.problemHash(O.buildProblem(mkDb(), opts)));
-  const db = mkDb(WEEK); const v = db.visits.find((x) => x.routeId === 'T' && x.rhythmDate === '2027-03-15'); Object.assign(v, { manual: true, plannedDate: '2027-03-17' });
+  const db = mkDb(WEEK); const v = extra(db, 'ag16', '2027-03-17');
   assert.equal(O.buildProblem(db, opts).fixed.find((x) => x.visitId === v.id).date, '2027-03-17');
 }));
 
 test('beregnings-workeren (eget modul uden appens tilstand) får samme problem og fingeraftryk via opts.shiftFrom', () => {
-  const db = mkDb(WEEK); const v = db.visits.find((x) => x.routeId === 'T' && x.rhythmDate === '2027-03-15'); Object.assign(v, { manual: true, plannedDate: '2027-03-17' });
+  const db = mkDb(WEEK); const v = extra(db, 'ag16', '2027-03-17');
   const main = withShift(SHIFT, () => O.problemHash(O.buildProblem(db, { ...opts, shiftFrom: SHIFT })));
   const worker = withShift(null, () => O.problemHash(O.buildProblem(db, { ...opts, shiftFrom: SHIFT })));
   assert.equal(worker, main);
@@ -52,3 +54,28 @@ test('beregnings-workeren (eget modul uden appens tilstand) får samme problem o
   assert.equal(withShift(null, () => fx(O.buildProblem(db, { ...opts, shiftFrom: SHIFT }))), '2027-03-10');
   assert.equal(withShift(null, () => fx(O.buildProblem(db, opts))), '2027-03-17', 'uden shiftFrom regnede workeren en uge forkert (kontrast)');
 });
+
+test('båndets start: et manuelt besøg på startdagen tælles præcis én gang, også når dagen før båndet er lukket (ChatGPT #113)', () => {
+  const S0 = '2027-03-08', o = { ...opts, start: S0 };
+  for (const closed of [[], ['2027-03-05']]) for (const preset of [S0, null]) {
+    const { v, P } = withShift(preset, () => { const db = mkDb(closed); const v = extra(db, 'ag16', S0, 60); return { v, P: O.buildProblem(db, { ...o, shiftFrom: S0 }) }; });
+    const hits = P.fixed.filter((f) => f.visitId === v.id); const tag = `lukket ${closed.join() || '-'}, preset ${preset}`;
+    assert.equal(hits.length, 1, tag); assert.equal(hits[0].date, S0, tag); assert.ok(P.dates.includes(S0), tag);
+  }
+});
+
+test('start efter en lukket uge: hver motordag i perioden har præcis de minutter, der faktisk kører på dens dato (fast, flytbart og manuelt)', () => withShift(SHIFT, () => {
+  const S1 = '2027-03-15'; const db = mkDb(WEEK); const ign = new Set();
+  const drift = [extra(db, 'ag16', '2027-03-17'), extra(db, 'ag1', '2027-03-18')]; // i "drivdagene" (faktisk før båndets dag for start)
+  extra(db, 'ag16', '2027-04-07'); extra(db, 'ag0', '2027-04-14', 45); // inde i perioden (fast rute og flytbar kunde)
+  const P = O.buildProblem(db, { ...opts, start: S1, mode: 'free', stopMin: 0 });
+  assert.equal(D.plannedFor(S1, WEEK), '2027-03-22', 'en uges drift');
+  const motor = new Map(); const add = (d, m) => motor.set(d, (motor.get(d) || 0) + m);
+  for (const f of P.fixed) add(f.date, f.min); for (const it of P.items) for (const c of it.cur) add(c.date, c.min);
+  let checked = 0;
+  for (const d of P.dates) { const pd = D.plannedFor(d, WEEK);
+    const real = db.visits.filter((v) => (v.status === 'planlagt' || v.status === 'udsat') && !ign.has(v.routeId) && v.plannedDate === pd).reduce((s, v) => s + (v.durationMin ?? 15), 0);
+    assert.equal(motor.get(d) || 0, real, `motordag ${d} = faktisk ${pd}`); if (real) checked++; }
+  assert.ok(checked > 20, 'testen dækker mange arbejdsdage');
+  assert.ok(drift.every((x) => !P.fixed.some((f) => f.visitId === x.id)), 'drivdagene ligger før periodens første motordag');
+}));
