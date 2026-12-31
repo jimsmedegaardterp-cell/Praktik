@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-30 #107';
+export const VERSION = '2026-12-31 #122';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -2484,7 +2484,8 @@ async function afterLogin(joined = false, created = false) {
   // ny bruger på enheden; har brugeren synket før uden egne lokale data (ældre version), overtages enhedens data
   const first = !own && !st?.lastPull && !st?.hashes;
   st ||= { orgId: m.orgId }; st.orgId = m.orgId;
-  syncer = new SY.SyncEngine({ backend: cloud.backend, state: st, role: m.role }); syncer._key = sk;
+  // konflikter journaliseres i auditloggen i samme øjeblik, de opstår (før den tabende værdi kan gemmes overskrevet)
+  syncer = new SY.SyncEngine({ backend: cloud.backend, state: st, role: m.role, onConflict: (d, c) => { S.auditSyncConflict(d, member?.userId || ui.user?.id, c); stampAudit(); } }); syncer._key = sk;
   if (created) { dbKey = uk; await persist(); KV.del(KEY); gate = 'firstdata'; return render(); }
   if (first) {
     // ny enhed/bruger: data på enheden erstattes af firmaets data
@@ -2508,10 +2509,15 @@ async function doSync(force) {
   if (!navigator.onLine && !force) return renderNet();
   syncInfo.status = 'syncing'; renderNet();
   try { stampAudit(); const r = await syncer.sync(db); syncInfo.status = 'ok'; syncInfo.at = Date.now(); syncInfo.error = null;
+    // konflikter (løst automatisk) → auditloggen (synkes med op) + besked; kommer med i næste synk
+    const nc = syncer.newConflicts.splice(0); if (nc.length) { toast(`${nc.length} synk-konflikt(er) løst automatisk – se Admin → Brugere og adgang`); scheduleSync(); } // allerede i auditloggen (onConflict)
     await persist(); await KV.set(syncer._key, syncer.s);
     if (r.pulled) { S.planAhead(db, D.addDays(todayIso(), 120)); softRender(); } else renderNet();
     autoEconomic(); notifyFlags(); uploadPushPlan();
-  } catch (e) { syncInfo.status = 'error'; syncInfo.error = e.message; renderNet(); if (force) toast('Synkronisering fejlede: ' + e.message); }
+  } catch (e) { syncInfo.status = 'error'; syncInfo.error = e.message; renderNet(); if (force) toast('Synkronisering fejlede: ' + e.message);
+    // gem straks (også ved fejl): konflikter fra denne synk ligger i auditloggen i db, og kvitterede skrivninger i synktilstanden
+    try { await persist(); await KV.set(syncer._key, syncer.s); } catch {}
+    const nc = syncer.newConflicts.splice(0); if (nc.length) toast(`${nc.length} synk-konflikt(er) løst automatisk – se Admin → Brugere og adgang`); }
 }
 /** SMS til kunderne på næste arbejdsdag (fra advarselsbjælken eller push-beskeden). */
 function smsTomorrowDialog() {
@@ -2575,6 +2581,13 @@ function softRender() { if (busy()) { renderPending = true; renderNet(); } else 
 document.addEventListener('focusout', () => setTimeout(() => { if (renderPending && !busy()) softRender(); }, 300));
 document.getElementById('dlg')?.addEventListener('close', () => setTimeout(() => { if (renderPending && !busy()) softRender(); }, 300));
 /** Logposter skrevet af den indloggede medarbejder mærkes med medarbejder-id (så de må gemmes/ses af vedkommende). */
+/** Synk-konflikter på denne enhed (løst automatisk efter faste regler; begge versioner gemt). */
+function syncConflictsHtml() {
+  const cs = (syncer?.s.conflicts || []).slice(-30).reverse(); if (!cs.length) return '';
+  const what = (c) => { const d = c.local || c.server || {}; return c.kind === 'visit' ? `besøg ${esc(cust(d.customerId)?.name || c.id)} ${d.plannedDate ? fmt(d.plannedDate) : ''}` : `${esc(c.kind)} ${esc(d.name || c.id)}`; };
+  return `<details class="small"><summary>Synk-konflikter på denne enhed (${syncer.s.conflicts.length})</summary><p class="mute">Samme post blev ændret to steder. De er løst automatisk (fx vinder en udførelse altid over en flytning, udsættelse eller aflysning). Begge versioner er gemt fuldt i auditloggen (synkes til serveren); her vises de seneste ${Math.min(30, syncer.s.conflicts.length)}.</p>
+    <table>${cs.map((c) => `<tr><td>${esc(new Date(c.at).toLocaleString('da-DK'))}</td><td>${what(c)}</td><td>${esc(c.note)}</td><td>${c.take === 'server' ? 'den anden enheds version' : c.take === 'merge' ? 'flettet' : 'denne enheds version'}</td></tr>`).join('')}</table></details>`;
+}
 function stampAudit() { if (!member) return; for (const a of db.audit || []) { if (a.byEmp) continue; if (a.by === member.userId) a.byEmp = member.employeeId || null; } }
 async function logout() { if (syncer && syncer.pending(db).length && navigator.onLine) await doSync(true); await cloud.signOut(); await signedOut(); }
 /** Skift kodeord (kræver det nuværende, så en ulåst telefon ikke kan overtages). */
@@ -2660,6 +2673,7 @@ async function cloudCard() {
       <p class="small mute">Giv koden til personen. De åbner appen, opretter en bruger med deres egen e-mail og indtaster koden. Koden virker én gang i 14 dage.</p>
       ${inv.length ? `<table><tr><th>Kode</th><th>Til</th><th>Udløber</th><th></th></tr>${inv.map((i) => `<tr><td><b class="code">${esc(i.code)}</b></td><td>${esc(emp(i.employee_id)?.name || '')} (${i.role})</td><td class="small">${esc(String(i.expires_at).slice(0, 10))}</td><td><button class="small" data-act="ivDel" data-id="${esc(i.code)}">Slet</button></td></tr>`).join('')}</table>` : ''}
       <h3>To-trinslogin (dig)</h3><div id="mfaList" class="small mute">Henter …</div>
+      ${syncConflictsHtml()}
       <div class="row" style="margin-top:10px"><button data-act="syncNow">Synkronisér nu</button><button data-act="chPw">Skift kodeord</button><button data-act="logout">Log ud</button></div>`;
     if (cloud.mfaStatus) { const mf = await cloud.mfaStatus(); const box = document.getElementById('mfaList');
       if (box) box.outerHTML = `<table>${mf.factors.map((f) => `<tr><td>🔐 ${esc(f.name)}</td><td class="small mute">tilføjet ${esc(String(f.created || '').slice(0, 10))}</td><td><button class="small" data-act="mfaDel" data-id="${esc(f.id)}">Fjern</button></td></tr>`).join('') || '<tr><td class="mute">Ingen enheder</td></tr>'}</table>
