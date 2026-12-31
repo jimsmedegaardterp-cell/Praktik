@@ -91,7 +91,8 @@ export class EconomicApi {
     return { invoiceNumber: r.invoiceNumber, gross: r.gross };
   }
   findBooked(reference) { return this.call('findBooked', { reference }); }
-  findDraft(reference) { return this.call('findDraft', { reference }); }
+  /** Ældre serverfunktion uden findDraft ("Ukendt handling") → som før (intet opslag), indtil den nye er lagt i Supabase. */
+  async findDraft(reference) { try { return await this.call('findDraft', { reference }); } catch (e) { if (/Ukendt handling/.test(e.message)) return null; throw e; } }
   async getStatuses(numbers) { return this.call('status', { numbers }); }
   async getInvoiceStatus(n) { const s = (await this.getStatuses([n]))[n]; if (s?.error) throw new Error(s.error); return { status: s.remainder <= 0 ? 'betalt' : s.remainder < s.gross ? 'delvis' : 'åben', remainder: s.remainder, gross: s.gross }; }
   async registerPayment({ customerNumber, invoiceNumber, amount, date, text, method, key }) {

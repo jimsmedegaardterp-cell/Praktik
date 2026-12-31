@@ -175,3 +175,13 @@ test('betalingsbetingelse pr. kunde: kundens antal dage → valgt betingelse i e
   const custs = st.calls.filter(([op]) => op === 'upsertCustomer').map(([, p]) => p.settings.paymentTerms).sort();
   assert.deepEqual(drafts, [1, 3]); assert.deepEqual(custs, [1, 3]);
 });
+
+test('kompatibilitet: ny app mod ældre serverfunktion uden findDraft → fakturering virker som før (ingen fejl)', async () => {
+  const db = seedDb('2026-11-02'); db.settings.economic = cfg; const { st, api } = fakeServer();
+  const old = new EconomicApi(async (op, p) => { if (op === 'findDraft') throw new Error('Ukendt handling'); return api.call(op, p); }, cfg);
+  const [l] = await S.approveAndBook(db, admin, doneVisits(db, 1), old);
+  assert.equal(l.status, 'bogført'); assert.equal(Object.keys(st.booked).length, 1);
+  const bad = new EconomicApi(async (op, p) => { if (op === 'findDraft') throw new Error('e-conomic 503'); return api.call(op, p); }, cfg);
+  const [l2] = await S.approveAndBook(db, admin, doneVisits(db, 1), bad);
+  assert.equal(l2.status, 'fejl', 'andre fejl ved opslag må ikke ignoreres');
+});
