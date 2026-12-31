@@ -17,6 +17,7 @@ function fakeServer() {
       case 'book': { const d = st.drafts[p.draftNumber]; if (!d) return { alreadyBooked: true }; const n = st.seq.i++; st.booked[n] = { ...d, sendBy: p.sendBy, gross: d.net * 1.25, remainder: d.net * 1.25 }; delete st.drafts[p.draftNumber];
         if (st.loseBookReply) { st.loseBookReply = false; throw new Error('timeout'); } return { invoiceNumber: n, gross: d.net * 1.25 }; }
       case 'findBooked': { const e = Object.entries(st.booked).find(([, b]) => b.reference === p.reference); return e ? { invoiceNumber: +e[0], gross: e[1].gross } : null; }
+      case 'findDraft': { const e = Object.entries(st.drafts).find(([, d]) => d.reference === p.reference); return e ? { draftNumber: +e[0], gross: e[1].net * 1.25 } : null; }
       case 'payment': st.payments.push(p); { const b = st.booked[p.invoiceNumber]; b.remainder -= p.amount; } return { voucher: st.payments.length };
       case 'status': return Object.fromEntries(p.numbers.map((n) => [n, { gross: st.booked[n].gross, remainder: st.booked[n].remainder }]));
     }

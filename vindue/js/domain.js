@@ -144,7 +144,7 @@ export function completeVisit(visit, { result, opId, by, at, note = '', price, c
 /** Admin-rettelse: altid sporbar, og ikke tilladt når besøget allerede er knyttet til en faktura. */
 export function correctVisit(visit, { by, at, status, price, reason }, invoiceLinks = []) {
   if (!reason) throw new Error('Rettelse kræver begrundelse');
-  if (invoiceLinks.some((l) => l.visitIds.includes(visit.id) && l.status !== 'fejl'))
+  if (invoiceLinks.some((l) => l.visitIds.includes(visit.id) && linkHoldsVisits(l)))
     throw new Error('Besøget er faktureret – ret via kreditnota i e-conomic');
   return { ...visit, status: status ?? visit.status, price: price ?? visit.price,
     history: [...visit.history, { at, by, action: 'rettelse', from: { status: visit.status, price: visit.price }, to: { status, price }, note: reason }] };
@@ -210,8 +210,10 @@ export function findDoubleBookings(visits) {
 
 /* ---------------- Faktureringskø ---------------- */
 /** Besøg der er udført, men endnu ikke (succesfuldt) knyttet til en faktura. */
+/** Binder linket sine besøg? Fejlede og erstattede links gør ikke (#111). */
+export const linkHoldsVisits = (l) => l.status !== 'fejl' && l.status !== 'erstattet';
 export function invoiceQueue(visits, invoiceLinks) {
-  const linked = new Set(invoiceLinks.filter((l) => l.status !== 'fejl').flatMap((l) => l.visitIds));
+  const linked = new Set(invoiceLinks.filter(linkHoldsVisits).flatMap((l) => l.visitIds));
   return visits.filter((v) => isBillable(v) && !linked.has(v.id));
 }
 

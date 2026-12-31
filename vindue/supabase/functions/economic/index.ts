@@ -34,6 +34,8 @@ async function eco(path: string, { method = 'GET', body, idem }: { method?: stri
 const all = async (path: string) => { const out: any[] = []; let url = path + (path.includes('?') ? '&' : '?') + 'pagesize=1000';
   for (let i = 0; i < 20 && url; i++) { const d = await eco(url); out.push(...(d.collection || [])); url = d.pagination?.nextPage ? d.pagination.nextPage.replace(API, '') : ''; } return out; };
 
+/** Filter på vores reference (SV-<link-id>). Kun sikre tegn tillades, så filtersyntaksen ikke kan brydes. */
+const refFilter = (reference: unknown) => { const r = String(reference || ''); if (!/^SV-[A-Za-z0-9_-]{1,240}$/.test(r)) throw new EcoError('Ugyldig reference'); return 'references.other$eq:' + encodeURIComponent(r); };
 const num = (v: unknown, name: string) => { const n = Number(v); if (!Number.isInteger(n) || n < 1 || n > 999999999) throw new EcoError(`Ugyldigt ${name}`); return n; };
 const str = (v: unknown, max: number) => (v == null ? undefined : String(v).slice(0, max) || undefined);
 const clean = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== ''));
@@ -99,10 +101,17 @@ const OPS: Record<string, (p: any) => Promise<unknown>> = {
       throw e;
     }
   },
-  /** Find bogført faktura ud fra vores reference (bruges hvis svar på bogføring gik tabt) */
+  /** Find bogført faktura ud fra vores reference (tabt svar, anden enhed). Flere med samme reference → { ambiguous } (appen gætter ikke). */
   async findBooked({ reference }) {
-    const d = await eco(`/invoices/booked?filter=references.other$eq:${encodeURIComponent(String(reference).slice(0, 250))}`);
-    const x = d.collection?.[0]; return x ? { invoiceNumber: x.bookedInvoiceNumber, gross: x.grossAmount, remainder: x.remainder } : null;
+    const xs = (await eco(`/invoices/booked?filter=${refFilter(reference)}`)).collection || [];
+    if (xs.length > 1) return { ambiguous: xs.length };
+    const x = xs[0]; return x ? { invoiceNumber: x.bookedInvoiceNumber, gross: x.grossAmount, remainder: x.remainder } : null;
+  },
+  /** Find kladde ud fra vores reference (#111: tabt svar på oprettelse efter mere end 1 time, afbrudt app). */
+  async findDraft({ reference }) {
+    const xs = (await eco(`/invoices/drafts?filter=${refFilter(reference)}`)).collection || [];
+    if (xs.length > 1) return { ambiguous: xs.length };
+    const x = xs[0]; return x ? { draftNumber: x.draftInvoiceNumber, gross: x.grossAmount } : null;
   },
   /** Status (restbeløb) for bogførte fakturaer */
   async status({ numbers }) {
