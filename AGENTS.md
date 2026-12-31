@@ -30,7 +30,7 @@ Vurdér kun det PR'en ændrer, men læs omkringliggende kode for at forstå det.
 | **P2** | Mindre fejl, manglende test af ny logik, glemt versionsbump, uklar kode med risiko. | Nej |
 | **P3** | Forslag og smag. | Nej |
 
-**Høj risiko** (kræver label `needs-jim` og Jims godkendelse af den aktuelle commit med hans eget GitHub-review "Approve", selv når alt er grønt):
+**Høj risiko** (kræver label `needs-jim` og Jims egen ejerhandling på den aktuelle commit, selv når alt er grønt. Indtil model A trykker Jim selv Merge på den SHA, ChatGPT har vurderet, og Claude merger aldrig. Efter model A er det Jims eget GitHub-review "Approve"):
 - databaseskema/migrationer (`vindue/supabase/`),
 - kundedata,
 - fakturering/e-conomic og betaling,

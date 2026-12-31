@@ -32,6 +32,7 @@ Workflows, scripts, prompt og skema hentes altid fra **`main`** (`pull_request_t
 **Høj risiko uden for de filer** (kundedata, fakturering, betaling, credentials, rettigheder) markeres med label `needs-jim` af Claude, ChatGPT eller Jim. Glemmer Claude det, giver Codex et P1-fund. Fakturalogikken i `services.js`/`app.js` beskyttes ikke via filer, fordi de rettes hele tiden.
 
 ### Jims godkendelse = GitHubs eget review
+- **Indtil model A:** alle PR'er oprettes fra Jims konto, så han er forfatter og kan ikke Approve, fordi GitHub ikke tillader at godkende sin egen PR. Ejerhandlingen er da, at Jim selv trykker **Merge** på GitHub (også i mobilappen) på den SHA, ChatGPT har vurderet. Claude merger aldrig en `needs-jim`-PR. Under den delte konto er det en procesregel, og det samme ville gælde et Approve. Punkterne nedenfor gælder efter model A.
 - **Godkend:** Jim trykker **Approve** på PR'en i GitHub (også på mobilen). GitHub binder reviewet til den commit, det er afgivet på. En ny commit kræver en ny godkendelse.
 - **Træk tilbage:** **Request changes** eller **Dismiss review**. Jims seneste afgørende review på PR'en tæller. Et afgivet review kan ikke slettes eller ændre tilstand, så historikken er kun til at føje til. Den hurtigste og sikreste måde er stadig at **lukke PR'en**.
 - **At fjerne `needs-jim` ophæver ikke kravet:** har labelen været sat én gang på PR'en, kræves Jims godkendelse.

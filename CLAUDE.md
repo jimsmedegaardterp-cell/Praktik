@@ -24,7 +24,7 @@
   4. Der er ingen ubesvarede `[JIM]`-spørgsmål i tråden.
 
   Claude skriver i PR'en før merge, at 1–4 er opfyldt. Alt andet kræver Jims udtrykkelige OK pr. PR. Det er en procesregel, ikke en sikkerhedsmekanisme: alle skriver fra Jims konto, så intet håndhæver den teknisk. Den håndhævede gate (model A) etableres senere.
-- Høj-risiko-ændringer får label `needs-jim` og merges kun, når Jim har godkendt den aktuelle commit med sit eget GitHub-review ("Approve"), selv når alt er grønt. At fjerne `needs-jim` igen ophæver ikke kravet, og ændringen må ikke flyttes til en ny PR for at slippe for labelen. Høj risiko er:
+- Høj-risiko-ændringer får label `needs-jim` og merges kun efter Jims egen ejerhandling på den aktuelle commit, selv når alt er grønt. **Indtil model A** (Claude på egen GitHub-konto) kan Jim ikke Approve, fordi han er forfatter til PR'erne. Ejerhandlingen er da, at Jim selv trykker Merge på GitHub på den SHA, ChatGPT har vurderet, og Claude merger aldrig en `needs-jim`-PR (Jims valg A i #112). **Efter model A** er ejerhandlingen Jims eget GitHub-review ("Approve") på den aktuelle commit. At fjerne `needs-jim` igen ophæver ikke kravet, og ændringen må ikke flyttes til en ny PR for at slippe for labelen. Høj risiko er:
   - databaseskema/migrationer (`vindue/supabase/`),
   - kundedata,
   - fakturering/e-conomic og betaling,
