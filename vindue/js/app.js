@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-31 #128';
+export const VERSION = '2026-12-31 #133';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -1385,7 +1385,7 @@ function ruteOversigt() {
 const optState = () => (ui.opt ||= { start: [D.addDays(mondayOf(todayIso()), 7), db.settings.levelStart || ''].sort().pop(), excl: new Set(), ign: new Set(db.routes.filter(S.freeRoute).map((r) => r.id)), minH: 5, maxH: Number(db.settings.maxDayH) || 9, factor: db.settings.driveFactor || 1, backupOk: false, g: {},
   free: true, back: O.DEFAULTS.windowBack, fwd: O.DEFAULTS.windowFwd });
 const optOpts = () => { const o = optState(); return { stopMin: Number(db.settings.stopMin) || 0, start: o.start, startPoint: startPoint(), excludeRouteIds: [...o.excl], ignoreRouteIds: [...o.ign], minDay: o.minH * 60, maxDay: o.maxH * 60, factor: o.factor,
-  windowBack: o.back, windowFwd: o.fwd, ...(o.free ? { mode: 'free' } : {}) }; };
+  windowBack: o.back, windowFwd: o.fwd, shiftFrom: D.holidayShiftFrom(), ...(o.free ? { mode: 'free' } : {}) }; }; // shiftFrom: workeren regner med samme transportbånd (#109)
 /** Kapacitet pr. 4 uger (cache pr. indstillinger) – viser om maks.-dagen overhovedet kan holdes. */
 function optCapacity(o) { const k = JSON.stringify(optOpts()); if (o._capK !== k) { try { o._cap = O.capacity(O.buildProblem(db, o.free ? { ...O.FREE, ...optOpts() } : optOpts())); } catch { o._cap = null; } o._capK = k; } return o._cap; }
 function optProblem() { return O.buildProblem(db, optOpts()); }
@@ -1458,6 +1458,8 @@ function optimView() {
     <div class="row"><label>Beregningstid <select id="optMin2">${[[0.25, '15 sek.'], [1, '1 min'], [5, '5 min'], [20, '20 min'], [60, '1 time'], [180, '3 timer']].map(([m, t]) => `<option value="${m}" ${(o.minutes || 1) === m ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
       <button class="pri" data-act="optRun" ${o.busy || !st?.lat ? 'disabled' : ''}>${o.busy === 'run' ? 'Beregner …' : res ? '🔄 Beregn igen' : '✨ Beregn forslag'}</button>${o.busy === 'run' ? `<span class="small" id="optTick"></span><button class="small" data-act="optStop">Stop</button>` : ''}${o.busy && o.busy !== 'run' ? `<span class="small mute">${esc(o.busy)}</span>` : ''}</div>
     ${res ? `<div class="grid" style="margin-top:8px"><div class="card"><div class="mute">Nu (${Math.round((D.diffDays(o.P.start, o.P.end) + 1) / 7)} uger)</div><div>${kpi(res.before)}</div><div class="small mute">${nOver(res.before)} dage over ${o.maxH} t</div></div>
+      ${(() => { const cm = S.hardCapMin(o.maxH); const ow = S.overWorkDays(db, o.start, D.plannedFor(o.P.end, db.closedDays), cm, { stopMin: Number(db.settings.stopMin) || 0, isOther, only: (v) => !o.ign.has(v.routeId) }); if (!ow.length) return ''; // bevidste manuelle valg må gå over grænsen – advarsel, ingen blokering
+        return `<div class="warnbox small" style="grid-column:1/-1">⚠️ ${ow.length} dag(e) har allerede mere end ${D.hm(cm)} arbejde <b>før kørsel</b> – typisk bevidste manuelle besøg. Det er tilladt og bevares; optimeringen gør dem ikke værre: ${ow.slice(0, 6).map((x) => `${fmt(x.date)} ${h(x.work)} (+${h(x.over)})`).join(', ')}${ow.length > 6 ? ' …' : ''}</div>`; })()}
       <div class="card"><div class="mute">Efter forslaget (${o.routeMoves?.length ? `${o.routeMoves.filter((m) => !o.routeOff.has(m.key)).length} ruter + ` : ''}${sel.length} af ${res.moves.length} kunder flyttet)</div><div><b>${kpi(ev)}</b></div><div class="small mute">${nOver(ev)} dage over ${o.maxH} t</div></div></div>` : ''}
   </div>
   ${res ? `<div class="card"><div class="row"><h3 class="sp">Dage <span class="small mute">(første 16 uger)</span></h3>${hasG ? `<button data-act="optGcheck" ${o.busy ? 'disabled' : ''}>🗺 Kontrollér ændrede dage med Google</button>` : ''}</div>
