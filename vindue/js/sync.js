@@ -112,6 +112,23 @@ const isFinal = (v) => !!v && v.status !== 'planlagt';
 const mergeHistory = (a = [], b = []) => { const seen = new Set(); const out = []; for (const h of [...a, ...b]) { const k = canon(h); if (!seen.has(k)) { seen.add(k); out.push(h); } }
   return out.sort((x, y) => (String(x.at) < String(y.at) ? -1 : String(x.at) > String(y.at) ? 1 : 0)); };
 const autoAt = (d) => Date.parse(d?.settings?.economic?.autoDeviceAt) || 0;
+/**
+ * Fakturalinks: en senere fase i e-conomic må ikke rulles tilbage af en ændring på en anden enhed (ellers kan samme besøg faktureres igen).
+ * krediteret (kun fra bogført) > bogført > annulleret (kladden er bevist slettet) > kladde > afventer > fejl > kobling > erstattet.
+ */
+const INV_RANK = { erstattet: 0, kobling: 1, fejl: 2, afventer: 3, kladde: 4, annulleret: 5, bogført: 6, krediteret: 7 };
+function mergeInvoice(L, Sv) {
+  const rl = INV_RANK[L.status] ?? 0, rs = INV_RANK[Sv.status] ?? 0; const [win, other] = rs > rl ? [Sv, L] : [L, Sv]; const d = { ...win };
+  if (L.archived || Sv.archived) { d.archived = true; d.archivedFrom = win.archivedFrom ?? other.archivedFrom; } // et gammelt regnskabs faktura må ikke vågne op i det nye
+  for (const k of ['paymentRegistered', 'sentBy', 'invoiceNumber', 'draftNumber', 'gross']) if (d[k] == null && other[k] != null) d[k] = other[k];
+  if (win.status === other.status && other.released) d.released = true; // besøgene er frigivet på den anden enhed
+  const rem = mergeHistory(Sv.reminders, L.reminders); if (rem.length) d.reminders = rem;
+  // to forskellige bogførte numre for samme link = mulig dobbeltfaktura: begge bevares og vises
+  const alt = [...new Set([...(L.altInvoiceNumbers || []), ...(Sv.altInvoiceNumbers || []), L.invoiceNumber, Sv.invoiceNumber])].filter((n) => n != null && n !== d.invoiceNumber).sort((a, b) => a - b);
+  if (alt.length) d.altInvoiceNumbers = alt;
+  const note = (rl === rs ? `begge "${L.status}" – enhedens ændring vinder` : `faktura: "${win.status}" vinder over "${other.status}"`) + (alt.length ? ` – FLERE FAKTURANUMRE: ${[d.invoiceNumber, ...alt].join(', ')}` : '');
+  return canon(d) === canon(Sv) ? { take: 'server', note } : { take: canon(d) === canon(L) ? 'local' : 'merge', data: d, deleted: false, note };
+}
 export function resolveConflict(local, server) {
   const L = local.deleted ? null : local.data; const Sv = !server || server.deleted ? null : server.data;
   if (!Sv && !L) return { take: 'server', note: 'slettet begge steder' };
@@ -127,6 +144,7 @@ export function resolveConflict(local, server) {
     return { take: 'local', data: withHist(L, Sv), deleted: false, note: `begge "${L.status}" – enhedens ændring vinder` };
   }
   if (!L) return { take: 'server', note: 'ændret på en anden enhed – ikke slettet' };
+  if (local.kind === 'invoice' && Sv) return mergeInvoice(L, Sv);
   // indstillingerne er én post: et nyere skift af automatik-enhed må ikke rulles tilbage af en anden ændring på den gamle enhed (#117 R4)
   if (local.kind === 'settings' && autoAt(Sv) > autoAt(L)) { const { autoDevice, autoDeviceName, autoDeviceAt } = Sv.settings.economic;
     return { take: 'merge', data: { ...L, settings: { ...L.settings, economic: { ...L.settings?.economic, autoDevice, autoDeviceName, autoDeviceAt } } }, deleted: false, note: 'ændret begge steder – enhedens ændring vinder, men det nyeste valg af automatik-enhed er beholdt' }; }
