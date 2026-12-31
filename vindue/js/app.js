@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-31 #128';
+export const VERSION = '2026-12-31 #129';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -1385,7 +1385,7 @@ function ruteOversigt() {
 const optState = () => (ui.opt ||= { start: [D.addDays(mondayOf(todayIso()), 7), db.settings.levelStart || ''].sort().pop(), excl: new Set(), ign: new Set(db.routes.filter(S.freeRoute).map((r) => r.id)), minH: 5, maxH: Number(db.settings.maxDayH) || 9, factor: db.settings.driveFactor || 1, backupOk: false, g: {},
   free: true, back: O.DEFAULTS.windowBack, fwd: O.DEFAULTS.windowFwd });
 const optOpts = () => { const o = optState(); return { stopMin: Number(db.settings.stopMin) || 0, start: o.start, startPoint: startPoint(), excludeRouteIds: [...o.excl], ignoreRouteIds: [...o.ign], minDay: o.minH * 60, maxDay: o.maxH * 60, factor: o.factor,
-  windowBack: o.back, windowFwd: o.fwd, ...(o.free ? { mode: 'free' } : {}) }; };
+  windowBack: o.back, windowFwd: o.fwd, shiftFrom: D.holidayShiftFrom(), ...(o.free ? { mode: 'free' } : {}) }; }; // shiftFrom: workeren regner med samme transportbånd (#109)
 /** Kapacitet pr. 4 uger (cache pr. indstillinger) – viser om maks.-dagen overhovedet kan holdes. */
 function optCapacity(o) { const k = JSON.stringify(optOpts()); if (o._capK !== k) { try { o._cap = O.capacity(O.buildProblem(db, o.free ? { ...O.FREE, ...optOpts() } : optOpts())); } catch { o._cap = null; } o._capK = k; } return o._cap; }
 function optProblem() { return O.buildProblem(db, optOpts()); }
