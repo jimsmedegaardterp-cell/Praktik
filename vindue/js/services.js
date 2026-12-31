@@ -984,6 +984,14 @@ export function optApplyCheck(db, user, fm, { startIso, untilIso, todayIso, leve
   return { violations: violations.sort((p, q) => (p.d < q.d ? -1 : 1)), diag: diag.sort((p, q) => (p.d < q.d ? -1 : 1)), after, base };
 }
 
+/** #114: bevidste manuelle valg må gå over grænsen – appen advarer uden at blokere. De af `dates`, hvis tid (arbejde + kørsel,
+ *  samme mål som kapacitetskontrollen) er over capMin: [{ d, total, over }]. */
+export function overCapDays(db, dates, capMin, measure = {}) {
+  const out = [];
+  for (const d of [...new Set(dates)].filter(Boolean).sort()) { const t = Math.round(dayTotals(db, d, d, measure)[d]?.total || 0); if (t > capMin) out.push({ d, total: t, over: t - capMin }); }
+  return out;
+}
+
 /** Perioder med lukkede hverdage (til visning). */
 export function holidayPeriods(db, fromIso, toIso) {
   const isWk = (d) => D.weekday(d) < 5; const days = []; for (let d = fromIso; d <= toIso; d = D.addDays(d, 1)) if (isWk(d) && D.isClosedDay(d, db.closedDays || [])) days.push(d);

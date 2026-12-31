@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-31 #128';
+export const VERSION = '2026-12-31 #129';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -95,7 +95,7 @@ const pill = (st) => `<span class="pill ${STATUS[st]?.[1] ?? ''}">${esc(STATUS[s
 const PAY = { bank: 'Bankoverførsel', mobilepay: 'MobilePay', betalingsservice: 'Betalingsservice', kontant: 'Kontant' };
 const INV = { afventer: 'warn', kladde: '', bogført: 'ok', fejl: 'bad' };
 
-function toast(msg) { const t = document.getElementById('toast'); t.textContent = msg; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), 3200); }
+function toast(msg) { const t = document.getElementById('toast'); t.textContent = msg; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), msg.includes('⚠️') ? 9000 : 3200); }
 const $view = document.getElementById('view');
 
 /* ---------------- Faner ---------------- */
@@ -525,6 +525,9 @@ function fitTimeline() {
 /** Hele dagen som én tur: arbejde + kørsel (dagsplanens Google-tal hvis gemt, ellers luftlinje-skøn i bedste rækkefølge). */
 /** Dagens besøg for den, der pudser (uden aflyste og uden Tagrenderens – den udføres af en anden). */
 const isOther = (v) => S.freeRoute(route(v.routeId));
+// #114: et bevidst manuelt valg må lægge en dag over grænsen (også 9 t) – valget gemmes, og der vises en konkret advarsel (ingen blokering)
+const overCapNote = (dates) => { const cm = S.hardCapMin(db.settings.maxDayH); const ow = S.overCapDays(db, dates, cm, { start: startPoint(), factor: db.settings.driveFactor || 1, stopMin: Number(db.settings.stopMin) || 0, isOther });
+  return ow.length ? ` · ⚠️ ${ow.map((x) => `${fmt(x.d)} bliver ${D.hm(x.total)} (${D.hm(x.over)} over ${D.hm(cm)})`).join(', ')} – valget er gemt` : ''; };
 /** Længste arbejdsdag (arbejde + kørsel), før slutningen af turen rykkes til næste dag. */
 const capMin = () => (Number(db.settings.maxDayH) || 9) * 60;
 const levelOpts = () => (db.settings.levelDays === false ? null : { fromIso: db.settings.levelStart || null, capMin: capMin(), start: startPoint(), isOther, factor: db.settings.driveFactor || 1, stopMin: Number(db.settings.stopMin) || 0 });
@@ -636,7 +639,7 @@ function routeDropDialog(id, rid, day) {
     <label><input type="radio" name="mode" value="once" checked> <b>Kun denne gang</b> – køres med ${esc(r.name)} ${fmt(day)}; næste gang som normalt${old ? ` på ${esc(old.name)}` : ''}</label>
     <label><input type="radio" name="mode" value="perm" ${a?.intervalWeeks ? '' : 'disabled'}> <b>Fremover</b> – kunden flyttes til ${esc(r.name)} og kommer med den hver gang (fra ${fmt(day)})</label>
     ${fits ? '' : `<p class="small warn-t">⚠ Kundens interval (${a.intervalWeeks} uger) passer ikke med rutens (${r.intervalWeeks} uger) – fremover kan kunden ikke altid følge ruten.</p>`}`,
-  (f) => { S.moveVisitToRoute(db, ui.user, id, rid, day, f.mode === 'perm'); toast(f.mode === 'perm' ? `${c.name} kører nu med ${r.name} fremover` : `${c.name} kører med ${r.name} ${fmt(day)} – kun denne gang`); });
+  (f) => { S.moveVisitToRoute(db, ui.user, id, rid, day, f.mode === 'perm'); toast((f.mode === 'perm' ? `${c.name} kører nu med ${r.name} fremover` : `${c.name} kører med ${r.name} ${fmt(day)} – kun denne gang`) + overCapNote([day])); });
 }
 function moveDialog(id, newDate) {
   const v = db.visits.find((x) => x.id === id);
@@ -649,7 +652,7 @@ function moveDialog(id, newDate) {
     if (D.isClosedDay(f.date, db.closedDays) && !confirm('Datoen er en lukkedag/weekend. Flyt alligevel?')) return false;
     S.moveVisit(db, ui.user, id, f.date, f.mode);
     if (f.notify) await S.sendSms(db, ui.user, { customerId: v.customerId, text: `Hej ${cust(v.customerId).name.split(' ')[0]}. Vores besøg er flyttet til ${fmt(f.date)}. Svar gerne hvis det ikke passer. Mvh. Sindal Vinduespolering` }, sms);
-    toast(f.mode === 'shift' ? 'Flyttet permanent – også senere besøg' : 'Flyttet – kun denne gang');
+    toast((f.mode === 'shift' ? 'Flyttet permanent – også senere besøg' : 'Flyttet – kun denne gang') + overCapNote([f.date]));
   });
 }
 
@@ -672,6 +675,7 @@ function bulkDialog(vs, title, presetDate) {
     }
     S.audit(db, ui.user.id, 'visits.bulk', '-', { mode: f.mode, n: vs.length });
     ui.sel = new Set();
+    if (f.mode === 'keep' || f.mode === 'shift') { const n = overCapNote([f.date]); if (n) toast(`${vs.length} besøg flyttet til ${fmt(f.date)}` + n); }
     if (f.sms && f.mode !== 'udfoert') setTimeout(() => smsListDialog(vs, f.mode === 'skip' ? null : f.date), 50);
   });
 }
@@ -938,7 +942,7 @@ function applyFerie(label, mode) {
   if (mode === 'move') { const to = D.nextWorkday(D.addDays(b, 1), db.closedDays);
     for (const v of db.visits) if ((v.status === 'planlagt' || v.status === 'udsat') && v.plannedDate >= a && v.plannedDate <= b) { v.history.push({ at: new Date().toISOString(), by: ui.user.id, action: 'flyttet', from: v.plannedDate, to, mode: 'ferie' }); v.plannedDate = to; moved++; } }
   S.audit(db, ui.user.id, 'calendar.closed', `${a}..${b}`, { label, moved });
-  toast(`${label} ${fmt(a)}${a !== b ? '–' + fmt(b) : ''} indsat${moved ? ` · ${moved} besøg flyttet til ${fmt(D.nextWorkday(D.addDays(b, 1), db.closedDays))}` : ''}`);
+  toast(`${label} ${fmt(a)}${a !== b ? '–' + fmt(b) : ''} indsat${moved ? ` · ${moved} besøg flyttet til ${fmt(D.nextWorkday(D.addDays(b, 1), db.closedDays))}` : ''}` + (moved ? overCapNote([D.nextWorkday(D.addDays(b, 1), db.closedDays)]) : ''));
 }
 
 /** Klik på kanten af en rute: menu med muligheder. */
@@ -1199,17 +1203,17 @@ const extrasHtml = (v, d, done) => { const xs = done ? (v.extras || []) : (d.ext
   return `${xs.map((x, i) => `<div class="extra">➕ ${esc(x.text)} · ${kr(Number(x.price) || 0)}${x.min ? ` · ${x.min} min` : ''}${fastPill(x)}${done ? '' : ` <a href="#" data-act="extraDel" data-id="${v.id}" data-i="${i}" title="Fjern">✕</a>`}</div>`).join('')}${done ? '' : `<button type="button" class="link small" data-act="extraAdd" data-id="${v.id}">+ Ekstra opgave</button>`}`; };
 /** Udfør beslutninger for besøg: [{ v, d }] → { done, moved, conflicts } */
 function applyDecisions(pairs) {
-  const ent = []; let moved = 0;
+  const ent = []; let moved = 0; const movedTo = [];
   for (const { v, d } of pairs) {
     const split = d.split ?? defaultSplit(v); const extras = (d.extras || []).filter((x) => x.text);
     if (d.result === 'udfoert') ent.push({ visitId: v.id, result: 'udfoert', service: d.service, split, extras });
     else if (d.result === 'kontant') ent.push({ visitId: v.id, result: 'udfoert', service: d.service, split, extras, cashAmount: d.cashAmount ?? Math.round(D.visitTotal({ ...v, extras }) * 125) / 100, payMethod: 'kontant' });
     else if ((d.skip || 'skip') === 'skip') ent.push({ visitId: v.id, result: 'aflyst', note: 'Sprunget over' });
     else if (d.skip === 'forgaeves') ent.push({ visitId: v.id, result: 'forgaeves', note: 'Forgæves besøg' });
-    else { S.moveVisit(db, ui.user, v.id, d.skip === 'reinsert' ? D.nextWorkday(D.addDays(v.plannedDate, 1), db.closedDays) : d.moveDate, d.skip === 'shift' ? 'shift' : 'keep'); moved++; }
+    else { const to = d.skip === 'reinsert' ? D.nextWorkday(D.addDays(v.plannedDate, 1), db.closedDays) : d.moveDate; S.moveVisit(db, ui.user, v.id, to, d.skip === 'shift' ? 'shift' : 'keep'); moved++; movedTo.push(to); }
   }
   const r = S.finishRoute(db, ui.user, ent); for (const { v } of pairs) { delete vdraft()[v.id]; if (isAdmin()) { const nv = db.visits.find((x) => x.id === v.id); if (nv?.flag) delete nv.flag; } }
-  return { ...r, moved };
+  return { ...r, moved, movedTo };
 }
 const doneRes = (v) => (v.status === 'udfoert' || v.status === 'delvis' ? (v.completion?.cashPaid ? 'kontant' : 'udfoert') : 'spring');
 function nextInSeries(v) {
@@ -2190,8 +2194,8 @@ document.addEventListener('click', async (e) => {
       <div class="row" style="margin-top:10px"><button type="button" class="bad" data-act="delAgreement" data-id="${a.id}">🗑 Slet aftale</button></div>`, (f) => {
         const err = saveAgreement(a, a.customerId, a.addressId, f); if (err) return err;
         if (f.nextDate) { const nv = nextOpen(a.id);
-          if (nv && nv.plannedDate !== f.nextDate) { S.moveVisit(db, ui.user, nv.id, f.nextDate, f.nextMode === 'keep' || !a.intervalWeeks ? 'keep' : 'shift'); toast('Næste besøg flyttet til ' + fmt(f.nextDate)); }
-          else if (!nv) { try { const v = D.manualVisit(a, f.nextDate, db.visits); v.routeId = a.routeId || null; db.visits.push(v); S.audit(db, ui.user.id, 'visit.book', v.id); toast('Besøg booket ' + fmt(f.nextDate)); } catch (e2) { return e2.message; } } }
+          if (nv && nv.plannedDate !== f.nextDate) { S.moveVisit(db, ui.user, nv.id, f.nextDate, f.nextMode === 'keep' || !a.intervalWeeks ? 'keep' : 'shift'); toast('Næste besøg flyttet til ' + fmt(f.nextDate) + overCapNote([f.nextDate])); }
+          else if (!nv) { try { const v = D.manualVisit(a, f.nextDate, db.visits); v.routeId = a.routeId || null; db.visits.push(v); S.audit(db, ui.user.id, 'visit.book', v.id); toast('Besøg booket ' + fmt(f.nextDate) + overCapNote([f.nextDate])); } catch (e2) { return e2.message; } } }
       }); }
       case 'delAgreement': { const a = db.agreements.find((x) => x.id === id); if (!a || !confirm(`Slet aftalen "${a.service}"? Fremtidige planlagte besøg fjernes. Udførte besøg og fakturaer bevares.`)) return;
         const r = S.deleteAgreement(db, ui.user, id, todayIso()); document.getElementById('dlg').close(); toast(`Aftalen er slettet · ${r.removedVisits} planlagte besøg fjernet`); break; }
@@ -2291,7 +2295,7 @@ document.addEventListener('click', async (e) => {
         return openDlg(`<h2>Flyt nogle kunder fra ${esc(route(rid).name)} ${fmt(day)}</h2><p class="small mute">Kun denne gang: kundernes plads i ruten og rytmen fremover ændres ikke.</p>
           ${vs2.map((v) => `<label class="chk"><input type="checkbox" name="v_${v.id}"> ${esc(cust(v.customerId).name)} <span class="small mute">${esc(addr(v.addressId)?.street)}</span></label>`).join('')}
           <label><span>Ny dato</span><input type="date" name="date" required value="${D.nextWorkday(D.addDays(day, 1), db.closedDays)}"></label>`,
-          (f) => { const pick = vs2.filter((v) => f['v_' + v.id]); if (!pick.length) return 'Vælg mindst én kunde'; for (const v of pick) S.moveVisit(db, ui.user, v.id, f.date, 'keep'); toast(`${pick.length} kunder flyttet til ${fmt(f.date)} (kun denne gang)`); }); }
+          (f) => { const pick = vs2.filter((v) => f['v_' + v.id]); if (!pick.length) return 'Vælg mindst én kunde'; for (const v of pick) S.moveVisit(db, ui.user, v.id, f.date, 'keep'); toast(`${pick.length} kunder flyttet til ${fmt(f.date)} (kun denne gang)` + overCapNote([f.date])); }); }
       case 'gForgot': { const em = document.querySelector('#gform input[name=email]')?.value.trim(); if (!em) return toast('Skriv din e-mail først'); await cloud.resetPassword(em); toast('Vi har sendt et link til ' + em); return; }
       case 'gBack': gate = 'login'; break;
       case 'gLogout': case 'logout': return logout();
@@ -2384,7 +2388,7 @@ document.addEventListener('click', async (e) => {
         const bad = plan.find(({ d }) => d.result === 'spring' && (d.skip === 'move' || d.skip === 'shift') && !d.moveDate); if (bad) return toast(`Vælg ny dato for ${cust(bad.v.customerId).name}`);
         if (!confirm(`Færdigmeld ${plan.length} kunder? Udførte går i faktureringskøen.`)) return;
         const r = applyDecisions(plan); ui.sel = new Set();
-        toast(`${r.done} færdigmeldt${r.moved ? `, ${r.moved} flyttet` : ''}${r.conflicts.length ? ', ' + r.conflicts.length + ' konflikter' : ''}`); break; }
+        toast(`${r.done} færdigmeldt${r.moved ? `, ${r.moved} flyttet` : ''}${r.conflicts.length ? ', ' + r.conflicts.length + ' konflikter' : ''}` + overCapNote(r.movedTo || [])); break; }
       case 'dayMenu': document.getElementById('dlg').open && document.getElementById('dlg').close(); return bulkDialog(db.visits.filter((v) => v.plannedDate === b.dataset.d && (!ui.calRoute || v.routeId === ui.calRoute)), `Hele ${fmt(b.dataset.d)}`);
       case 'bulk': return bulkDialog(ui._stops.filter((v) => ui.sel.has(v.id)), `${route(ui.route).name} ${fmt(ui.day)}`);
       case 'selAll': { const all = ui._stops.every((v) => ui.sel.has(v.id)); ui._stops.forEach((v) => (all ? ui.sel.delete(v.id) : ui.sel.add(v.id))); break; }
@@ -2416,7 +2420,7 @@ document.addEventListener('click', async (e) => {
       case 'defEmpAll': { const e = emp(defaultEmp()); const rs = db.routes.filter((r) => !/tagrende/i.test(r.name) && r.employeeId !== e.id); if (!rs.length) return toast('Alle ruter har allerede ' + e.name);
         if (!confirm(`Sæt ${e.name} på ${rs.length} ruter? (Tagrenderens røres ikke.)`)) return; for (const r of rs) r.employeeId = e.id; S.audit(db, ui.user.id, 'route.employeeAll', e.id, { n: rs.length }); toast(`${e.name} er sat på ${rs.length} ruter`); break; }
       case 'addRoute': db.routes.push({ id: S.uid('r'), name: `Ny rute ${db.routes.length + 1}`, employeeId: defaultEmp(), intervalWeeks: 4, anchorDate: D.nextWorkday(todayIso()) }); break;
-      case 'bookVisit': { const a = db.agreements.find((x) => x.id === id); return openDlg(`<h2>Book besøg – ${esc(cust(a.customerId).name)}</h2><p class="small">${esc(a.service)} · ${esc(addr(a.addressId)?.street)}</p><label><span>Dato</span><input type="date" name="date" required value="${D.nextWorkday(D.addDays(todayIso(), 1), db.closedDays)}"></label><label><span>Rute (valgfri)</span><select name="routeId"><option value="">Ingen</option>${db.routes.map((r) => `<option value="${r.id}" ${r.id === a.routeId ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select></label>`, (f) => { const v = D.manualVisit(a, f.date, db.visits); v.routeId = f.routeId || null; db.visits.push(v); S.audit(db, ui.user.id, 'visit.book', v.id); toast('Besøg booket'); }); }
+      case 'bookVisit': { const a = db.agreements.find((x) => x.id === id); return openDlg(`<h2>Book besøg – ${esc(cust(a.customerId).name)}</h2><p class="small">${esc(a.service)} · ${esc(addr(a.addressId)?.street)}</p><label><span>Dato</span><input type="date" name="date" required value="${D.nextWorkday(D.addDays(todayIso(), 1), db.closedDays)}"></label><label><span>Rute (valgfri)</span><select name="routeId"><option value="">Ingen</option>${db.routes.map((r) => `<option value="${r.id}" ${r.id === a.routeId ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select></label>`, (f) => { const v = D.manualVisit(a, f.date, db.visits); v.routeId = f.routeId || null; db.visits.push(v); S.audit(db, ui.user.id, 'visit.book', v.id); toast(`Besøg booket ${fmt(f.date)}` + overCapNote([f.date])); }); }
       case 'print': window.print(); return;
       case 'routesAll': ui.routeMaster = false; ui.route = null; ui.sel = new Set(); ui.tab = 'kunder'; ui.kView = 'ruter'; break;
       case 'backup': db.settings.lastBackupAt = new Date().toISOString(); download(`sindal-vinduespolering-backup-${todayIso()}.json`, db); S.audit(db, ui.user.id, 'backup.export', '-'); toast('Backup downloadet – gem filen et sikkert sted (den indeholder kundedata)'); break;
