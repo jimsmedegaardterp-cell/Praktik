@@ -225,3 +225,36 @@ test('fortryd genskaber ikke en gang i serien dannet efter optimeringen, som er 
   assert.deepEqual(mine, ['2027-01-04', '2027-02-01', '2027-03-01', '2027-03-29', '2027-04-26', '2027-05-24', '2027-06-21', '2027-07-19', '2027-09-13', '2027-10-18'],
     'gamle rytme fyldt (19/7, 13/9), 16/8 udeladt som den slettede gang, den flyttede gang bevaret');
 });
+
+test('fortryd uden ændringer bagefter giver præcis den tidligere plan – også med et hul, der fandtes før optimeringen', () => {
+  const db = seedDb(T); const a = ag4(db); a.anchorDate = '2027-01-04'; a.seasonMonths = []; delete a.idPrefix;
+  db.visits = db.visits.filter((v) => v.agreementId !== a.id); S.planAhead(db, '2027-07-04', T);
+  db.visits = db.visits.filter((v) => !(v.agreementId === a.id && v.rhythmDate === '2027-03-01')); // hul fra før (fx en tidligere sletning)
+  const orig = clone(db.visits.filter((v) => v.agreementId === a.id)); assert.equal(orig.length, 6);
+  const o1 = op(db, () => S.applyRouteMoves(db, admin, [{ agreementIds: [a.id], addressId: a.addressId, anchors: { [a.id]: '2027-01-11' } }], D.addDays(T, 7), '2027-07-04', {}));
+  const r = S.undoOps(db, admin, [o1], T);
+  assert.equal(r.regenerated, 0); assert.deepEqual(r.conflicts, []);
+  const byId = (xs) => xs.map((v) => v.id + '@' + v.rhythmDate + '@' + v.plannedDate).sort();
+  assert.deepEqual(byId(db.visits.filter((v) => v.agreementId === a.id)), byId(orig), 'præcis de 6 oprindelige besøg – hullet 1/3 består');
+  S.planAhead(db, D.addDays(T, 120)); assert.deepEqual(byId(db.visits.filter((v) => v.agreementId === a.id)), byId(orig), 'også efter genindlæsning');
+});
+
+test('optimering, der selv forlængede horisonten (uden Planlæg mere bagefter): fortryd giver præcis den tidligere plan', () => {
+  const db = base(); const orig = clone(db); const a = ag4(db); const o1 = optimize(db, a, 7, D.addDays(T, 250));
+  assert.ok(openOf(db, a.id).at(-1) > openOf(orig, a.id).at(-1), 'operationen forlængede horisonten');
+  const r = S.undoOps(db, admin, [o1], T); assert.equal(r.regenerated, 0); assert.deepEqual(r.conflicts, []);
+  const ids = (x) => x.visits.filter((v) => v.agreementId === a.id).map((v) => v.id + '@' + v.plannedDate).sort();
+  assert.deepEqual(ids(db), ids(orig));
+});
+
+test('slettet gang i den forlængelse, operationen selv dannede, kommer ikke igen, selvom Planlæg mere bagefter udvidede horisonten', () => {
+  const db = base(); const orig = clone(db); const a = ag4(db); const o1 = optimize(db, a, 7, D.addDays(T, 250));
+  const oldEnd = openOf(orig, a.id).at(-1);
+  const ext = o1.delta.visits.filter((e) => e.add && e.add.agreementId === a.id && e.add.rhythmDate > D.addDays(oldEnd, 14)).map((e) => e.add).sort((x, y) => (x.rhythmDate < y.rhythmDate ? -1 : 1));
+  assert.ok(ext.length >= 2, 'forlængelse med mindst to gange');
+  S.planAhead(db, D.addDays(T, 300), T); db.visits = db.visits.filter((v) => v.id !== ext[0].id); // slettet siden
+  S.undoOps(db, admin, [o1], T);
+  const mine = db.visits.filter((v) => v.agreementId === a.id).map((v) => v.rhythmDate).sort();
+  assert.ok(!mine.some((d) => Math.abs(D.diffDays(d, ext[0].rhythmDate)) <= 14), 'den slettede gang kommer ikke igen');
+  assert.ok(mine.some((d) => Math.abs(D.diffDays(d, ext[1].rhythmDate)) <= 14), 'de øvrige i forlængelsen fyldes i den gamle rytme');
+});

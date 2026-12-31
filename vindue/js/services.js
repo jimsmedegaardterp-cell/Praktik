@@ -536,8 +536,9 @@ export function undoDelta(db, delta, todayIso, out = { reverted: 0, restored: 0,
     const pristine = v.status === 'planlagt' && !v.manual && !v.completion && !(v.history || []).length && Object.keys(v).every((k) => gen.has(k)) && v.price === a?.price && v.service === a?.service && v.durationMin === (a?.durationMin ?? 15);
     if (pristine) { drop.add(v.id); out.removed++; } else conflict('besøg', v.id, 'dannet efter optimeringen og ændret siden');
   }
-  // vinduet, operationen (og besøg dannet bagefter i dens rytme) dækkede for hver aftale, før de fjernes – fyldes nedenfor i den gamle rytme
-  const win = new Map(); for (const v of db.visits) if (drop.has(v.id) && v.agreementId && !agBlocked.has(v.agreementId)) { const d = key(v), w = win.get(v.agreementId);
+  // vinduet, som besøg dannet BAGEFTER i operationens rytme (fx "Planlæg mere") dækkede for hver aftale – fyldes nedenfor i den gamle rytme.
+  // Operationens egne besøg er allerede ført tilbage én til én ovenfor (så et hul, der fandtes før operationen, består)
+  const win = new Map(); for (const v of db.visits) if (drop.has(v.id) && !inDelta.has(v.id) && v.agreementId && !agBlocked.has(v.agreementId)) { const d = key(v), w = win.get(v.agreementId);
     if (!w) win.set(v.agreementId, { lo: d, hi: d }); else { if (d < w.lo) w.lo = d; if (d > w.hi) w.hi = d; } }
   // gange slettet efter operationen må ikke komme igen: operationens egne besøg, der mangler nu, og huller i serien dannet i dens rytme
   const tomb = new Map(); const addT = (agId, d) => (tomb.get(agId) || tomb.set(agId, []).get(agId)).push(d);
@@ -549,13 +550,16 @@ export function undoDelta(db, delta, todayIso, out = { reverted: 0, restored: 0,
     const ks = [...ids].filter((id) => id.startsWith(pre + '#')).map((id) => Number(id.slice(pre.length + 1))).filter(Number.isInteger);
     if (ks.length && after.intervalWeeks) { const have = new Set(ks); for (let k = Math.min(...ks); k < Math.max(...ks); k++) if (!have.has(k)) { const r = D.rhythmDate(after, k); if (D.inSeason(after, r)) addT(agId, r); } }
   }
+  const oldEnd = new Map(); for (const e of delta.visits) if (e.del) { const d = key(e.del), m = oldEnd.get(e.del.agreementId); if (!m || d > m) oldEnd.set(e.del.agreementId, d); }
   db.visits = db.visits.filter((v) => !drop.has(v.id)).concat(push);
-  // samme undo: aftalens gange i den tilbageførte rytme over hele det berørte vindue – hver gang dækkes af præcis ét besøg (samme id,
+  // samme undo: aftalens gange i den tilbageførte rytme over det vindue – hver gang dækkes af præcis ét besøg (samme id,
   // ellers det nærmeste inden for en halv periode: bevaret, flyttet, afsluttet eller slettet siden); kun udækkede gange dannes, så der
   // hverken mangler eller står dobbelte gange efter fortryd eller efter genindlæsning
   for (const [agId, w] of win) {
     const a = db.agreements.find((x) => x.id === agId); if (!a?.active || !a.intervalWeeks) continue;
-    const h = half(agId); const lo = D.addDays(w.lo, 1 - h), hi = D.addDays(w.hi, h - 1);
+    // fra lige efter den gamle plans sidste gang (som operationen fjernede) – så et hul, der fandtes før operationen, består,
+    // mens horisonten, operationen og "Planlæg mere" bagefter udvidede, fyldes uden mellemrum
+    const h = half(agId); const end = oldEnd.get(agId); const lo = end ? D.addDays(end, 1) : D.addDays(w.lo, 1 - h), hi = D.addDays(w.hi, h - 1);
     const covers = [...db.visits.filter((v) => v.agreementId === agId).map((v) => ({ id: v.id, d: key(v) })), ...(tomb.get(agId) || []).map((d) => ({ id: null, d }))];
     const occ = D.generateVisits(a, lo < a.anchorDate ? a.anchorDate : lo, hi, [], db.closedDays); const used = new Set(); const rest = [];
     for (const o of occ) { const c = covers.find((x) => x.id === o.id); if (c) used.add(c); else rest.push(o); }
