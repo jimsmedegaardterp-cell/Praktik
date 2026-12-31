@@ -80,7 +80,7 @@ export class SupabaseCloud {
       } else {
         const { data, error } = await this.c.from('records').insert({ org_id: orgId, kind: r.kind, id: r.id, ...body }).select('updated_at');
         if (!error) return { ok: true, updated_at: data[0].updated_at };
-        if (error.code !== '23505') err(error); // 23505 = findes allerede → konflikt
+        if (error.code !== '23505' && error.code !== '42501') err(error); // 23505 = findes allerede → konflikt; 42501 = ikke tilladt → hent (ses den ikke: adgang ændret)
       }
       const { data: cur, error: e2 } = await this.c.from('records').select(sel).eq('org_id', orgId).eq('kind', r.kind).eq('id', r.id).maybeSingle();
       err(e2); return { ok: false, server: cur || null };

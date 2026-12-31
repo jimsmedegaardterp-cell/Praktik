@@ -236,6 +236,55 @@ test('medarbejder kan ikke ændre adgangslisten, heller ikke med en ældre app-v
   assert.ok(res[0].ok); assert.deepEqual(row().emps, before, 'adgangslisten er uændret'); assert.equal(row().data.note, 'x', 'dataændringen er skrevet');
 });
 
+// ---- Medarbejderes skrivninger begrænses som i databasen (records_guard): ingen indirekte adgangsændring via besøgsdata ----
+async function threeDevices() {
+  const t = await twoDevices(); const e3 = freshDb(); const e3S = new SY.SyncEngine({ backend: t.server.as('medarbejder', 'e3'), state: { orgId: 'o' }, role: 'medarbejder' }); await e3S.sync(e3);
+  t.pc.routes.find((r) => r.id === 'r2').employeeId = 'e3'; await t.pcS.sync(t.pc); await e3S.sync(e3); await t.phS.sync(t.ph);
+  const row = (kind, id) => Object.values(t.server.store.rows).find((r) => r.kind === kind && r.id === id);
+  return { ...t, e3, e3S, row };
+}
+test('medarbejder flytter et besøg til en kollegas rute (direkte skrivning) → serveren beholder ruten; efter admin-synk har kollegaen ingen adgang', async () => {
+  const { pc, pcS, ph, phS, e3, e3S, row } = await threeDevices();
+  const v = ph.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt'); const r0 = row('visit', v.id);
+  const res = await phS.b.pushCas('o', [{ kind: 'visit', id: v.id, data: { ...r0.data, routeId: 'r2', plannedDate: '2027-01-15', customerId: 'x' }, deleted: false, emps: r0.emps, ver: r0.updated_at }]);
+  assert.ok(res[0].ok); assert.equal(row('visit', v.id).data.routeId, 'r1'); assert.equal(row('visit', v.id).data.plannedDate, v.plannedDate); assert.equal(row('visit', v.id).data.customerId, v.customerId);
+  await pcS.sync(pc); await pcS.sync(pc); await e3S.sync(e3);
+  assert.ok(!row('visit', v.id).emps.includes('e3'), 'e3 har ikke fået adgang'); assert.ok(!e3.visits.some((x) => x.id === v.id), 'e3 ser ikke besøget');
+  // samme via appen (lokal ændring på telefonen): skrivningen går igennem uden ruteændring, og telefonen retter sig efter serveren
+  ph.visits.find((x) => x.id === v.id).routeId = 'r2'; await phS.sync(ph); await phS.sync(ph);
+  assert.equal(row('visit', v.id).data.routeId, 'r1'); assert.equal(ph.visits.find((x) => x.id === v.id).routeId, 'r1', 'telefonen har serverens rute igen');
+});
+
+test('registrering kun i eget navn og kun til højere rang; fordeling ved registrering er tilladt, men ikke bagefter', async () => {
+  const { ph, phS, row } = await threeDevices();
+  const [v1, v2] = ph.visits.filter((x) => x.routeId === 'r1' && x.status === 'planlagt');
+  const put = (v, data) => { const r = row('visit', v.id); return phS.b.pushCas('o', [{ kind: 'visit', id: v.id, data: { ...r.data, ...data }, deleted: false, emps: r.emps, ver: r.updated_at }]); };
+  await put(v1, { status: 'udfoert', completion: { opId: 'x', by: 'e3', at: '2027-01-05T10:00:00Z' } });
+  assert.equal(row('visit', v1.id).data.status, 'planlagt', 'færdigmelding i en kollegas navn er ikke skrevet');
+  await put(v1, { status: 'udfoert', completion: { opId: 'y', by: 'e2', at: '2027-01-05T10:00:00Z' }, split: [{ employeeId: 'e2', pct: 50 }, { employeeId: 'e3', pct: 50 }] });
+  assert.equal(row('visit', v1.id).data.status, 'udfoert'); assert.equal(row('visit', v1.id).data.split.length, 2, 'fordeling ved registrering er tilladt');
+  await put(v1, { split: [{ employeeId: 'e2', pct: 10 }, { employeeId: 'e3', pct: 90 }] });
+  assert.equal(row('visit', v1.id).data.split[0].pct, 50, 'fordelingen kan ikke ændres bagefter af medarbejderen');
+  await put(v1, { status: 'delvis', completion: { opId: 'z', by: 'e2', at: '2027-01-05T11:00:00Z' } });
+  assert.equal(row('visit', v1.id).data.completion.opId, 'y', 'samme rang: den første registrering beholdes');
+  await put(v1, { note: 'ok' }); assert.equal(row('visit', v1.id).data.note, 'ok', 'andre felter (note, historik, markering) kan stadig skrives');
+  const r2 = row('visit', v2.id); await phS.b.pushCas('o', [{ kind: 'visit', id: v2.id, data: null, deleted: true, emps: r2.emps, ver: r2.updated_at }]);
+  assert.ok(!row('visit', v2.id).deleted, 'medarbejder sletter ikke besøg');
+});
+
+test('nyt besøg fra en medarbejder: kun på egen rute for en kunde, medarbejderen ser – ellers afvist som usynligt; planlagte besøg fra planAhead skubbes ikke', async () => {
+  const { pc, ph, phS, row } = await threeDevices();
+  const v = ph.visits.find((x) => x.routeId === 'r1'); const other = pc.visits.find((x) => x.routeId === 'r2');
+  const mk = (id, d) => ({ kind: 'visit', id, data: { ...v, id, status: 'udfoert', completion: { opId: id, by: 'e2', at: '2027-01-05T10:00:00Z' }, ...d }, deleted: false, emps: ['e2'], ver: null });
+  let res = await phS.b.pushCas('o', [mk('n1', { routeId: 'r2' })]); assert.deepEqual(res[0], { ok: false, server: null }, 'en kollegas rute');
+  res = await phS.b.pushCas('o', [mk('n2', { customerId: other.customerId })]);
+  if (!(row('customer', other.customerId).emps || []).includes('e2')) assert.deepEqual(res[0], { ok: false, server: null }, 'en kunde medarbejderen ikke ser');
+  res = await phS.b.pushCas('o', [mk('n3', { completion: { opId: 'n3', by: 'e3' } })]); assert.deepEqual(res[0], { ok: false, server: null }, 'i en kollegas navn');
+  res = await phS.b.pushCas('o', [mk('n4', {})]); assert.ok(res[0].ok, 'egen rute, egen kunde');
+  ph.visits.push({ ...v, id: 'plan-lokal', status: 'planlagt', history: [] }); // fx planAhead på en forældet telefon
+  assert.ok(!phS.pending(ph).some((r) => r.id === 'plan-lokal'), 'et nyt planlagt besøg skubbes ikke fra en medarbejder');
+});
+
 test('ændret på to admin-enheder → ingen overskrivning uset: konflikten logges med begge versioner', async () => {
   const server = new SY.MemoryBackend(); const org = 'o';
   const a = seedDb('2026-11-02'); const aS = new SY.SyncEngine({ backend: server.as('admin'), state: { orgId: org }, role: 'admin' }); await aS.sync(a);

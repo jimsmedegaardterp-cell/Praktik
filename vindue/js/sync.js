@@ -11,6 +11,9 @@ const LISTS = { customers: 'customer', addresses: 'address', agreements: 'agreem
 const MAPS = { dayPlans: 'dayplan', vdraft: 'vdraft' };
 // Det medarbejdere må skrive (skal matche employee_may_write i schema.sql)
 export const EMPLOYEE_KINDS = new Set(['visit', 'vdraft', 'sms', 'audit', 'note']);
+/** Besøgsfelter kun admin ændrer (planlægning/identitet – grundlaget for adgang) og registreringsfelter (kun på åbent besøg, i eget navn). */
+export const VISIT_LOCKED = ['routeId', 'customerId', 'addressId', 'agreementId', 'plannedDate', 'rhythmDate', 'manual', 'durationMin'];
+export const VISIT_REG = ['status', 'completion', 'split', 'price', 'service', 'extras'];
 const IMPORT_KIND = 'import';
 
 /**
@@ -101,6 +104,7 @@ const rhash = (data, emps) => hash(data) + '|' + (emps == null ? '*' : emps.join
  */
 const RANK = { planlagt: 0, udsat: 1, aflyst: 2, forgaeves: 3, delvis: 4, udfoert: 4 };
 const rank = (v) => (v ? RANK[v.status] ?? 0 : -1);
+const visitRank = (d) => RANK[d?.status] ?? 0;
 const isFinal = (v) => !!v && v.status !== 'planlagt';
 const mergeHistory = (a = [], b = []) => { const seen = new Set(); const out = []; for (const h of [...a, ...b]) { const k = canon(h); if (!seen.has(k)) { seen.add(k); out.push(h); } }
   return out.sort((x, y) => (String(x.at) < String(y.at) ? -1 : String(x.at) > String(y.at) ? 1 : 0)); };
@@ -190,7 +194,10 @@ export class SyncEngine {
       changed.push({ ...r, _h: h });
     }
     for (const k of Object.keys(this.s.hashes)) if (!seen.has(k)) { const [kind, ...rest] = k.split('/'); const e = this.s.hashes[k].split('|')[1]; changed.push({ kind, id: rest.join('/'), data: null, deleted: true, emps: e == null || e === '*' ? null : e ? e.split(',') : [], _h: null }); }
-    return admin ? changed : changed.filter((r) => EMPLOYEE_KINDS.has(r.kind));
+    // medarbejder planlægger aldrig: nye planlagte besøg (fx fra planAhead på enheden) og sletninger af besøg skubbes ikke
+    // (databasen håndhæver det samme, se records_guard i schema.sql)
+    return admin ? changed : changed.filter((r) => EMPLOYEE_KINDS.has(r.kind)
+      && !(r.kind === 'visit' && (r.deleted || (!this.s.hashes[key(r)] && (r.data?.status || 'planlagt') === 'planlagt'))));
   }
   async push(db) {
     if (this.b.pushCas) return this.pushCas(db);
@@ -317,14 +324,30 @@ export class MemoryBackend {
   constructor(store = { rows: {}, clock: 0 }) { this.store = store; this.role = 'admin'; this.emp = null; }
   as(role, emp = null) { const b = new MemoryBackend(this.store); b.role = role; b.emp = emp; return b; }
   sees(r) { return this.role === 'admin' || r.emps == null || r.emps.includes(this.emp); }
+  /** Som records_guard i databasen: hvad en medarbejder faktisk kan skrive på en række (null = afvist). */
+  guard(orgId, r, old) {
+    const as = (x) => ({ emps: x.emps ?? null, deleted: !!x.deleted, data: x.data ?? null });
+    if (this.role === 'admin' || r.kind !== 'visit') return old ? { ...as(r), emps: this.role === 'admin' ? r.emps ?? null : old.emps ?? null } : as(r);
+    const okNew = (d) => { const route = this.store.rows[orgId + '|route/' + d?.routeId]; const cust = this.store.rows[orgId + '|customer/' + d?.customerId];
+      return !!route && !route.deleted && route.data?.employeeId === this.emp && !!cust && !cust.deleted && (cust.emps == null || cust.emps.includes(this.emp))
+        && (d?.completion?.by == null || d.completion.by === this.emp); };
+    if (!old) return okNew(r.data) ? as(r) : null;
+    const keep = as(old);
+    if (r.deleted) return keep; // medarbejder sletter ikke besøg
+    if (old.deleted || !old.data) return okNew(r.data) && visitRank(r.data) > 0 ? { ...as(r), emps: old.emps ?? null } : keep; // genskabt med registrering
+    const data = { ...r.data }; const put = (k) => { if (k in old.data) data[k] = old.data[k]; else delete data[k]; };
+    VISIT_LOCKED.forEach(put);
+    if (!(visitRank(r.data) > visitRank(old.data) && (canon(r.data.completion ?? null) === canon(old.data.completion ?? null) || r.data.completion?.by === this.emp))) VISIT_REG.forEach(put);
+    return { emps: old.emps ?? null, deleted: false, data };
+  }
   async push(orgId, rows) {
     for (const r of rows) {
       const k = orgId + '|' + r.kind + '/' + r.id; const old = this.store.rows[k];
-      const emps = this.role !== 'admin' && old ? old.emps ?? null : r.emps ?? null; // som records_guard i databasen
-      if (this.role !== 'admin' && (!EMPLOYEE_KINDS.has(r.kind) || (old && !this.sees(old)) || !(emps || []).includes(this.emp)))
+      const g = this.guard(orgId, r, old); // som records_guard i databasen
+      if (this.role !== 'admin' && (!g || !EMPLOYEE_KINDS.has(r.kind) || (old && !this.sees(old)) || !(g.emps || []).includes(this.emp)))
         throw new Error('new row violates row-level security policy');
       const t = new Date(Date.UTC(2026, 0, 1) + ++this.store.clock * 1000).toISOString();
-      this.store.rows[k] = { ...JSON.parse(JSON.stringify(r)), emps, data: jsonb(r.data), org_id: orgId, updated_at: t };
+      this.store.rows[k] = { ...JSON.parse(JSON.stringify(r)), ...g, data: jsonb(g.data), org_id: orgId, updated_at: t };
     }
   }
   /** Som Supabase: betinget opdatering (updated_at = ver), indsæt uden overskrivning; 0 rækker → serverens række (hvis synlig). */
@@ -334,10 +357,11 @@ export class MemoryBackend {
       const k = orgId + '|' + r.kind + '/' + r.id; const old = this.store.rows[k];
       if (old && !this.sees(old)) { out.push({ ok: false, server: null }); continue; } // RLS: rækken ses ikke → 0 rækker, intet at hente
       if (old ? r.ver !== old.updated_at : r.ver) { out.push({ ok: false, server: old ? JSON.parse(JSON.stringify(old)) : null }); continue; }
-      const emps = this.role !== 'admin' && old ? old.emps ?? null : r.emps ?? null; // som records_guard i databasen
-      if (this.role !== 'admin' && (!EMPLOYEE_KINDS.has(r.kind) || !(emps || []).includes(this.emp))) throw new Error('new row violates row-level security policy');
+      const g = this.guard(orgId, r, old); // som records_guard i databasen
+      if (this.role !== 'admin' && !old && !g) { out.push({ ok: false, server: null }); continue; } // 42501 ved indsættelse → som usynlig
+      if (this.role !== 'admin' && (!g || !EMPLOYEE_KINDS.has(r.kind) || !(g.emps || []).includes(this.emp))) throw new Error('new row violates row-level security policy');
       const t = new Date(Date.UTC(2026, 0, 1) + ++this.store.clock * 1000).toISOString();
-      const { ver, ...row } = r; this.store.rows[k] = { ...JSON.parse(JSON.stringify(row)), emps, data: jsonb(r.data), org_id: orgId, updated_at: t };
+      const { ver, ...row } = r; this.store.rows[k] = { ...JSON.parse(JSON.stringify(row)), ...g, data: jsonb(g.data), org_id: orgId, updated_at: t };
       out.push({ ok: true, updated_at: t });
     }
     return out;
