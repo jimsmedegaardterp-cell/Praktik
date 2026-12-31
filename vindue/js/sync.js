@@ -111,6 +111,7 @@ const visitRank = (d) => RANK[d?.status] ?? 0;
 const isFinal = (v) => !!v && v.status !== 'planlagt';
 const mergeHistory = (a = [], b = []) => { const seen = new Set(); const out = []; for (const h of [...a, ...b]) { const k = canon(h); if (!seen.has(k)) { seen.add(k); out.push(h); } }
   return out.sort((x, y) => (String(x.at) < String(y.at) ? -1 : String(x.at) > String(y.at) ? 1 : 0)); };
+const autoAt = (d) => Date.parse(d?.settings?.economic?.autoDeviceAt) || 0;
 export function resolveConflict(local, server) {
   const L = local.deleted ? null : local.data; const Sv = !server || server.deleted ? null : server.data;
   if (!Sv && !L) return { take: 'server', note: 'slettet begge steder' };
@@ -126,6 +127,9 @@ export function resolveConflict(local, server) {
     return { take: 'local', data: withHist(L, Sv), deleted: false, note: `begge "${L.status}" – enhedens ændring vinder` };
   }
   if (!L) return { take: 'server', note: 'ændret på en anden enhed – ikke slettet' };
+  // indstillingerne er én post: et nyere skift af automatik-enhed må ikke rulles tilbage af en anden ændring på den gamle enhed (#117 R4)
+  if (local.kind === 'settings' && autoAt(Sv) > autoAt(L)) { const { autoDevice, autoDeviceName, autoDeviceAt } = Sv.settings.economic;
+    return { take: 'merge', data: { ...L, settings: { ...L.settings, economic: { ...L.settings?.economic, autoDevice, autoDeviceName, autoDeviceAt } } }, deleted: false, note: 'ændret begge steder – enhedens ændring vinder, men det nyeste valg af automatik-enhed er beholdt' }; }
   return { take: 'local', data: L, deleted: false, note: Sv ? 'ændret begge steder – enhedens ændring vinder' : 'slettet på en anden enhed – genskabt' };
 }
 const dayNo = (iso) => Math.round(Date.parse(iso + 'T00:00:00Z') / 864e5);
