@@ -26,7 +26,7 @@
   - rettigheder/RLS,
   - CI/workflows/branch-regler/gaten,
   - CLAUDE.md og AGENTS.md.
-- Kræver PR'en, at `vindue/supabase/schema.sql` køres i Supabase, kører Jim SQL'en FØR merge (medmindre ændringen er bagudkompatibel – skriv det).
+- Kræver PR'en, at `vindue/supabase/schema.sql` køres i Supabase, skal den have en migrationsplan: kompatibilitetsmatrix (gammel/ny app × gammelt/nyt skema), rækkefølge, backup/rollback og verifikation (`docs/merge-gate.md`, afsnit 9). Ingen generel regel om "SQL før merge". Jim kører SQL'en på det aftalte trin.
 - Claude arbejder (indtil model A) på GitHub med Jims konto og dermed admin-rettigheder. Claude må alligevel **aldrig**:
   - ændre rulesets, branch protection, secrets, environments eller Actions-indstillinger,
   - godkende eller afvise PR-reviews på Jims vegne (Approve/Request changes/Dismiss),

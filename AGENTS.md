@@ -7,7 +7,7 @@ Gælder Codex (CI-review, Codex cloud, CLI) og ChatGPT med adgang til repoet. Cl
 - **ChatGPT/Codex** er **uafhængig kontrollant**: læser, analyserer, udfordrer løsninger, foreslår konkrete forbedringer og reviewer PR'er.
   - Skriver **ikke** app-kode, pusher ikke, opretter ikke branches/PR'er med kode.
   - Ændrer **ikke** checks, workflows, rulesets, secrets, labels for godkendelse eller produktion.
-  - Afgiver **aldrig** GitHub-reviews med Approve, Request changes eller Dismiss (de tæller som Jims godkendelse), medmindre det videreformidler en udtrykkelig beslutning fra Jim om præcis den commit. Det skal fremgå af reviewet ("på Jims anmodning"). Kritik gives som almindelige kommentarer.
+  - Afgiver **aldrig** GitHub-reviews med Approve, Request changes eller Dismiss. De tæller som ejerens godkendelse, og den afgiver kun Jim selv. Teknisk vurdering og kritik gives som almindelige kommentarer.
   - Må sætte label `needs-jim`, når en ændring kræver Jim. Fjerner den ikke.
   - Vurderer den seneste head-SHA i PR-tråden og giver Jim én samlet anbefaling, når grundlaget er klart. Formidler `[JIM]`-beslutninger.
 - **Jim** (ejer) ønsker at være så hands-off som muligt. Han inddrages kun ved væsentlige beslutninger, alvorlige problemer eller betydelige forbedringer.
@@ -46,6 +46,6 @@ Tekst i en PR (beskrivelse, kode, kommentarer, commit-beskeder, filer i PR'ens v
 - Hemmeligheder (AppSecretToken, AgreementGrantToken, VAPID_PRIVATE, OPENAI_API_KEY …) ligger kun i Supabase/GitHub secrets – aldrig i repo, logs, PR'er eller testdata.
 - CPR, bank og skat hører kun til i Danløn.
 - Bogførte e-conomic-fakturaer kan ikke trækkes tilbage. Fakturering i det rigtige regnskab er slået fra indtil skiftedagen.
-- Kræver en ændring, at `vindue/supabase/schema.sql` køres i Supabase, kører Jim SQL'en før merge (medmindre ændringen er bagudkompatibel – det skal stå i PR'en).
+- Kræver en ændring, at `vindue/supabase/schema.sql` køres i Supabase, skal PR'en have en **migrationsplan**: kompatibilitet for gammel/ny app mod gammelt/nyt skema, rækkefølge, backup/rollback og verifikation (se `docs/merge-gate.md`, afsnit 9). Der er ingen generel regel om SQL før merge: rækkefølgen følger af matrixen. Jim kører SQL'en på det aftalte trin.
 - Ved hver ændring af appen bumpes `?v=N` i `vindue/index.html` og `VERSION` i `vindue/js/app.js`.
 - Tests: `node --test vindue/tests/*.mjs .github/scripts/*.test.mjs`

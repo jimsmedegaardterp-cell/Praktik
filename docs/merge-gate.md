@@ -79,7 +79,7 @@ Claude Code bruger i dag Jims GitHub-forbindelse og har derfor **Jims admin-rett
 
 - **Model A (krav for automatisk merge, anbefalet af både Claude og ChatGPT):** rulesettet `main-gate.json` med code owner review og "dismiss stale", men **ikke** "last push approval", som ville kræve et menneskeligt review på alle PR'er. Antal krævede reviews er 0, så rutine-PR'er kan merges uden Jim (verificeres i test A). Claude kan ikke ændre regler eller secrets og kan ikke godkende som Jim.
   - Usikkerhed: claude.ai skal kunne forbindes til en anden GitHub-konto. Det tjekkes ved skiftet.
-  - ChatGPT skriver fortsat som Jim. Et review fra ChatGPT er kun gyldigt som videreformidling af en udtrykkelig beslutning fra Jim om præcis den commit, og det står i `AGENTS.md`. Det er en procesregel; den forsvinder først, når ChatGPT får sin egen identitet.
+  - ChatGPT skriver fortsat fra Jims konto, men afgiver **aldrig** reviews (`AGENTS.md`). Ejerens review afgives kun af Jim selv. Teknisk kan GitHub ikke skelne, så det er en procesregel og en dokumenteret restrisiko, indtil ChatGPT får sin egen identitet. Claude behandler derfor heller ikke et Approve fra Jims konto som en beslutning i sig selv. Jims beslutning i chatten med Claude er det, der tæller.
 - **Uden model A** er der ingen automatisk merge: alt merges manuelt efter Jims OK som i dag. Gaten kan stadig køre som rådgivning.
 
 ## 4. Codex: abonnement før betalt API
@@ -129,7 +129,7 @@ Nøgler må aldrig sendes i chatten. Intet købes, og ingen rettigheder ændres 
    - Variabel `GATE_CLIENT_ID`.
 5. **Codex:** PoC'en i afsnit 4 først. Kun hvis API-vejen vælges: OpenAI-projekt med **"Enforce a hard limit"** slået til og en API-nøgle som secret `OPENAI_API_KEY` i miljøet `merge-gate`.
 6. **Actions-indstillinger:** "Workflow permissions": **Read repository contents**. "Fork pull request workflows": kræv godkendelse for alle eksterne bidragydere.
-7. **Skriv OK og App ID til Claude.** Claude opretter så labelen `needs-jim` og rulesettet `main-gate.json` (med App ID indsat) via API og kører verifikationen. Jim kan også oprette rulesettet selv i Settings → Rules.
+7. **Regler (Jim selv):** Settings → Rules → Rulesets → Import → `main-gate.json` med App ID indsat. Med model A har udvikleren kun Write-rettighed og kan hverken oprette eller ændre regler, miljøer eller nøgler. Det skal udvikleren heller ikke. Claude forbereder filen, opretter labelen `needs-jim` og kører verifikationen i afsnit 7 bagefter. **Skriv OK og App ID til Claude**, når det er gjort.
 
 ## 7. Verifikation (trin 2 i #103)
 Claude kører dette efter opsætningen og rapporterer i #103. Indtil alle punkter er bestået, merges der kun manuelt med Jims OK. Ingen af testene ændrer `main`.
@@ -152,4 +152,22 @@ Claude kører dette efter opsætningen og rapporterer i #103. Indtil alle punkte
   Alle tre skal stå som ikke-opfyldt, og merge skal afvises.
 
 ## 8. Ændringer af gaten
-Ændringer af workflows, scripts, prompt, ruleset, `CLAUDE.md`, `AGENTS.md` og denne fil laves kun som PR. Sådan en PR kræver Jims godkendelse af den aktuelle commit (`gate/policy` og code owner). Rulesettet, miljøet og appen ændres kun af Jim eller af Claude efter Jims udtrykkelige OK i chatten eller på PR'en.
+Ændringer af workflows, scripts, prompt, ruleset, `CLAUDE.md`, `AGENTS.md` og denne fil laves kun som PR. Sådan en PR kræver Jims godkendelse af den aktuelle commit (`gate/policy` og code owner). Rulesettet, miljøet, appen og nøglerne ændres kun af Jim selv (ejerhandling). Claude kan foreslå ændringen som PR eller dokumentation og verificere bagefter.
+
+## 9. Databasemigration (`vindue/supabase/schema.sql`)
+Der er ingen generel regel om SQL før eller efter merge. Hver PR med SQL indeholder:
+1. **Kompatibilitetsmatrix:** virker hver kombination, og hvad sker der ellers?
+
+   | | Gammelt skema | Nyt skema |
+   |---|---|---|
+   | **Gammel app** | (i dag) | ? |
+   | **Ny app** | ? | (mål) |
+2. **Rækkefølge**, som følger af matrixen:
+   - Virker gammel app mod nyt skema: SQL først, derefter merge.
+   - Virker ny app mod gammelt skema: merge, derefter opdateres alle enheder til den nye version, de synker deres ventende ændringer, og til sidst køres SQL.
+   - Virker ingen af de to: trinvis migration (først en udvidelse, som begge versioner tåler, derefter appen, til sidst en stramning) eller et koordineret skift med alle enheder offline.
+3. **Backup og rollback:** kopi af de berørte tabeller i et skema, som API'et ikke udstiller, med RLS slået til, og kontrol af rækketal. Desuden en konkret rollback-sætning, fx `drop trigger …`.
+4. **Verifikation** efter kørsel: en forespørgsel, der viser, at ændringen er aktiv, og synk på både admin og medarbejder.
+
+**Eksempel (#110, `records_guard`):** gammel app mod nyt skema fejler, fordi en gammel medarbejder-app sender planlagte besøg, som afvises med 42501, og dens synk stopper. Ny app mod gammelt skema virker. Rækkefølgen var derfor: merge → alle enheder på #122 og synkroniseret → backup → SQL → kontrol. Rollback: `drop trigger records_guard on public.records`.
+
