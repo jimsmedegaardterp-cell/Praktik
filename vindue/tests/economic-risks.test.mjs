@@ -13,7 +13,7 @@ import * as SY from '../js/sync.js';
 import { seedDb, freshDb } from '../js/seed.js';
 
 const admin = { id: 'u1', role: 'admin', employeeId: 'e1' };
-const cfg = { layout: 21, paymentTerms: 1, vatZone: 1, customerGroup: 1, product: '1', journal: 1, cashAccount: 5800, enabled: true };
+const cfg = { layout: 21, paymentTerms: 1, vatZone: 1, customerGroup: 1, product: '1', journal: 1, cashAccount: 5800, enabled: true, autoBook: true };
 const HOUR = 3600e3;
 const tick = () => new Promise((r) => setImmediate(r));
 
@@ -30,10 +30,8 @@ function fakeEconomic({ dedupeInFlight = true } = {}) {
     catch (e) { st.cache.delete(key); throw e; }
   }
   const ops = {
-    upsertCustomer({ customer, number }) {
-      if (number) { if (!st.customers[number]) throw new Error('e-conomic 404: kunde findes ikke'); return { customerNumber: number }; }
-      const n = ++st.seq.c; st.customers[n] = { name: customer.name, localId: customer.id }; return { customerNumber: n };
-    },
+    findCustomer({ number, name }) { const e = Object.entries(st.customers).map(([n, c]) => ({ customerNumber: +n, name: c.name })); return { byNumber: e.find((x) => x.customerNumber === number) || null, sameName: e.filter((x) => x.customerNumber !== number && x.name === name) }; },
+    createCustomer({ customer, number }) { const n = number || ++st.seq.c; if (st.customers[n]) throw new Error('e-conomic 400: optaget'); st.customers[n] = { name: customer.name, localId: customer.id }; return { customerNumber: n }; },
     createDraft: (p) => withIdem(p.idem, () => {
       const d = st.seq.d++; const net = p.lines.reduce((s, l) => s + l.unitNetPrice * l.quantity, 0);
       st.drafts[d] = { reference: p.reference, customerNumber: p.customerNumber, net }; return { draftNumber: d, net, gross: net * 1.25 };

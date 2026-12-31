@@ -2,9 +2,15 @@
 // I produktion ligger de rigtige adaptere på serveren (nøgler må aldrig i browseren).
 // Grænsefladerne her er de kontrakter resten af appen kender; udbydere kan skiftes uden ændringer andre steder.
 
+/** Samme kundenavn? Store/små bogstaver og ekstra mellemrum ignoreres. */
+const normName = (v) => String(v ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+export const sameName = (a, b) => normName(a) === normName(b);
+
 /**
  * AccountingProvider
- *  upsertCustomer(customer) -> { externalId }
+ *  findCustomer({ number, name }) -> { byNumber, sameName[] }   (læser kun)
+ *  createCustomer(customer, { number }) -> { externalId }        (kun nye kunder)
+ *  updateCustomer(customer)                                      (kun efter udtrykkeligt valg)
  *  createDraftInvoice({ idempotencyKey, customerExternalId, lines[] }) -> { draftNumber }
  *  bookInvoice(draftNumber) -> { invoiceNumber }
  *  getInvoiceStatus(invoiceNumber) -> { status: 'åben'|'betalt'|'forfalden', remainder }
@@ -19,14 +25,18 @@
 export class MockEconomic {
   constructor(state) { this.s = state; this.s.customers ||= {}; this.s.drafts ||= {}; this.s.booked ||= {}; this.s.byKey ||= {}; this.s.seq ||= { cust: 1000, draft: 1, inv: 20260001 }; this.failNext = 0; }
   async _net() { await new Promise((r) => setTimeout(r, 150)); if (this.failNext > 0) { this.failNext--; throw new Error('Mock: timeout mod e-conomic'); } }
-  async upsertCustomer(c) {
-    await this._net();
-    const hit = Object.values(this.s.customers).find((x) => x.localId === c.id);
-    if (hit) { hit.name = c.name; return { externalId: hit.number }; }
-    const number = ++this.s.seq.cust;
-    this.s.customers[number] = { number, localId: c.id, name: c.name };
-    return { externalId: number };
+  async findCustomer({ number, name }) {
+    await this._net(); const all = Object.values(this.s.customers); const byNumber = all.find((x) => x.number === number) || null;
+    const pick = (x) => x && { customerNumber: x.number, name: x.name, email: x.email };
+    return { byNumber: pick(byNumber), sameName: all.filter((x) => x !== byNumber && sameName(x.name, name)).map(pick) };
   }
+  async createCustomer(c, { number } = {}) {
+    await this._net();
+    if (number && this.s.customers[number]) throw new Error('Mock: kundenummeret er optaget');
+    while (!number && this.s.customers[++this.s.seq.cust]); const n = number || this.s.seq.cust;
+    this.s.customers[n] = { number: n, localId: c.id, name: c.name, email: c.email || '' }; return { externalId: n };
+  }
+  async updateCustomer(c) { await this._net(); const x = this.s.customers[c.economicNumber]; if (!x) throw new Error('Mock: kunden findes ikke'); Object.assign(x, { name: c.name, email: c.email || x.email }); }
   async createDraftInvoice({ idempotencyKey, customerExternalId, lines }) {
     // Genforsøg med samme nøgle returnerer den eksisterende kladde (simulerer opslag på reference).
     if (this.s.byKey[idempotencyKey]) return { draftNumber: this.s.byKey[idempotencyKey], reused: true };
@@ -52,7 +62,6 @@ export class MockEconomic {
     const remainder = Math.round((b.gross - b.paid) * 100) / 100;
     return { status: remainder <= 0 ? 'betalt' : 'åben', remainder, gross: b.gross };
   }
-  async registerPayment({ invoiceNumber, amount }) { await this._net(); const b = this.s.booked[invoiceNumber]; if (b) b.paid = Math.min(b.gross, (b.paid || 0) + amount); return { voucher: 1 }; }
   /** Kun demo: simuler at kunden betaler (sker i virkeligheden i bank/e-conomic). */
   simulatePayment(invoiceNumber) { const b = this.s.booked[invoiceNumber]; if (b) b.paid = b.gross; }
 }
@@ -65,7 +74,7 @@ export function splitAddress(street = '') {
 }
 
 /**
- * Rigtig e-conomic via serverfunktionen i Supabase. Samme grænseflade som MockEconomic (+ betaling og opslag).
+ * Rigtig e-conomic via serverfunktionen i Supabase. Samme grænseflade som MockEconomic (+ opslag).
  *   call(op, params) → serverfunktionen; cfg = db.settings.economic (layout, betalingsbetingelse, momszone, vare …)
  */
 export class EconomicApi {
@@ -74,11 +83,15 @@ export class EconomicApi {
   options() { return this.call('options'); }
   /** Betalingsbetingelse i e-conomic for en kunde: kundens antal dage (fra SkvizBiz) → valgt betingelse; ellers standard. */
   termFor(c) { return (c && this.cfg.termByDays?.[String(c.paymentDays ?? 8)]) || this.cfg.paymentTerms; }
-  async upsertCustomer(c, extra = {}) {
-    const r = await this.call('upsertCustomer', { number: c.economicNumber || null, settings: { ...this.cfg, paymentTerms: this.termFor(c) },
-      customer: { id: c.id, customerNo: c.customerNo, name: c.name, email: c.email, mobilePhone: c.phone, phone: c.landline, cvr: c.cvr, ean: c.ean, ...extra.address } });
+  /** Kundekobling (#111 fare 10/11). Ældre serverfunktion uden handlingerne → fejl: den gamle upsertCustomer overskriver kunder og laver dubletter, så den bruges aldrig. */
+  async customerCall(op, p) { try { return await this.call(op, p); } catch (e) { if (/Ukendt handling/.test(e.message)) throw new Error('Læg den nye serverfunktion "economic" i Supabase, før nye kunder kan faktureres'); throw e; } }
+  customerData(c, address) { return { id: c.id, customerNo: c.customerNo, name: c.name, email: c.email, mobilePhone: c.phone, phone: c.landline, cvr: c.cvr, ean: c.ean, ...address }; }
+  findCustomer({ number, name }) { return this.customerCall('findCustomer', { number: number || null, name }); }
+  async createCustomer(c, { address, number } = {}) {
+    const r = await this.customerCall('createCustomer', { number: number || null, customer: this.customerData(c, address), settings: { ...this.cfg, paymentTerms: this.termFor(c) } });
     return { externalId: r.customerNumber };
   }
+  updateCustomer(c, { address } = {}) { return this.customerCall('updateCustomer', { number: c.economicNumber, customer: this.customerData(c, address) }); }
   async createDraftInvoice({ idempotencyKey, customerExternalId, lines, reference, recipient, date, heading, customer }) {
     const body = { customerNumber: customerExternalId, lines: lines.map((l) => ({ ...l, productNumber: l.productNumber || this.cfg.product })), reference, recipient, date, heading, settings: { ...this.cfg, paymentTerms: this.termFor(customer) } };
     // samme indhold → samme nøgle (e-conomic afviser dubletter i 1 time); ændret indhold (fx rettet opsætning) → ny nøgle
@@ -95,11 +108,6 @@ export class EconomicApi {
   async findDraft(reference) { try { return await this.call('findDraft', { reference }); } catch (e) { if (/Ukendt handling/.test(e.message)) return { unsupported: true }; throw e; } }
   async getStatuses(numbers) { return this.call('status', { numbers }); }
   async getInvoiceStatus(n) { const s = (await this.getStatuses([n]))[n]; if (s?.error) throw new Error(s.error); return { status: s.remainder <= 0 ? 'betalt' : s.remainder < s.gross ? 'delvis' : 'åben', remainder: s.remainder, gross: s.gross }; }
-  async registerPayment({ customerNumber, invoiceNumber, amount, date, text, method, key }) {
-    const account = method === 'mobilepay' ? this.cfg.mobilepayAccount || this.cfg.cashAccount : this.cfg.cashAccount;
-    if (!this.cfg.journal || !account) throw new Error('Vælg kassekladde og konto for kontant/MobilePay under Admin → e-conomic');
-    return this.call('payment', { journal: this.cfg.journal, account, customerNumber, invoiceNumber, amount, date, text, idem: 'pay:' + key });
-  }
 }
 
 /**

@@ -40,15 +40,31 @@ const num = (v: unknown, name: string) => { const n = Number(v); if (!Number.isI
 const str = (v: unknown, max: number) => (v == null ? undefined : String(v).slice(0, max) || undefined);
 const clean = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== ''));
 
-/** Kundedata fra appen → e-conomic-felter (kun det nødvendige). */
-function customerBody(c: any, s: any) {
-  return clean({
-    name: str(c.name, 255) || 'Uden navn', address: str(c.address, 510), zip: str(c.zip, 30), city: str(c.city, 50), country: 'Danmark',
-    email: str(c.email, 255), mobilePhone: str(c.mobilePhone, 50), telephoneAndFaxNumber: str(c.phone, 255),
-    corporateIdentificationNumber: str(c.cvr, 40), ean: str(c.ean, 13), currency: 'DKK',
-    customerGroup: { customerGroupNumber: num(s.customerGroup, 'kundegruppe') }, paymentTerms: { paymentTermsNumber: num(s.paymentTerms, 'betalingsbetingelse') },
-    vatZone: { vatZoneNumber: num(s.vatZone, 'momszone') }, layout: s.layout ? { layoutNumber: num(s.layout, 'layout') } : undefined,
-  });
+/** Kontaktfelter fra appen → e-conomic (kun det nødvendige; tomme felter udelades, så de ikke sletter noget). */
+const contactBody = (c: any) => clean({
+  name: str(c.name, 255) || 'Uden navn', address: str(c.address, 510), zip: str(c.zip, 30), city: str(c.city, 50),
+  email: str(c.email, 255), mobilePhone: str(c.mobilePhone, 50), telephoneAndFaxNumber: str(c.phone, 255), corporateIdentificationNumber: str(c.cvr, 40), ean: str(c.ean, 13),
+});
+/** Ny kunde: kontaktfelter + standardopsætningen. */
+const customerBody = (c: any, s: any) => ({ ...contactBody(c), country: 'Danmark', currency: 'DKK',
+  customerGroup: { customerGroupNumber: num(s.customerGroup, 'kundegruppe') }, paymentTerms: { paymentTermsNumber: num(s.paymentTerms, 'betalingsbetingelse') },
+  vatZone: { vatZoneNumber: num(s.vatZone, 'momszone') }, ...(s.layout ? { layout: { layoutNumber: num(s.layout, 'layout') } } : {}) });
+const normName = (v: unknown) => String(v ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+const sameName = (a: unknown, b: unknown) => normName(a) === normName(b);
+/** Filtersyntaks: specialtegn escapes med $ (restdocs → "Escaping special characters"). */
+const filterText = (v: string) => encodeURIComponent(v.replace(/[$()*,[\]]/g, (ch) => '$' + ch));
+const pickCustomer = (c: any) => ({ customerNumber: c.customerNumber, name: c.name, address: c.address, zip: c.zip, city: c.city, email: c.email, mobilePhone: c.mobilePhone, phone: c.telephoneAndFaxNumber, cvr: c.corporateIdentificationNumber });
+async function lookupCustomer(number: unknown, name: unknown) {
+  let byNumber = null;
+  if (number) { try { byNumber = pickCustomer(await eco(`/customers/${num(number, 'kundenummer')}`)); } catch (e) { if (!(e instanceof EcoError) || !/^e-conomic 404:/.test(e.message)) throw e; } }
+  const q = str(String(name ?? '').trim(), 255);
+  const same = q ? ((await eco(`/customers?filter=name$eq:${filterText(q)}&pagesize=20`)).collection || []).map(pickCustomer) : [];
+  return { byNumber, sameName: same.filter((x: any) => x.customerNumber !== byNumber?.customerNumber) };
+}
+async function createCustomer(customer: any, settings: any, number: unknown) {
+  const n = number ? num(number, 'kundenummer') : undefined;
+  const d = await eco('/customers', { method: 'POST', body: { ...customerBody(customer, settings), ...(n ? { customerNumber: n } : {}) }, idem: `cust:${customer.id}:${n || 'ny'}` });
+  return { customerNumber: d.customerNumber };
 }
 
 const OPS: Record<string, (p: any) => Promise<unknown>> = {
@@ -63,17 +79,23 @@ const OPS: Record<string, (p: any) => Promise<unknown>> = {
       customerGroups: pick(customerGroups, 'customerGroupNumber'), products: products.map((x) => ({ id: x.productNumber, name: x.name, price: x.salesPrice })),
       journals: pick(journals, 'journalNumber'), accounts: accounts.filter((a) => a.accountType === 'status' || a.accountType === 'profitAndLoss').map((a) => ({ id: a.accountNumber, name: a.name, type: a.accountType })) };
   },
-  /** Opret eller opdatér kunde. Bruger appens kundenummer, hvis det er et tal og ledigt/samme kunde. */
+  /** Læs kunden med nummeret og kunder med samme navn. Ændrer intet (#111 fare 10/11). */
+  async findCustomer({ number, name }) { return lookupCustomer(number, name); },
+  /** Opret en NY kunde. Er nummeret optaget, afviser e-conomic det – eksisterende kunder røres aldrig her. */
+  async createCustomer({ customer, settings, number }) { return createCustomer(customer, settings, number); },
+  /** Ret kontaktfelterne på en eksisterende kunde – kun efter Jims udtrykkelige valg i appen. Kundegruppe, momszone, layout og betalingsbetingelse røres ikke. */
+  async updateCustomer({ customer, number }) {
+    const n = num(number, 'kundenummer'); const cur = await eco(`/customers/${n}`);
+    await eco(`/customers/${n}`, { method: 'PUT', body: { ...cur, ...contactBody(customer) } }); return { customerNumber: n };
+  },
+  /** Ældre app-versioner: samme sikre regler – overskriver aldrig en kunde og opretter aldrig en dublet ved tvivl. */
   async upsertCustomer({ customer, settings, number }) {
-    const body = customerBody(customer, settings);
-    if (number) { const n = num(number, 'kundenummer'); const cur = await eco(`/customers/${n}`); await eco(`/customers/${n}`, { method: 'PUT', body: { ...cur, ...body } }); return { customerNumber: n }; }
-    const wanted = /^\d{1,9}$/.test(String(customer.customerNo || '')) ? Number(customer.customerNo) : undefined;
-    if (wanted) {
-      try { const cur = await eco(`/customers/${wanted}`); if ((cur.name || '').trim().toLowerCase() === (body.name as string).trim().toLowerCase()) { await eco(`/customers/${wanted}`, { method: 'PUT', body: { ...cur, ...body } }); return { customerNumber: wanted, linked: true }; } }
-      catch (e) { if (!(e instanceof EcoError) || e.status !== 400 || !/404/.test(e.message)) throw e;
-        const d = await eco('/customers', { method: 'POST', body: { ...body, customerNumber: wanted }, idem: `cust:${customer.id}` }); return { customerNumber: d.customerNumber }; }
-    }
-    const d = await eco('/customers', { method: 'POST', body, idem: `cust:${customer.id}` }); return { customerNumber: d.customerNumber };
+    if (number) { const n = num(number, 'kundenummer'); await eco(`/customers/${n}`); return { customerNumber: n }; }
+    const wanted = /^\d{1,9}$/.test(String(customer.customerNo || '')) ? Number(customer.customerNo) || undefined : undefined;
+    const f = await lookupCustomer(wanted, customer.name);
+    if (f.byNumber && sameName(f.byNumber.name, customer.name)) return { customerNumber: wanted, linked: true };
+    if (f.byNumber || f.sameName.length) throw new EcoError('Kobling kræves: kundenummeret eller navnet findes allerede i e-conomic – opdatér appen og vælg kunden under Fakturering');
+    return createCustomer(customer, settings, wanted);
   },
   /** Fakturakladde */
   async createDraft({ customerNumber, recipient, lines, reference, date, heading, settings, idem }) {
@@ -120,15 +142,8 @@ const OPS: Record<string, (p: any) => Promise<unknown>> = {
     for (const n of numbers) { try { const d = await eco(`/invoices/booked/${num(n, 'fakturanummer')}`); out[n] = { gross: d.grossAmount, remainder: d.remainder, dueDate: d.dueDate }; } catch (e) { out[n] = { error: (e as Error).message }; } }
     return out;
   },
-  /** Betaling på stedet (kontant/MobilePay) → indbetaling i kassekladden (bogføres i e-conomic) */
-  async payment({ journal, account, customerNumber, invoiceNumber, amount, date, text, idem }) {
-    const d0 = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : new Date().toISOString().slice(0, 10);
-    const body = { accountingYear: { year: d0.slice(0, 4) }, journal: { journalNumber: num(journal, 'kassekladde') },
-      entries: { customerPayments: [clean({ customer: { customerNumber: num(customerNumber, 'kundenummer') }, customerInvoice: num(invoiceNumber, 'fakturanummer'),
-        amount: -Math.abs(Math.round(Number(amount) * 100) / 100), /* negativt = kunden krediteres (testet i prøve-regnskab: positivt øgede saldoen) */ contraAccount: { accountNumber: num(account, 'konto') }, currency: { code: 'DKK' }, date: d0, text: str(text, 250) })] } };
-    const d = await eco(`/journals/${body.journal.journalNumber}/vouchers`, { method: 'POST', body, idem });
-    return { voucher: Array.isArray(d) ? d[0]?.voucherNumber : d?.voucherNumber };
-  },
+  /** Slået fra (#111 fare 14): kontant betaling registreres i hånden i e-conomic. Handlingen findes kun, så ældre app-versioner får en klar besked. */
+  async payment() { throw new EcoError('Kontant registreres i hånden i e-conomic – opdatér appen, så vises listen under Fakturering'); },
 };
 
 Deno.serve(async (req) => {

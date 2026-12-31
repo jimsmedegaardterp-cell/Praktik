@@ -516,7 +516,7 @@ test('faktura sendes til fakturaadressen (recipient + kundekort i e-conomic)', a
   const v = db.visits.find((x) => x.plannedDate >= '2026-11-02' && x.routeId === 'r1');
   const c = db.customers.find((x) => x.id === v.customerId); c.billing = { name: 'Boligforeningen', address: 'Kontorvej 1', zipCity: '9800 Hjørring' };
   S.registerVisit(db, mads, v.id, { result: 'udfoert', opId: 'o9' });
-  const seen = {}; const eco = { upsertCustomer: async (cc, extra) => { seen.cust = extra.address; return { externalId: 77 }; },
+  const seen = {}; const eco = { findCustomer: async () => ({ byNumber: null, sameName: [] }), createCustomer: async (cc, extra) => { seen.cust = extra.address; return { externalId: 77 }; },
     createDraftInvoice: async (x) => { seen.rec = x.recipient; return { draftNumber: 1 }; } };
   const [l] = await S.approveInvoices(db, admin, [v.id], eco);
   assert.equal(l.status, 'kladde');
