@@ -295,11 +295,16 @@ export class SyncEngine {
     }
     // færdigmeldte besøg fra en ældre rytme, som enheden ikke havde (slettet ved optimering): deres afløser i den nye rytme fjernes
     // (kun admin, og kun besøg admin har kendt og selv fjernet – ikke ved første hentning eller ændret adgang)
-    const back = this.role !== 'admin' ? [] : incoming.filter((r) => r.kind === 'visit' && !r.deleted && isFinal(r.data) && !local.has(key(r)) && this.s.ver[key(r)]);
-    const bad = []; applyRecords(db, incoming, bad);
+    // identitet valideres én gang, før en række kan påvirke noget (anvendelse, rytmeafløser, versionsbogføring)
+    const bad = incoming.filter((r) => !r.deleted && LIST_KINDS.has(r.kind) && String(r.data?.id) !== r.id);
+    const good = bad.length ? incoming.filter((r) => !bad.includes(r)) : incoming;
+    const back = this.role !== 'admin' ? [] : good.filter((r) => r.kind === 'visit' && !r.deleted && isFinal(r.data) && !local.has(key(r)) && this.s.ver[key(r)]);
+    applyRecords(db, good, bad);
     for (const r of bad) this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: 'local', note: `rækken på serveren har et andet id i data (${String(r.data?.id)}) – ikke anvendt`, local: null, server: r.data });
     for (const r of back) { const g = dropReplacedOccurrence(db, r.data); if (!g) continue; if (g.removed) this._dropped = true; this.logConflict({ at: new Date().toISOString(), kind: 'visit', id: g.removed || r.id, take: 'server', note: g.note }); }
-    const badK = new Set(bad.map(key)); // isolerede rækker noteres ikke som kendt (næste lokale skrivning konflikter og erstatter dem)
+    // isolerede rækker noteres ikke som kendt (næste lokale skrivning konflikter og erstatter dem) – heller ikke, når hentningen
+    // ikke regnede dem som "nye" (fx samme data som lokalt, bortset fra id)
+    const badK = new Set([...bad, ...rows.filter((r) => !r.deleted && LIST_KINDS.has(r.kind) && String(r.data?.id) !== r.id)].map(key));
     for (const r of rows) { const k = key(r); if (badK.has(k)) continue; this.s.ver[k] = r.updated_at; if (r.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = rhash(r.data, r.emps ?? null); }
     for (const r of rows0) if (!this.s.lastPull || r.updated_at > this.s.lastPull) this.s.lastPull = r.updated_at;
     if (!this.s.lastPull) this.s.lastPull = new Date(0).toISOString();

@@ -302,6 +302,32 @@ for (const variant of ['samme adgangsliste', 'forskellig adgangsliste']) test(`i
   await phS.sync(ph); const pids = ph.visits.map((x) => x.id); assert.equal(new Set(pids).size, pids.length, 'telefonen: ingen dublet');
 });
 
+test('identitet: en inkonsistent "udført"-række for en optimeret-væk gang udløser IKKE rytmeafløseren; en gyldig gør (kontrast)', async () => {
+  for (const valid of [false, true]) {
+    const { pc, pcS, server } = await twoDevices();
+    const a = pc.agreements.find((x) => x.routeId === 'r1' && x.intervalWeeks === 4);
+    const old = pc.visits.filter((x) => x.agreementId === a.id && x.status === 'planlagt' && x.plannedDate >= '2026-11-09').sort((x, y) => (x.plannedDate < y.plannedDate ? -1 : 1))[0];
+    const anchor = new Date(Date.parse(a.anchorDate + 'T00:00:00Z') + 3 * 864e5).toISOString().slice(0, 10);
+    S.applyRouteMoves(pc, adm, [{ agreementIds: [a.id], addressId: a.addressId, anchors: { [a.id]: anchor } }], '2026-11-02', '2027-05-01', {});
+    await pcS.sync(pc); // den gamle gang er slettet på serveren, den nye gang findes
+    const near = () => pc.visits.filter((x) => x.agreementId === a.id && x.id !== old.id && x.status === 'planlagt' && Math.abs(Date.parse(x.rhythmDate) - Date.parse(old.rhythmDate)) <= 14 * 864e5);
+    const twin = near()[0]; assert.ok(twin, 'ny gang findes');
+    const k = Object.keys(server.store.rows).find((x) => x.endsWith('|visit/' + old.id));
+    server.store.rows[k] = { ...server.store.rows[k], deleted: false, data: { ...old, id: valid ? old.id : 'legacy-x', status: 'udfoert', completion: { opId: 'z', by: 'e2', at: '2026-11-10T10:00:00Z' } },
+      updated_at: new Date(Date.UTC(2026, 0, 1) + ++server.store.clock * 1000).toISOString() };
+    await pcS.sync(pc); await pcS.sync(pc);
+    const srvTwin = Object.values(server.store.rows).find((r) => r.kind === 'visit' && r.id === twin.id);
+    if (!valid) {
+      assert.ok(near().some((x) => x.id === twin.id), 'den nye gang er bevaret hos admin'); assert.ok(!srvTwin.deleted, 'og på serveren');
+      assert.ok(!pc.visits.some((x) => x.id === old.id || x.id === 'legacy-x'), 'den inkonsistente række er ikke anvendt');
+      assert.ok(!pcS.s.conflicts.some((c) => /afløst af/.test(c.note || '')), 'ingen afløser-logning');
+    } else {
+      assert.equal(pc.visits.find((x) => x.id === old.id)?.status, 'udfoert', 'gyldig registrering er genskabt');
+      assert.ok(!near().length && srvTwin.deleted, 'og afløser den nye gang som før');
+    }
+  }
+});
+
 test('identitet og planlægning i databasen: medarbejder kan ikke skrive et andet data-id eller oprette et planlagt besøg', async () => {
   const { ph, phS, server } = await twoDevices(); const [v1, v2] = ph.visits.filter((x) => x.routeId === 'r1' && x.status === 'planlagt');
   const r1 = Object.values(server.store.rows).find((r) => r.kind === 'visit' && r.id === v1.id);
