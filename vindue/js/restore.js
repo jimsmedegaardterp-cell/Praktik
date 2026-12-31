@@ -4,6 +4,7 @@
 //  - kunder/adresser/aftaler/ruter, som de hører til, hvis backuppen ikke har dem
 //  - GDPR-sletninger (persondata må ikke komme tilbage), log, noter og SMS samt opsætningen af e-conomic
 import { resolveConflict, dropReplacedOccurrence } from './sync.js';
+import { linkHoldsVisits } from './domain.js';
 
 const registered = (v) => !!v && v.status !== 'planlagt';
 const lastAt = (v) => [v.completion?.at, ...(v.history || []).map((h) => h.at)].filter(Boolean).map(String).sort().pop() || '';
@@ -35,6 +36,10 @@ export function restoreBackup(cur, backup) {
   for (const l of cur.invoiceLinks || []) add('customers', cc.get(l.customerId));
   for (const c of [...db.customers]) if (c.billTo) add('customers', cc.get(c.billTo));
   for (const e of cur.employees || []) add('employees', e);
+
+  // udført arbejde, der ikke er faktureret, faktureres med de nuværende kundeoplysninger (modtager, adresse, betaler) – ikke backuppens
+  const held = new Set(db.invoiceLinks.filter(linkHoldsVisits).flatMap((l) => l.visitIds || []));
+  for (const v of cur.visits || []) if (registered(v) && !held.has(v.id)) { const c = cc.get(v.customerId); for (const x of [c, cc.get(c?.billTo)]) if (x) put('customers', x); const a = ca.get(v.addressId); if (a) put('addresses', a); }
 
   // GDPR: kunder slettet siden backuppen forbliver slettet
   const gone = new Set((cur.customers || []).filter((c) => c.deleted && !db.customers.find((b) => b.id === c.id)?.deleted).map((c) => c.id));

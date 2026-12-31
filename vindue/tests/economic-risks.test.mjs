@@ -203,7 +203,8 @@ test('fare 7a: automatikken kører kun på den valgte enhed – den anden laver 
 
 test('fare 7a: advarsel, når automatikken ikke har kørt (besøg venter i over 2 timer); månedskunder først efter månedsskifte', () => {
   const db = seedDb('2026-11-02'); db.settings.economic = { ...cfg, autoFrom: '2000-01-01' };
-  const ids = done(db, 2); const t = Math.max(...ids.map((id) => Date.parse(db.visits.find((v) => v.id === id).completion.at)));
+  const ids = done(db, 2); const t = Date.parse('2026-11-10T10:00:00Z'); // fast tidspunkt: med det rigtige ur fejler månedskravet de sidste 3 timer af en måned
+  for (const id of ids) db.visits.find((v) => v.id === id).completion.at = new Date(t).toISOString();
   assert.equal(S.autoBacklog(db, { nowMs: t + 60 * 60e3 }), 0);
   assert.equal(S.autoBacklog(db, { nowMs: t + 3 * 3600e3 }), 2);
   db.customers.forEach((c) => (c.invoiceInterval = 'maaned')); assert.equal(S.autoBacklog(db, { nowMs: t + 3 * 3600e3 }), 0);

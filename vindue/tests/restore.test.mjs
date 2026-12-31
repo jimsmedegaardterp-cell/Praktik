@@ -52,3 +52,10 @@ test('efter "Ryd kundedata" gendannes alt; testdata på enheden blandes aldrig i
   done(db, w); const s1 = JSON.stringify(db), s2 = JSON.stringify(bk); const once = restoreBackup(db, bk).db; assert.equal(JSON.stringify(db), s1); assert.equal(JSON.stringify(bk), s2);
   const twice = restoreBackup(once, bk); assert.deepEqual(new Set(twice.db.visits.map((x) => x.id + x.status)), new Set(once.visits.map((x) => x.id + x.status))); assert.equal(new Set(once.visits.map((x) => x.id)).size, once.visits.length);
 });
+test('ufaktureret arbejde: beløb og kundegrundlag (modtager, adresse, betaler) er som før gendannelsen; andre kunder følger backuppen', () => {
+  const { db, vs: [v] } = setup(); const c = get(db, 'customers', v.customerId), other = db.customers.find((x) => x.id !== c.id); done(db, v, { price: 432 }); const early = clone(db); // også arbejde, der allerede stod i backuppen
+  for (const bk of [setup().db, early]) { if (bk !== early) Object.assign(bk, clone(early), { visits: early.visits.map((x) => (x.id === v.id ? { ...clone(x), status: 'planlagt', completion: null, price: 1 } : clone(x))) });
+    Object.assign(c, { name: 'Nyt navn', email: 'ny@example.com', billTo: 'betaler' }); get(db, 'addresses', v.addressId).street = 'Ny Vej 1'; if (!get(db, 'customers', 'betaler')) db.customers.push({ id: 'betaler', name: 'Betaler' }); other.name = 'Rettet siden';
+    const r = restoreBackup(db, bk).db; const x = get(r, 'visits', v.id); assert.deepEqual([x.status, x.price], ['udfoert', 432]); assert.deepEqual(get(r, 'customers', c.id), c); assert.equal(get(r, 'customers', 'betaler').name, 'Betaler');
+    assert.equal(get(r, 'addresses', v.addressId).street, 'Ny Vej 1'); assert.notEqual(get(r, 'customers', other.id).name, 'Rettet siden'); }
+});
