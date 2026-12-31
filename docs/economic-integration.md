@@ -12,7 +12,7 @@
 ## 2. Nuværende implementering
 | Del | Fil | Rolle |
 |---|---|---|
-| Serveradapter | `supabase/functions/economic/index.ts` | Nøgler kun som secrets. Kun admin (med to-trinslogin). Faste handlinger: `ping`, `options`, `upsertCustomer`, `createDraft`, `book`, `findBooked`, `status`, `payment`. Sender `Idempotency-Key`. |
+| Serveradapter | `supabase/functions/economic/index.ts` | Nøgler kun som secrets. Kun admin (med to-trinslogin). Faste handlinger: `ping`, `options`, `findCustomer`, `createCustomer`, `updateCustomer`, `createDraft`, `book`, `findBooked`, `findDraft`, `status`. `upsertCustomer` og `payment` findes kun til ældre app-versioner (uden overskrivning, dubletter og kasseposteringer). Sender `Idempotency-Key`. |
 | Klient | `js/adapters.js` (`EconomicApi`, `MockEconomic`) | Samme grænseflade som mock. Idempotensnøgler: kladde `draft:<ref>:<hash af indhold>`, bogføring `book:<ref>`, betaling `pay:<link>`. |
 | Flow | `js/services.js` (`approveInvoices`, `pushDraft`, `bookInvoice`, `autoInvoice`, `syncPayments`, `registerOnSitePayment`) | Besøg udført → kø → link `afventer` (lokal lås, id = hash af besøgene) → kunde → `findBooked` → kladde (`kladde`) → bogfør og send (`bogført`) → kontant i kassekladden → restbeløb hver 3. time. |
 | Automatik | `js/app.js` (`autoEconomic`, hvert minut) | Kører på **hver** synlig admin-enhed, når e-conomic er slået til. Besøg faktureres 5 min efter færdigmelding, og "samlet pr. måned" efter månedsskiftet. |
@@ -60,6 +60,15 @@ Kilder: [restdocs.e-conomic.com](https://restdocs.e-conomic.com/), [choosing-you
 
 **Invariant, der skal holde efter fase 1:** intet besøg står på mere end én bogført faktura, og intet udført besøg efter skæringsdatoen står uden et levende link, når automatikken har kørt.
 
+### Fase 1b: sådan er 10, 11, 12, 14 og 15 løst (kolonnen "I dag" ovenfor beskriver koden før fase 1)
+- **Kobling (10):** samme kundenummer **og** navn → kobles automatisk. Nummeret findes med et andet navn, navnet findes under et andet nummer, eller nummeret bruges af en anden kunde i appen → status `kobling`. Besøgene er fortsat reserveret, og intet skrives i e-conomic, før Jim har valgt kunde, nummer eller "opret ny". En kunde med samme navn, som allerede er koblet til en anden kunde i appen, giver ingen spørgsmål.
+- **Overskrivning (11):** appen laver aldrig `PUT` af sig selv. På kundekortet kan Jim se forskellen og sende kontaktfelterne. Kundegruppe, momszone, layout og betalingsbetingelse røres aldrig. Betalingsbetingelse og modtageradresse følger fortsat med på hver kladde. Fakturamailen går til e-mailen **i e-conomic**, så en afvigelse vises.
+- **Kreditering (12):** `krediteret` sættes af Jim. Besøgene er låst, indtil de udtrykkeligt frigives, og faktureres derefter kun i hånden med ny reference. Det samme gælder en kladde, der er slettet i e-conomic (`annulleret`), men først efter et nyt opslag.
+- **Kun kladder:** standard. Appen bogfører kun, når `autoBook === true`. Bogføring i e-conomic opdages via `findBooked`. Forudsætning: referencen ("Øvrig ref.") slettes ikke på kladden.
+- **Kontant (14):** appen kan ikke længere bogføre kontant. Listen "Kontant – registrér i e-conomic" tømmes, når Jim markerer linjen, eller når fakturaen er betalt.
+- **Beløb (15):** `gross`/`remainder` fra e-conomic bruges overalt. `total × 1,25` er kun et skøn, når e-conomic ikke har svaret.
+- **Kompatibilitet:** ny app + gammel serverfunktion → koblede kunder virker, og nye kunder standses med en klar fejl (den gamle `upsertCustomer` kaldes aldrig). Gammel app + ny serverfunktion → ingen overskrivning, dublet eller kassepostering; tvivl giver en fejl. En gammel app kender ikke "kun kladder" og kan bogføre kladder, så alle admin-enheder skal være på mindst #140, før e-conomic slås til.
+
 ## 5. Valg
 | | A. Hærdet klientflow + kun kladder (**anbefalet**) | B. Server-ejet faktureringsjob | C. Fuld serverautomatik |
 |---|---|---|---|
@@ -91,12 +100,12 @@ Kilder: [restdocs.e-conomic.com](https://restdocs.e-conomic.com/), [choosing-you
 | Timeout / 429 / 5xx | 503 ved bogføring / HUL 5 | ✓ / todo |
 | Appen lukkes midt i et kald | HUL 2 | todo |
 | Fejlet samlefaktura + ny gruppe | HUL 1 | todo |
-| Ukendt kunde / navnekonflikt | fase 1 (ny) | – |
-| Tvetydig status (flere fakturaer eller kladder med samme reference) | fase 1 (ny): stop og alarm, ingen gæt | – |
+| Ukendt kunde / navnekonflikt | `economic-phase1b` (rigtig serverkode mod falsk REST) | ✓ |
+| Tvetydig status (flere fakturaer eller kladder med samme reference) | `economic-risks` fare 5: stop og alarm, ingen gæt | ✓ |
 | Delbetaling | `economic-risks` | ✓ |
-| Kreditnota / annullering | fase 1 (manuel markering) + sandbox (API-adfærd) | – |
-| Afrunding | fase 1 (decimalpriser, `gross` fra e-conomic) | – |
-| Invarianten i §4 | fase 1: tilfældige forløb med fejl, tabte svar og to enheder | – |
+| Kreditnota / annullering | `economic-phase1b` (manuel markering) + sandbox (API-adfærd) | ✓ / – |
+| Afrunding | `economic-phase1b` (decimalpriser, `gross` fra e-conomic) | ✓ |
+| Invarianten i §4 | `economic-phase1b`: tilfældige forløb med fejl, tabte svar, sletning, bogføring i hånden og kreditering på én enhed. To enheder: valg B | ✓ / – |
 
 ## 8. Beslutninger til Jim (senere, når fase 1 er reviewet)
 1. Fase 3: kun kladder i det rigtige regnskab (anbefalet) eller automatisk bogføring fra start.

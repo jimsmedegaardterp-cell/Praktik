@@ -2,6 +2,7 @@
 // Svarer til det, der i produktion kører på serveren (med server-side adgangskontrol).
 import * as D from './domain.js';
 import { localOptimal, km, routeOrderBest } from './dayplan.js';
+import { sameName } from './adapters.js';
 
 export const uid = (p = 'id') => p + '_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 const now = () => new Date().toISOString();
@@ -109,7 +110,7 @@ async function approveInvoicesNow(db, user, visitIds, economic, { perCustomer } 
   const payerOf = (v) => db.customers.find((c) => c.id === v.customerId)?.billTo || v.customerId;
   const groups = D.groupForInvoicing(queue.map((v) => ({ ...v, customerId: payerOf(v), deliveryCustomerId: v.customerId })), { perCustomer: perCustomer ?? db.settings.perCustomerInvoice });
   const results = [];
-  const byKey = (key) => db.invoiceLinks.find((l) => l.idempotencyKey === key && l.status !== 'erstattet');
+  const byKey = (key) => db.invoiceLinks.find((l) => l.idempotencyKey === key && l.status !== 'erstattet' && !D.isReleased(l));
   for (let g of groups) {
     let key = D.idempotencyKey(g.map((v) => v.id));
     let link = byKey(key);
@@ -120,12 +121,15 @@ async function approveInvoicesNow(db, user, visitIds, economic, { perCustomer } 
       if (blocked.size) { g = g.filter((v) => !blocked.has(v.id)); if (!g.length) continue; key = D.idempotencyKey(g.map((v) => v.id)); link = byKey(key); }
     }
     if (link && link.status !== 'fejl') { results.push(link); continue; }
-    if (!link) { const id = 'inv_' + fnv(key); link = { id: db.invoiceLinks.some((l) => l.id === id) ? 'inv_' + fnv(key + ':' + now() + ':' + Math.random()) : id, idempotencyKey: key, customerId: g[0].customerId, visitIds: g.map((v) => v.id), status: 'afventer', pendingAt: now(), createdAt: now(), attempts: 0 }; db.invoiceLinks.push(link); }
+    if (!link) { link = { id: newLinkId(db, key), idempotencyKey: key, customerId: g[0].customerId, visitIds: g.map((v) => v.id), status: 'afventer', pendingAt: now(), createdAt: now(), attempts: 0 }; db.invoiceLinks.push(link); }
     else Object.assign(link, { status: 'afventer', pendingAt: now() });
     results.push(await pushDraft(db, user, link, economic));
   }
   return results;
 }
+
+/** Link-id ud fra besøgene. Er de faktureret før (erstattet/krediteret), bruges næste nummer – ens på alle enheder, så opslag på referencen stadig virker. */
+function newLinkId(db, key) { let n = db.invoiceLinks.filter((l) => l.idempotencyKey === key).length; let id; do id = 'inv_' + fnv(n ? key + '#' + n : key); while (db.invoiceLinks.some((l) => l.id === id) && ++n); return id; }
 
 /** Et andet levende link (afventer/kladde/bogført) end `exceptId`, der indeholder besøget. */
 const liveLinkOf = (db, visitId, exceptId) => db.invoiceLinks.find((l) => l.id !== exceptId && !l.archived && D.linkHoldsVisits(l) && l.visitIds.includes(visitId));
@@ -147,18 +151,79 @@ async function settleOverlapping(db, user, ids, economic) {
  *  strict: kan kladder ikke slås op (ældre serverfunktion), er fravær ikke bevist → fejl (#117 R2), så reservationen bevares. */
 async function lookupExisting(db, user, link, economic, { strict = false } = {}) {
   const ref = 'SV-' + link.id;
-  if (economic.findBooked) {
-    const f = await economic.findBooked(ref);
+  const booked = async () => {
+    const f = economic.findBooked && await economic.findBooked(ref);
     if (f?.ambiguous) throw new Error(`${f.ambiguous} bogførte fakturaer har referencen ${ref} – kontrollér i e-conomic`);
-    if (f?.invoiceNumber) { Object.assign(link, { status: 'bogført', invoiceNumber: f.invoiceNumber, gross: f.gross, payment: 'åben', error: null }); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return true; }
-  }
+    if (!f?.invoiceNumber) return false;
+    Object.assign(link, { status: 'bogført', invoiceNumber: f.invoiceNumber, gross: f.gross, payment: 'åben', error: null }); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return true;
+  };
+  if (await booked()) return true;
   if (economic.findDraft) {
     const d = await economic.findDraft(ref);
     if (d?.unsupported) { if (strict) throw new Error('kladder kan ikke slås op – læg den nye serverfunktion "economic" i Supabase'); return false; }
     if (d?.ambiguous) throw new Error(`${d.ambiguous} kladder har referencen ${ref} – slet de overskydende i e-conomic`);
-    if (d?.draftNumber) { Object.assign(link, { status: 'kladde', draftNumber: d.draftNumber, error: null, ...(d.gross ? { gross: d.gross } : {}) }); audit(db, user.id, 'invoice.draftFound', link.id, { draftNumber: d.draftNumber }); return true; }
+    if (d?.draftNumber) { const isNew = link.status !== 'kladde' || link.draftNumber !== d.draftNumber; Object.assign(link, { status: 'kladde', draftNumber: d.draftNumber, error: null, ...(d.gross ? { gross: d.gross } : {}) }); if (isNew) audit(db, user.id, 'invoice.draftFound', link.id, { draftNumber: d.draftNumber }); return true; }
   }
-  return false;
+  return strict ? booked() : false; // strict: bogført mellem de to opslag?
+}
+
+/* Kundekobling (#111 fare 10/11): appen læser eksisterende e-conomic-kunder, men overskriver dem aldrig af sig selv og opretter aldrig en dublet ved tvivl. */
+class CouplingNeeded extends Error {}
+const custNo = (v) => (/^\d{1,9}$/.test(String(v ?? '').trim()) ? Number(v) || null : null);
+const isLinked = (c, economic) => !!c.economicNumber && (!economic.real || c.economicSynced === true);
+const linkedTo = (db, c, number, economic) => db.customers.find((x) => x !== c && !x.deleted && isLinked(x, economic) && Number(x.economicNumber) === number);
+/** Mulige kunder i e-conomic (læser kun): den med kundens nummer og dem med samme navn, som ikke allerede hører til en anden kunde i appen. */
+export async function customerMatches(db, c, economic) {
+  // economicSynced === false: tidligere koblet, men ændret i en ældre app-version → prøv det gamle nummer først
+  const nos = [...new Set([c.economicSynced === false ? custNo(c.economicNumber) : null, custNo(c.customerNo)].filter(Boolean))]; let f;
+  for (const number of nos.length ? nos : [null]) { f = await economic.findCustomer({ number, name: c.name }); if (f.byNumber) break; }
+  return { byNumber: f.byNumber || null, sameName: (f.sameName || []).filter((x) => !linkedTo(db, c, x.customerNumber, economic)) };
+}
+function setLinked(db, user, c, number, economic, found) {
+  c.economicNumber = number; if (economic.real) c.economicSynced = true; delete c.economicDirty;
+  if (found && c.email && String(found.email || '').trim().toLowerCase() !== c.email.trim().toLowerCase()) c.economicDirty = true; // e-conomic sender til sin egen e-mail
+  audit(db, user.id, 'economic.customer', c.id, { externalId: number, linked: !!found });
+}
+async function ensureCustomer(db, user, c, economic, address) {
+  if (isLinked(c, economic)) return;
+  const { byNumber: hit, sameName: same } = await customerMatches(db, c, economic);
+  if (hit && !sameName(hit.name, c.name)) throw new CouplingNeeded(`Kundenr. ${hit.customerNumber} findes i e-conomic med et andet navn – vælg kunden`);
+  if (hit && linkedTo(db, c, hit.customerNumber, economic)) throw new CouplingNeeded(`Kundenr. ${hit.customerNumber} i e-conomic bruges allerede af en anden kunde i appen – vælg kunden`);
+  if (hit) return setLinked(db, user, c, hit.customerNumber, economic, hit);
+  if (same.length) throw new CouplingNeeded('Der findes allerede en kunde med samme navn i e-conomic – vælg kunden');
+  const { externalId } = await economic.createCustomer(c, { address, number: custNo(c.customerNo) }); setLinked(db, user, c, externalId, economic);
+}
+/** Jims valg ved "kobling kræves": kobl til et eksisterende nummer, eller opret en ny kunde. Returnerer de fakturaer, der ventede på valget (nu klar til genforsøg). */
+export async function linkCustomer(db, user, customerId, { number, create } = {}, economic) {
+  require_(user, 'invoice.approve');
+  return serial(db, async () => {
+    const c = db.customers.find((x) => x.id === customerId);
+    if (create) {
+      const { byNumber } = await customerMatches(db, c, economic); const { name, ...address } = billingAddress(db, c);
+      const { externalId } = await economic.createCustomer(c, { address, number: byNumber ? null : custNo(c.customerNo) }); setLinked(db, user, c, externalId, economic);
+    } else {
+      const n = custNo(number); if (!n) throw new Error('Skriv et kundenummer');
+      const other = linkedTo(db, c, n, economic); if (other) throw new Error(`Kundenr. ${n} er allerede koblet til ${other.name} i appen`);
+      const { byNumber } = await economic.findCustomer({ number: n, name: c.name }); if (!byNumber) throw new Error(`Kundenr. ${n} findes ikke i e-conomic`);
+      setLinked(db, user, c, n, economic, byNumber);
+    }
+    const waiting = db.invoiceLinks.filter((l) => l.status === 'kobling' && !l.archived && l.customerId === c.id);
+    for (const l of waiting) { Object.assign(l, { status: 'fejl', error: 'Kunden er koblet – prøves igen', attempts: 0 }); delete l.lastTry; }
+    return waiting;
+  });
+}
+/** Forskelle mellem appens og e-conomics kundekort (tomme felter i appen sletter intet). */
+export async function customerDiff(db, c, economic) {
+  const { byNumber: e } = await economic.findCustomer({ number: Number(c.economicNumber), name: c.name }); if (!e) throw new Error(`Kundenr. ${c.economicNumber} findes ikke i e-conomic`);
+  const { name, ...a } = billingAddress(db, c);
+  return [['Navn', e.name, c.name], ['Adresse', e.address, a.address], ['Postnr.', e.zip, a.zip], ['By', e.city, a.city], ['E-mail', e.email, c.email], ['Mobil', e.mobilePhone, c.phone], ['Telefon', e.phone, c.landline], ['CVR', e.cvr, c.cvr]]
+    .filter(([, from, to]) => to && String(from ?? '').trim() !== String(to).trim()).map(([label, from, to]) => ({ label, from: from || '', to }));
+}
+/** Send appens kontaktoplysninger til e-conomic – kun når Jim udtrykkeligt vælger det. */
+export async function pushCustomer(db, user, customerId, economic) {
+  require_(user, 'invoice.approve');
+  const c = db.customers.find((x) => x.id === customerId); if (!isLinked(c, economic)) throw new Error('Kunden er ikke koblet til e-conomic');
+  const { name, ...address } = billingAddress(db, c); await economic.updateCustomer(c, { address }); delete c.economicDirty; audit(db, user.id, 'economic.customerUpdated', c.id, {});
 }
 
 async function pushDraft(db, user, link, economic) {
@@ -166,19 +231,21 @@ async function pushDraft(db, user, link, economic) {
   link.attempts++;
   try {
     const { name: billName, ...addr } = billingAddress(db, c);
-    if (!c.economicNumber || (economic.real && !c.economicSynced)) { const { externalId } = await economic.upsertCustomer(c, { address: addr }); c.economicNumber = externalId; if (economic.real) c.economicSynced = true; audit(db, user.id, 'economic.customer', c.id, { externalId }); }
     const lines = link.visitIds.map((id) => { const v = db.visits.find((x) => x.id === id); const a = db.addresses.find((x) => x.id === v.addressId);
       const dc = v.customerId !== c.id ? db.customers.find((x) => x.id === v.customerId)?.name + ', ' : '';
       return [{ description: `${invoiceTextFor(db, v)} – ${dc}${a?.street ?? ''} (${v.completion.at.slice(0, 10)})`, quantity: 1, unitNetPrice: v.price },
         ...(v.extras || []).filter((x) => x.text).map((x) => ({ description: `Ekstra: ${x.text} – ${a?.street ?? ''}`, quantity: 1, unitNetPrice: Number(x.price) || 0 }))]; }).flat();
+    const total = D.round2(lines.reduce((s, l) => s + l.unitNetPrice * (l.quantity || 1), 0));
     // #111 HUL 3: findes fakturaen allerede (bogført eller som kladde, fx efter et tabt svar), bruges den – ingen ny kladde
-    if (await lookupExisting(db, user, link, economic)) { if (link.status === 'kladde') link.total = lines.reduce((s, l) => s + l.unitNetPrice * (l.quantity || 1), 0); return link; }
+    if (await lookupExisting(db, user, link, economic)) { if (link.status === 'kladde') link.total = total; return link; }
+    await ensureCustomer(db, user, c, economic, addr);
     const dates = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at?.slice(0, 10)).filter(Boolean).sort();
-    const { draftNumber, gross } = await economic.createDraftInvoice({ idempotencyKey: link.idempotencyKey, customerExternalId: c.economicNumber, lines,
+    const { draftNumber, gross } = await economic.createDraftInvoice({ idempotencyKey: link.id, customerExternalId: c.economicNumber, lines,
       reference: 'SV-' + link.id, recipient: { name: billName || c.name, ...addr }, date: dates[dates.length - 1] || now().slice(0, 10), customer: c });
-    Object.assign(link, { status: 'kladde', draftNumber, error: null, total: lines.reduce((s, l) => s + l.unitNetPrice * (l.quantity || 1), 0), ...(gross ? { gross } : {}) });
+    Object.assign(link, { status: 'kladde', draftNumber, error: null, total, ...(gross ? { gross } : {}) });
     audit(db, user.id, 'invoice.draft', link.id, { draftNumber });
   } catch (e) {
+    if (e instanceof CouplingNeeded) { Object.assign(link, { status: 'kobling', error: e.message }); audit(db, user.id, 'invoice.coupling', link.id, {}); return link; }
     Object.assign(link, { status: 'fejl', error: e.message });
     audit(db, user.id, 'invoice.error', link.id, { error: e.message });
   }
@@ -214,7 +281,8 @@ export function autoBacklog(db, { nowMs = Date.now(), hours = 2, graceMin = 5 } 
   const from = db.settings.economic?.autoFrom; if (!from) return 0;
   const month = new Date(nowMs).toISOString().slice(0, 7);
   const payer = (v) => db.customers.find((c) => c.id === (db.customers.find((x) => x.id === v.customerId)?.billTo || v.customerId));
-  return D.invoiceQueue(db.visits, db.invoiceLinks).filter((v) => v.completion.at >= from && Date.parse(v.completion.at) <= nowMs - hours * 3600e3 - graceMin * 60000
+  const manual = D.releasedVisits(db.invoiceLinks);
+  return D.invoiceQueue(db.visits, db.invoiceLinks).filter((v) => !manual.has(v.id) && v.completion.at >= from && Date.parse(v.completion.at) <= nowMs - hours * 3600e3 - graceMin * 60000
     && (payer(v)?.invoiceInterval !== 'maaned' || v.completion.at.slice(0, 7) < month)).length;
 }
 
@@ -229,7 +297,8 @@ export async function autoInvoice(db, user, economic, { nowMs = Date.now(), grac
   const payer = (v) => db.customers.find((c) => c.id === (db.customers.find((x) => x.id === v.customerId)?.billTo || v.customerId));
   // #111 HUL 5: fejlede links venter mindst 10 min og højst 6 forsøg – også når køen samler deres besøg op
   const cooling = new Set(db.invoiceLinks.filter((l) => l.status === 'fejl' && !l.archived && ((l.lastTry && nowMs - l.lastTry <= 600000) || (l.attempts || 0) >= 6)).flatMap((l) => l.visitIds));
-  const q = D.invoiceQueue(db.visits, db.invoiceLinks).filter((v) => Date.parse(v.completion.at) <= cutoff && v.completion.at >= from && !cooling.has(v.id));
+  const manual = D.releasedVisits(db.invoiceLinks); // krediteret/slettet kladde: kun i hånden, så prisen kan nå at blive rettet
+  const q = D.invoiceQueue(db.visits, db.invoiceLinks).filter((v) => !manual.has(v.id) && Date.parse(v.completion.at) <= cutoff && v.completion.at >= from && !cooling.has(v.id));
   const monthly = q.filter((v) => payer(v)?.invoiceInterval === 'maaned');
   const each = q.filter((v) => payer(v)?.invoiceInterval !== 'maaned').map((v) => v.id);
   const dueMonthly = monthly.filter((v) => v.completion.at.slice(0, 7) < month).map((v) => v.id);
@@ -238,42 +307,85 @@ export async function autoInvoice(db, user, economic, { nowMs = Date.now(), grac
   if (dueMonthly.length) out.push(...(await approveAndBook(db, user, dueMonthly, economic, { perCustomer: true })));
   // fejlede kladder/bogføringer prøves igen (højst hvert 10. minut pr. faktura)
   const fresh = new Set(out.map((l) => l.id)); out.forEach((l) => { if (l.status !== 'bogført') l.lastTry = nowMs; });
+  const book = !draftsOnly(db, economic);
   for (const l of db.invoiceLinks) {
-    if (!l.archived && !fresh.has(l.id) && (l.status === 'fejl' || l.status === 'kladde') && (!l.lastTry || nowMs - l.lastTry > 600000) && (l.attempts || 0) < 6) {
-      l.lastTry = nowMs; if (l.status === 'fejl') await retryInvoice(db, user, l.id, economic); if (l.status === 'kladde') await bookInvoice(db, user, l.id, economic); out.push(l);
+    if (!l.archived && !fresh.has(l.id) && (l.status === 'fejl' || (book && l.status === 'kladde')) && (!l.lastTry || nowMs - l.lastTry > 600000) && (l.attempts || 0) < 6) {
+      l.lastTry = nowMs; if (l.status === 'fejl') await retryInvoice(db, user, l.id, economic); if (book && l.status === 'kladde') await bookInvoice(db, user, l.id, economic); out.push(l);
     }
   }
   return out;
 }
 
-/** Godkend → kladde → (bogfør og send) → registrér betaling på stedet. Hvert trin kan genoptages ved fejl. */
+/** Godkend → kladde → (bogfør og send, medmindre "kun kladder"). Hvert trin kan genoptages ved fejl. */
 export async function approveAndBook(db, user, visitIds, economic, { book = true, perCustomer } = {}) {
   const links = await approveInvoices(db, user, visitIds, economic, { perCustomer });
-  if (book) for (const l of links) { if (l.status === 'kladde') await bookInvoice(db, user, l.id, economic); }
+  if (book && !draftsOnly(db, economic)) for (const l of links) { if (l.status === 'kladde') await bookInvoice(db, user, l.id, economic); }
   return links;
 }
 
 /** Fakturaen sendes pr. mail, hvis kunden vil have mail og har en adresse. */
 export const sendByFor = (c) => ((c?.invoiceType || 'email') === 'email' && c?.email ? 'Email' : 'none');
 
-/** Betalt på stedet (kontant/MobilePay) → indbetaling i e-conomic, så fakturaen ikke står åben. */
-export async function registerOnSitePayment(db, user, link, economic) {
-  if (link.status !== 'bogført' || link.paymentRegistered || !economic.registerPayment) return link;
-  // kun kontant – MobilePay/bank afstemmes af e-conomic (Betalingslink/bankafstemning)
+/**
+ * Kontant på stedet (#111 fare 14): appen bogfører det ALDRIG – Jim registrerer det i hånden i e-conomic ud fra listen.
+ * MobilePay/bank afstemmes af e-conomic. amount = null, når beløbet ikke kendes (samlefaktura uden angivet beløb).
+ */
+export function cashOf(db, link) {
   const vs = link.visitIds.map((id) => db.visits.find((v) => v.id === id)).filter((v) => v?.completion?.cashPaid && v.completion.payMethod !== 'mobilepay');
-  if (!vs.length) return link;
-  const c = db.customers.find((x) => x.id === link.customerId);
-  const all = vs.length === link.visitIds.length;
-  const amount = vs.reduce((s, v) => s + (Number(v.completion.cashAmount) || 0), 0) || (all ? link.gross : 0);
-  if (!amount) { link.error = 'Betalt på stedet, men beløbet kendes ikke – registrér i e-conomic'; return link; }
-  const method = vs.some((v) => v.completion.payMethod === 'mobilepay') ? 'mobilepay' : 'kontant';
-  try {
-    await economic.registerPayment({ customerNumber: c.economicNumber, invoiceNumber: link.invoiceNumber, amount, date: vs.map((v) => v.completion.at.slice(0, 10)).sort().pop(),
-      text: `${method === 'mobilepay' ? 'MobilePay' : 'Kontant'} faktura ${link.invoiceNumber}`, method, key: link.id });
-    Object.assign(link, { paymentRegistered: { amount, method, at: now() }, error: null });
-    audit(db, user.id, 'invoice.payment', link.id, { amount, method });
-  } catch (e) { link.error = 'Betaling ikke registreret: ' + e.message; audit(db, user.id, 'invoice.error', link.id, { error: e.message }); }
-  return link;
+  if (!vs.length) return null;
+  const known = vs.every((v) => Number(v.completion.cashAmount) > 0);
+  return { amount: known ? D.round2(vs.reduce((s, v) => s + Number(v.completion.cashAmount), 0)) : vs.length === link.visitIds.length ? D.invoiceGross(link) : null, date: vs.map((v) => v.completion.at.slice(0, 10)).sort().pop() };
+}
+/** Bogførte fakturaer med kontant modtaget, som endnu ikke er registreret (forsvinder også, når e-conomic melder fakturaen betalt). */
+export const cashToRegister = (db) => db.invoiceLinks.filter((l) => !l.archived && l.status === 'bogført' && l.payment !== 'betalt' && !l.paymentRegistered && cashOf(db, l));
+export function markCashRegistered(db, user, linkId) {
+  require_(user, 'invoice.book');
+  const l = db.invoiceLinks.find((x) => x.id === linkId); const c = l && cashOf(db, l); if (!c || l.paymentRegistered) return l;
+  l.paymentRegistered = { amount: c.amount, method: 'kontant', at: now(), manual: true }; audit(db, user.id, 'invoice.cashRegistered', l.id, { amount: c.amount }); return l;
+}
+
+/** "Krediteret i e-conomic" (#111 fare 12): Jim har selv lavet kreditnotaen. release → besøgene kan faktureres igen, men kun i hånden. */
+export function markCredited(db, user, linkId, { release = false } = {}) {
+  require_(user, 'invoice.book');
+  const l = db.invoiceLinks.find((x) => x.id === linkId);
+  if (l?.status !== 'bogført' && !(l?.status === 'krediteret' && !l.released)) throw new Error('Kun bogførte fakturaer kan markeres som krediteret');
+  Object.assign(l, { status: 'krediteret', creditedAt: l.creditedAt || now(), released: !!release, error: null });
+  audit(db, user.id, 'invoice.credited', l.id, { invoiceNumber: l.invoiceNumber, release: !!release }); return l;
+}
+/** Fortryd en forkert markering – ikke når besøgene allerede er på en anden faktura. */
+export function undoCredited(db, user, linkId) {
+  require_(user, 'invoice.book');
+  const l = db.invoiceLinks.find((x) => x.id === linkId); if (l?.status !== 'krediteret') throw new Error('Fakturaen er ikke markeret som krediteret');
+  if (l.visitIds.some((id) => db.invoiceLinks.some((x) => x !== l && !x.archived && x.status !== 'erstattet' && !D.isReleased(x) && x.visitIds.includes(id)))) throw new Error('Besøgene er allerede på en ny faktura');
+  l.status = 'bogført'; delete l.released; delete l.creditedAt; audit(db, user.id, 'invoice.creditUndone', l.id, {}); return l;
+}
+
+/** "Kun kladder" (standard): appen opretter kladder, og Jim bogfører i e-conomic. Bogføring fra appen kræver et udtrykkeligt valg (autoBook). */
+export const draftsOnly = (db, economic) => !!economic?.real && db.settings.economic?.autoBook !== true;
+
+/** Opdager via referencen, om kladder er bogført (eller slettet) i e-conomic. En forsvundet kladde ændres ikke af sig selv – Jim afgør det. */
+export async function refreshDrafts(db, user, economic) {
+  if (!economic.findBooked || !economic.findDraft) return;
+  return serial(db, async () => {
+    for (const l of db.invoiceLinks.filter((x) => x.status === 'kladde' && !x.archived && !x.booking)) {
+      try {
+        if (await lookupExisting(db, user, l, economic, { strict: true })) { delete l.missing; continue; }
+        if (l.status === 'kladde' && !l.booking) Object.assign(l, { missing: true, error: `Kladde ${l.draftNumber ?? ''} findes ikke længere i e-conomic, og ingen bogført faktura har referencen SV-${l.id}` });
+      } catch (e) { if (l.status === 'kladde') l.error = e.message; }
+    }
+  });
+}
+/** Kladden er slettet i e-conomic: kontrollér igen, og læg derefter besøgene tilbage i køen (kun fakturering i hånden). */
+export async function releaseDraft(db, user, linkId, economic) {
+  require_(user, 'invoice.approve');
+  return serial(db, async () => {
+    const l = db.invoiceLinks.find((x) => x.id === linkId);
+    if (l?.status !== 'kladde') throw new Error('Kun kladder kan frigives');
+    if (!economic.findBooked || !economic.findDraft) throw new Error('Kladden kan ikke slås op');
+    if (await lookupExisting(db, user, l, economic, { strict: true })) { delete l.missing; throw new Error(l.status === 'bogført' ? `Kladden er bogført som faktura ${l.invoiceNumber}` : 'Kladden findes stadig i e-conomic'); }
+    Object.assign(l, { status: 'annulleret', released: true, error: null }); delete l.missing;
+    audit(db, user.id, 'invoice.draftReleased', l.id, { draftNumber: l.draftNumber }); return l;
+  });
 }
 
 export async function retryInvoice(db, user, linkId, economic) {
@@ -293,6 +405,7 @@ export async function bookInvoice(db, user, linkId, economic) {
   require_(user, 'invoice.book');
   const link = db.invoiceLinks.find((l) => l.id === linkId);
   if (link.status !== 'kladde') throw new Error('Kun kladder kan bogføres');
+  if (draftsOnly(db, economic)) throw new Error('"Kun kladder" er slået til – bogfør kladden i e-conomic');
   if (link.booking) return link; // lås mod dobbeltklik
   link.booking = true;
   try {
@@ -306,17 +419,16 @@ export async function bookInvoice(db, user, linkId, economic) {
     audit(db, user.id, 'invoice.booked', link.id, { invoiceNumber, sendBy });
   } catch (e) { link.error = e.message; audit(db, user.id, 'invoice.error', link.id, { error: e.message }); }
   finally { delete link.booking; }
-  if (link.status === 'bogført') await registerOnSitePayment(db, user, link, economic);
   return link;
 }
 
 export async function syncPayments(db, economic, user) {
+  if (user) await refreshDrafts(db, user, economic); // kladder, som Jim har bogført i e-conomic
   const open = db.invoiceLinks.filter((x) => !x.archived && x.status === 'bogført' && x.payment !== 'betalt');
-  if (user) for (const l of open) if (!l.paymentRegistered) await registerOnSitePayment(db, user, l, economic);
   if (economic.getStatuses && open.length) {
     for (let i = 0; i < open.length; i += 100) { const part = open.slice(i, i + 100); const st = await economic.getStatuses(part.map((l) => l.invoiceNumber));
       for (const l of part) { const s = st[l.invoiceNumber]; if (!s || s.error) { l.error = s?.error || 'Ukendt faktura'; continue; }
-        Object.assign(l, { remainder: s.remainder, gross: s.gross, dueDate: s.dueDate || l.dueDate, payment: s.remainder <= 0 ? 'betalt' : s.remainder < s.gross ? 'delvis' : 'åben' }); } }
+        Object.assign(l, { error: null, remainder: s.remainder, gross: s.gross, dueDate: s.dueDate || l.dueDate, payment: s.remainder <= 0 ? 'betalt' : s.remainder < s.gross ? 'delvis' : 'åben' }); } }
     return;
   }
   for (const l of open) {
@@ -1103,9 +1215,9 @@ export function switchEconomicAgreement(db, user, agreementNumber) {
   const cfg = (db.settings.economic ||= {}); const old = cfg.agreementNumber || 'prøveregnskab';
   let links = 0, custs = 0;
   for (const l of db.invoiceLinks) if (!l.archived) { l.archived = true; l.archivedFrom = old; links++; }
-  for (const c of db.customers) if (c.economicNumber || c.economicSynced) { delete c.economicNumber; delete c.economicSynced; custs++; }
+  for (const c of db.customers) if (c.economicNumber || c.economicSynced) { delete c.economicNumber; delete c.economicSynced; delete c.economicDirty; custs++; }
   for (const k of ['layout', 'paymentTerms', 'vatZone', 'customerGroup', 'product', 'journal', 'cashAccount', 'autoFrom', 'invoiceFrom', 'termByDays']) cfg[k] = null;
-  cfg.enabled = false; cfg.agreementNumber = String(agreementNumber); cfg.setInvoiceFrom = true;
+  cfg.enabled = false; cfg.autoBook = false; cfg.agreementNumber = String(agreementNumber); cfg.setInvoiceFrom = true;
   audit(db, user.id, 'economic.switchAgreement', String(agreementNumber), { from: old, links, customers: custs });
   return { links, customers: custs };
 }

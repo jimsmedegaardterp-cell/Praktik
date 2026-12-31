@@ -66,24 +66,25 @@ Appen taler med e-conomic gennem en lille serverfunktion i Supabase (`supabase/f
    - `ECONOMIC_GRANT` = AgreementGrantToken
 
 ### 4. I appen
-**Admin → e-conomic**: vælg kundegruppe, betalingsbetingelse, momszone (Domestic/Indland), layout og den vare, fakturalinjerne skal bogføres på (opret evt. varen "Vinduespolering" i e-conomic med 25 % moms). Til betaling på stedet: kassekladde og konti for kontant og MobilePay. Slå **"Brug e-conomic til fakturering"** til.
+**Admin → e-conomic**: vælg kundegruppe, betalingsbetingelse, momszone (Domestic/Indland), layout og den vare, fakturalinjerne skal bogføres på (opret evt. varen "Vinduespolering" i e-conomic med 25 % moms). Bogføring: standard er **kun kladder**, som du selv bogfører i e-conomic (slet ikke "Øvrig ref." på kladden – appen finder fakturaen via den). Slå **"Brug e-conomic til fakturering"** til.
 
 I e-conomic skal firmaets e-mail være udfyldt (Indstillinger → Firma), ellers kan fakturaer ikke sendes pr. mail.
 
 ### Automatik i hverdagen
-- Færdigmeldte besøg faktureres **automatisk** efter 5 minutter (bogføres og sendes pr. mail). Kunder med "samlet pr. måned" faktureres den 1. i næste måned. Kører, mens appen er åben hos en admin (senere evt. på serveren).
+- Færdigmeldte besøg bliver **automatisk** til kladder efter 5 minutter (bogføres og sendes kun af appen, hvis det er slået til under Admin → e-conomic). Kunder med "samlet pr. måned" faktureres den 1. i næste måned. Kører, mens appen er åben hos en admin (senere evt. på serveren).
 - Kun besøg færdigmeldt **efter** automatikken blev slået til faktureres automatisk.
 - Forfaldne fakturaer vises på forsiden. Betalingsstatus hentes hver 3. time.
 - **Betalingslink** i e-conomic (MobilePay/kort-knap i fakturamailen, via Pensopay – kræver godkendelse/KYC): betalinger registreres automatisk i e-conomic. Slås til i e-conomic, ikke i appen. Priser SKAL VERIFICERES.
 - **Bankintegration/bankafstemning** i e-conomic afstemmer bankindbetalinger. Opsættes i e-conomic.
-- Kontant betalt på stedet lægges af appen i kassekladden.
+- Kontant betalt på stedet registrerer du selv i e-conomic ud fra listen under Fakturering.
+- Findes en kundes nummer eller navn allerede i e-conomic, vælger du kunden under Fakturering. Eksisterende kundekort ændres kun, når du beder om det på kundekortet.
 
 ### Når det skal i drift (skift fra prøveregnskab til det rigtige)
 1. **I det rigtige e-conomic:** Indstillinger → Firma: firmaets e-mail udfyldt. Opret varen "Vinduespolering" (25 % moms) hvis den ikke findes. Tjek betalingsbetingelsen (fx Netto 8 dage) og fakturalayoutet (logo, bankoplysninger – evt. FI-kort/+71, SKAL VERIFICERES i e-conomic).
 2. **Ny nøgle:** Log ind på **udvikleraftalen** → Apps → din app → **Tokens** → kopiér **Installation URL**. Log ud, log ind på det **rigtige regnskab**, åbn Installation URL → godkend → kopiér den nye **AgreementGrantToken**.
 3. **Supabase → Edge Functions → Secrets:** ret `ECONOMIC_GRANT` til den nye token (`ECONOMIC_APP_SECRET` er den samme). Indsæt aldrig nøgler i chatten.
-4. **Appen → Admin → e-conomic → Prøv igen:** appen opdager det nye regnskab og spørger. Tryk **"Ja, skift til dette regnskab"**: gamle testfakturaer arkiveres, kundernes numre fra prøveregnskabet glemmes (kunderne oprettes i det nye regnskab med samme kundenummer, første gang de faktureres).
-5. Vælg opsætningen igen (kundegruppe, betalingsbetingelse, momszone, layout, vare, kassekladde + kassekonto) og slå **"Brug e-conomic til fakturering"** til. Tidspunktet bliver **skæringsdato**: kun besøg færdigmeldt derefter faktureres; ældre besøg (faktureret i SkvizBiz) vises ikke i faktureringskøen.
+4. **Appen → Admin → e-conomic → Prøv igen:** appen opdager det nye regnskab og spørger. Tryk **"Ja, skift til dette regnskab"**: gamle testfakturaer arkiveres, kundernes numre fra prøveregnskabet glemmes (kunderne kobles eller oprettes i det nye regnskab, første gang de faktureres).
+5. Vælg opsætningen igen (kundegruppe, betalingsbetingelse, momszone, layout, vare) og slå **"Brug e-conomic til fakturering"** til. Tidspunktet bliver **skæringsdato**: kun besøg færdigmeldt derefter faktureres; ældre besøg (faktureret i SkvizBiz) vises ikke i faktureringskøen.
 6. **Testfaktura til dig selv:** opret dig selv som kunde med din e-mail, book et besøg, færdigmeld det, og tjek fakturaen i e-conomic og i din mail. Lav en kreditnota i e-conomic bagefter.
 7. Stop fakturering i SkvizBiz fra samme dato.
 

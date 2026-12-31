@@ -214,8 +214,15 @@ export function findDoubleBookings(visits) {
 
 /* ---------------- Faktureringskø ---------------- */
 /** Besøg der er udført, men endnu ikke (succesfuldt) knyttet til en faktura. */
-/** Binder linket sine besøg? Fejlede og erstattede links gør ikke (#111). */
-export const linkHoldsVisits = (l) => l.status !== 'fejl' && l.status !== 'erstattet';
+/** Binder linket sine besøg? Fejlede og erstattede links gør ikke (#111). Krediterede fakturaer og slettede kladder gør, indtil besøgene udtrykkeligt frigives. */
+export const linkHoldsVisits = (l) => l.status !== 'fejl' && l.status !== 'erstattet' && !isReleased(l);
+export const isReleased = (l) => (l.status === 'krediteret' || l.status === 'annulleret') && !!l.released;
+/** Besøg, der er frigivet fra en krediteret faktura eller en slettet kladde: faktureres kun i hånden, aldrig automatisk. */
+export const releasedVisits = (invoiceLinks) => new Set(invoiceLinks.filter(isReleased).flatMap((l) => l.visitIds));
+export const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+/** Beløb inkl. moms: altid e-conomics eget tal, når det kendes; ellers et skøn (kun øve-udgave og gamle links). */
+export const invoiceGross = (l) => l.gross ?? round2((l.total || 0) * 1.25);
+export const invoiceRemainder = (l) => l.remainder ?? invoiceGross(l);
 export function invoiceQueue(visits, invoiceLinks) {
   const linked = new Set(invoiceLinks.filter(linkHoldsVisits).flatMap((l) => l.visitIds));
   return visits.filter((v) => isBillable(v) && !linked.has(v.id));

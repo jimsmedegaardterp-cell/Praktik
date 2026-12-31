@@ -6,19 +6,20 @@ import * as D from '../js/domain.js';
 import { seedDb } from '../js/seed.js';
 
 const admin = { id: 'u1', role: 'admin', employeeId: 'e1' };
-const cfg = { layout: 21, paymentTerms: 1, vatZone: 1, customerGroup: 1, product: '1', journal: 1, cashAccount: 5800, mobilepayAccount: 5820, enabled: true };
+const cfg = { layout: 21, paymentTerms: 1, vatZone: 1, customerGroup: 1, product: '1', journal: 1, cashAccount: 5800, mobilepayAccount: 5820, enabled: true, autoBook: true };
 function fakeServer() {
   const st = { calls: [], customers: {}, drafts: {}, booked: {}, seq: { d: 1, i: 100 }, payments: [], loseBookReply: false };
   const call = async (op, p) => {
     st.calls.push([op, p]);
     switch (op) {
-      case 'upsertCustomer': { const n = p.number || (Number(p.customer.customerNo) || 5000 + Object.keys(st.customers).length); st.customers[n] = p.customer; return { customerNumber: n }; }
+      case 'findCustomer': { const e = Object.entries(st.customers); const pick = (x) => x && { customerNumber: +x[0], name: x[1].name, email: x[1].email }; return { byNumber: pick(e.find(([n]) => +n === p.number)) || null, sameName: e.filter(([n, c]) => +n !== p.number && c.name === p.name).map(pick) }; }
+      case 'createCustomer': { const n = p.number || 5000 + Object.keys(st.customers).length; st.customers[n] = p.customer; return { customerNumber: n }; }
       case 'createDraft': { const d = st.seq.d++; const net = p.lines.reduce((s, l) => s + l.unitNetPrice * l.quantity, 0); st.drafts[d] = { ...p, net }; return { draftNumber: d, net, gross: net * 1.25 }; }
       case 'book': { const d = st.drafts[p.draftNumber]; if (!d) return { alreadyBooked: true }; const n = st.seq.i++; st.booked[n] = { ...d, sendBy: p.sendBy, gross: d.net * 1.25, remainder: d.net * 1.25 }; delete st.drafts[p.draftNumber];
         if (st.loseBookReply) { st.loseBookReply = false; throw new Error('timeout'); } return { invoiceNumber: n, gross: d.net * 1.25 }; }
       case 'findBooked': { const e = Object.entries(st.booked).find(([, b]) => b.reference === p.reference); return e ? { invoiceNumber: +e[0], gross: e[1].gross } : null; }
       case 'findDraft': { const e = Object.entries(st.drafts).find(([, d]) => d.reference === p.reference); return e ? { draftNumber: +e[0], gross: e[1].net * 1.25 } : null; }
-      case 'payment': st.payments.push(p); { const b = st.booked[p.invoiceNumber]; b.remainder -= p.amount; } return { voucher: st.payments.length };
+      case 'payment': st.payments.push(p); return { voucher: st.payments.length };
       case 'status': return Object.fromEntries(p.numbers.map((n) => [n, { gross: st.booked[n].gross, remainder: st.booked[n].remainder }]));
     }
   };
@@ -63,10 +64,13 @@ test('MobilePay på stedet registreres IKKE af appen (e-conomic afstemmer bank/B
   assert.equal(l.status, 'bogført'); assert.equal(st.payments.length, 0);
 });
 
-test('kontant går på kassekontoen', async () => {
+test('kontant bogføres ikke af appen, men står på listen til manuel registrering, til den er registreret eller betalt', async () => {
   const db = seedDb('2026-11-02'); db.settings.economic = cfg; const { st, api } = fakeServer();
-  await S.approveAndBook(db, admin, doneVisits(db, 1, { cashAmount: 200, payMethod: 'kontant' }), api);
-  assert.equal(st.payments[0].account, 5800);
+  const [l] = await S.approveAndBook(db, admin, doneVisits(db, 1, { cashAmount: 200, payMethod: 'kontant' }), api); await S.syncPayments(db, api, admin);
+  assert.equal(st.payments.length, 0); assert.equal(st.booked[l.invoiceNumber].remainder, st.booked[l.invoiceNumber].gross, 'intet registreret i e-conomic');
+  assert.deepEqual(S.cashToRegister(db).map((x) => x.id), [l.id]); assert.equal(S.cashOf(db, l).amount, 200);
+  l.payment = 'betalt'; assert.equal(S.cashToRegister(db).length, 0); l.payment = 'åben';
+  S.markCashRegistered(db, admin, l.id); assert.equal(S.cashToRegister(db).length, 0); assert.equal(l.paymentRegistered.amount, 200);
 });
 
 test('svaret på bogføring går tabt → genoptages uden dobbelt faktura (findes via reference)', async () => {
@@ -166,13 +170,13 @@ test('skift til det rigtige regnskab: gamle fakturaer arkiveres, kundenumre glem
 
 test('betalingsbetingelse pr. kunde: kundens antal dage → valgt betingelse i e-conomic, ellers standard', async () => {
   const db = seedDb('2026-11-07'); const { st } = fakeServer();
-  const api = new EconomicApi(async (op, p) => { st.calls.push([op, p]); if (op === 'upsertCustomer') return { customerNumber: 7000 + st.calls.length }; if (op === 'createDraft') return { draftNumber: st.calls.length, net: 1, gross: 1.25 }; if (op === 'book') return { invoiceNumber: 900 + st.calls.length, gross: 1.25 }; if (op === 'findBooked') return null; return {}; }, { ...cfg, paymentTerms: 1, termByDays: { 30: 3 } });
+  const api = new EconomicApi(async (op, p) => { st.calls.push([op, p]); if (op === 'findCustomer') return { byNumber: null, sameName: [] }; if (op === 'createCustomer') return { customerNumber: 7000 + st.calls.length }; if (op === 'createDraft') return { draftNumber: st.calls.length, net: 1, gross: 1.25 }; if (op === 'book') return { invoiceNumber: 900 + st.calls.length, gross: 1.25 }; if (op === 'findBooked') return null; return {}; }, { ...cfg, paymentTerms: 1, termByDays: { 30: 3 } });
   const seen = new Set(); const pickV = db.visits.filter((v) => v.status === 'planlagt' && !seen.has(v.customerId) && seen.add(v.customerId)).slice(0, 2);
   for (const v of pickV) S.registerVisit(db, admin, v.id, { result: 'udfoert', opId: 'o' + v.id }); const ids = pickV.map((v) => v.id); const vs = pickV;
   db.customers.find((c) => c.id === vs[0].customerId).paymentDays = 30; db.customers.find((c) => c.id === vs[1].customerId).paymentDays = 8;
   await S.approveAndBook(db, admin, ids, api, { perCustomer: false });
   const drafts = st.calls.filter(([op]) => op === 'createDraft').map(([, p]) => p.settings.paymentTerms).sort();
-  const custs = st.calls.filter(([op]) => op === 'upsertCustomer').map(([, p]) => p.settings.paymentTerms).sort();
+  const custs = st.calls.filter(([op]) => op === 'createCustomer').map(([, p]) => p.settings.paymentTerms).sort();
   assert.deepEqual(drafts, [1, 3]); assert.deepEqual(custs, [1, 3]);
 });
 

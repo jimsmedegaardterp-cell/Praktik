@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-31 #139';
+export const VERSION = '2026-12-31 #140';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -30,6 +30,9 @@ const liveLinks = () => db.invoiceLinks.filter((l) => !l.archived);
 /** Faktureringskø – uden besøg fra før skæringsdatoen (dem fakturerede SkvizBiz). */
 const invQueue = () => { const from = ecoReal() ? db.settings.economic?.invoiceFrom : null; return D.invoiceQueue(db.visits, db.invoiceLinks).filter((v) => !from || v.completion.at >= from); };
 const ecoReal = () => !!(db.settings.economic?.enabled && cloud?.economic && member?.role === 'admin');
+/** Forfaldne fakturaer – ikke dem, hvor kunden har betalt kontant, og Jim blot mangler at registrere det. */
+const overdueLinks = () => { const t = todayIso(); const cash = new Set(S.cashToRegister(db).map((l) => l.id)); return liveLinks().filter((l) => l.status === 'bogført' && l.payment !== 'betalt' && l.dueDate && l.dueDate < t && !cash.has(l.id)); };
+const onlyDrafts = () => S.draftsOnly(db, ecoApi());
 const ecoApi = () => (ecoReal() ? new EconomicApi((op, p) => cloud.economic(op, p), db.settings.economic) : eco);
 function setDb(nd) { db = nd; db.customerNotes ||= []; db.mock ||= { economic: {}, sms: {} }; eco = new MockEconomic(db.mock.economic); sms = new MockSms(db.mock.sms); }
 /* ---------- Fælles database (login + synkronisering) ---------- */
@@ -93,7 +96,9 @@ const isAdmin = () => ui.user.role === 'admin';
 const STATUS = { planlagt: ['Planlagt', ''], ...Object.fromEntries(Object.entries(D.RESULTS).map(([k, v]) => [k, [v, ['udfoert', 'delvis'].includes(k) ? 'ok' : k === 'udsat' ? 'warn' : 'bad']])) };
 const pill = (st) => `<span class="pill ${STATUS[st]?.[1] ?? ''}">${esc(STATUS[st]?.[0] ?? st)}</span>`;
 const PAY = { bank: 'Bankoverførsel', mobilepay: 'MobilePay', betalingsservice: 'Betalingsservice', kontant: 'Kontant' };
-const INV = { afventer: 'warn', kladde: '', bogført: 'ok', fejl: 'bad', erstattet: 'mute' };
+const INV = { afventer: 'warn', kladde: '', bogført: 'ok', fejl: 'bad', kobling: 'bad', krediteret: 'mute', annulleret: 'mute', erstattet: 'mute' };
+const INVT = { kobling: 'kobling kræves', annulleret: 'kladde slettet' };
+const DONE_INV = ['bogført', 'krediteret', 'annulleret', 'erstattet'];
 
 function toast(msg) { const t = document.getElementById('toast'); t.textContent = msg; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), msg.includes('⚠️') ? 9000 : 3200); }
 const $view = document.getElementById('view');
@@ -155,7 +160,7 @@ function overblik() {
     <div class="card"><div class="mute">Denne uge (uge ${D.isoWeek(t)})</div><div class="kpi">${week.length}</div><div class="small mute">${kr(week.reduce((s, v) => s + (v.status === 'aflyst' ? 0 : v.price), 0))} ekskl. moms</div></div>
     <div class="card" data-tab="faktura" style="cursor:pointer"><div class="mute">Klar til fakturering</div><div class="kpi">${q.length}</div><div class="small mute">${kr(q.reduce((s, v) => s + v.price, 0))}</div></div>
     <div class="card" data-tab="sms" style="cursor:pointer"><div class="mute">Ulæste SMS</div><div class="kpi">${unread.length}</div><div class="small mute">${db.smsMessages.filter((m) => m.dir === 'ind' && !m.customerId).length} fra ukendte numre</div></div>
-    <div class="card"><div class="mute">Åbne fakturaer</div><div class="kpi">${open.length}</div><div class="small mute">${kr(open.reduce((s, l) => s + (l.remainder ?? l.total * 1.25), 0))} inkl. moms</div></div>
+    <div class="card"><div class="mute">Åbne fakturaer</div><div class="kpi">${open.length}</div><div class="small mute">${kr(open.reduce((s, l) => s + D.invoiceRemainder(l), 0))} inkl. moms</div></div>
   </div>
   ${errs ? `<div class="warnbox">⚠️ ${errs} integrationsfejl – se Fakturering/Beskeder.</div>` : ''}
   ${dbl.length ? `<div class="warnbox">⚠️ ${dbl.length} mulige dobbeltbookinger (samme adresse samme dag – samme opgave to gange eller to forskellige ruter). <button data-act="showDbl">Vis</button></div>` : ''}
@@ -242,7 +247,7 @@ function kundekort(c) {
     <div class="card"><h2>${esc(c.name)} ${c.customerNo || c.skvizbizId ? `<span class="small mute">#${esc(c.customerNo || c.skvizbizId)}</span>` : ''}</h2>
       <div>📞 <a href="tel:${esc(D.normalizePhone(c.phone) || '')}">${esc(c.phone)}</a></div>
       ${c.email ? `<div>✉️ ${esc(c.email)}</div>` : ''}
-      <div class="small mute">${esc(PAY[c.paymentMethod] ?? 'Bankoverførsel')} · ${esc(c.paymentTerms)} · ${c.vatLiable ? 'Momspligtig' : 'Momsfri'} · e-conomic kundenr.: ${c.economicNumber ?? '<i>ikke oprettet</i>'}</div>
+      <div class="small mute">${esc(PAY[c.paymentMethod] ?? 'Bankoverførsel')} · ${esc(c.paymentTerms)} · ${c.vatLiable ? 'Momspligtig' : 'Momsfri'} · e-conomic kundenr.: ${c.economicNumber ?? '<i>ikke oprettet</i>'}${ecoReal() ? ` <button class="small" data-act="ecoLink" data-id="${c.id}">${c.economicSynced ? 'Ret kobling' : 'Kobl'}</button>${c.economicSynced ? ` <button class="small ${c.economicDirty ? 'pri' : ''}" data-act="ecoPush" data-id="${c.id}">${c.economicDirty ? 'Send ændringer til e-conomic' : 'Sammenlign med e-conomic'}</button>` : ''}` : ''}</div>
       <div class="small mute">${esc(c.group || 'Privat kunder')} · ${esc(INVTYPE[c.invoiceType || 'email'])} · ${c.invoiceInterval === 'maaned' ? 'samlet pr. måned' : 'faktura ved hvert besøg'}${c.cvr ? ' · CVR ' + esc(c.cvr) : ''}</div>
       <div class="row small" style="margin-top:4px">${c.callBefore ? '<span class="pill warn">📞 Ring før besøg</span>' : ''}${c.smsBefore ? '<span class="pill">SMS før besøg</span>' : ''}${c.smsAfter ? '<span class="pill">SMS efter besøg</span>' : ''}</div>
       ${S.billingText(c.billing) && !c.billTo ? `<div class="small" style="margin-top:4px">🧾 Faktura sendes til: ${c.billing.name ? esc(c.billing.name) + ', ' : ''}${esc(S.billingText(c.billing))}</div>` : ''}
@@ -269,7 +274,7 @@ function kundekort(c) {
     <div class="card"><h2>Besøg</h2><div style="max-height:380px;overflow:auto"><table><tr><th>Dato</th><th>Ydelse</th><th>Pris</th><th>Status</th></tr>
       ${vs.map((v) => `<tr style="${v.plannedDate === t ? 'font-weight:600' : ''}"><td>${fmt(v.plannedDate)} ${v.plannedDate.slice(0, 4)}${v.plannedDate !== v.rhythmDate ? ' <span class="small mute" title="Grundrytme">(' + fmt(v.rhythmDate) + ')</span>' : ''}</td><td class="small">${esc(v.service)}<br><span class="mute">${esc(addr(v.addressId)?.street)}</span>${v.completion?.note ? `<br>💬 ${esc(v.completion.note)}` : ''}</td><td>${kr(v.price)}</td><td>${pill(v.status)} ${v.status === 'planlagt' || v.status === 'udsat' ? `<button class="small" data-act="visit" data-id="${v.id}">…</button>` : ''}</td></tr>`).join('')}
     </table></div>
-    ${invs.length ? `<h3>Fakturaer</h3>${invs.map((l) => `<div class="small">${l.invoiceNumber ? 'Faktura ' + l.invoiceNumber : 'Kladde ' + (l.draftNumber ?? '–')} · ${kr(l.total)} · <span class="pill ${INV[l.status]}">${l.status}</span> ${l.payment ? `<span class="pill ${l.payment === 'betalt' ? 'ok' : 'warn'}">${l.payment}</span>` : ''}</div>`).join('')}` : ''}</div>
+    ${invs.length ? `<h3>Fakturaer</h3>${invs.map((l) => `<div class="small">${l.invoiceNumber ? 'Faktura ' + l.invoiceNumber : 'Kladde ' + (l.draftNumber ?? '–')} · ${l.gross ? `${kr(l.gross)} inkl. moms` : `${kr(l.total)} ekskl. moms`} · <span class="pill ${INV[l.status]}">${INVT[l.status] || l.status}</span> ${l.payment && l.status === 'bogført' ? `<span class="pill ${l.payment === 'betalt' ? 'ok' : 'warn'}">${l.payment}</span>` : ''}</div>`).join('')}` : ''}</div>
   </div>`;
   $view.querySelectorAll('[data-photo]').forEach((inp) => (inp.onchange = async () => { const a = addr(inp.dataset.photo); a.photos ||= [];
     for (const f of inp.files) { try { a.photos.push({ id: S.uid('ph'), src: await shrinkImage(f), at: new Date().toISOString() }); } catch (err) { toast('Kunne ikke læse billedet'); } }
@@ -317,6 +322,7 @@ function customerForm(c, preset = null) {
     if (!D.normalizePhone(f.phone)) return 'Ugyldigt mobilnummer';
     const dup = db.customers.find((x) => x !== c && !x.deleted && D.normalizePhone(x.phone) === D.normalizePhone(f.phone));
     if (dup && !confirm(`${dup.name} har samme nummer. Gem alligevel?`)) return false;
+    const contact = () => JSON.stringify([c.name, c.phone, c.landline, c.email, c.cvr, S.billingText(c.billing)]); const before = contact();
     Object.assign(c, { customerNo: f.customerNo.trim(), group: f.group, name: f.name.trim(), phone: f.phone.trim(), landline: f.landline.trim(), email: f.email.trim(), cvr: f.cvr.trim(), contact: f.contact.trim(),
       invoiceType: f.invoiceType, invoiceInterval: f.invoiceInterval, paymentDays: Math.max(0, +f.paymentDays || 0), paymentTerms: `Netto ${Math.max(0, +f.paymentDays || 0)} dage`, paymentMethod: f.paymentMethod, vatLiable: !!f.vatLiable,
       callBefore: f.callBefore === '1', smsBefore: f.smsBefore === '1', smsAfter: f.smsAfter === '1', marketingConsent: !!f.marketingConsent, rememberNext: f.rememberNext.trim(), notes: f.notes });
@@ -324,7 +330,7 @@ function customerForm(c, preset = null) {
       if (!m) return 'Skriv fakturaadressen med postnr. og by (fx Vej 1, 9800 Hjørring) – eller vælg den fra listen';
       c.billing = { ...(f.billName.trim() ? { name: f.billName.trim() } : {}), address: m[1].trim(), zipCity: `${m[2]} ${m[3].trim()}` }; }
     else c.billing = null;
-    c.economicSynced = false; // kundekortet i e-conomic opdateres ved næste faktura (navn, e-mail, betalingsbetingelse …)
+    if (c.economicSynced && contact() !== before) c.economicDirty = true; // sendes kun til e-conomic, når Jim vælger det på kundekortet (#111 fare 11)
     if (isNew) {
       c.id = S.uid('c'); db.customers.push(c);
       const same = preset && f.street.trim() === preset.street;
@@ -492,9 +498,9 @@ function alertsStrip() {
     if (db.settings.realData && (age == null || age >= 7)) out.push(`<span class="alert">💾 ${age == null ? 'Der er ikke taget backup endnu' : `Sidste backup er ${age} dage gammel`} <button data-act="backup">Download backup</button></span>`);
     // driftspåmindelser (se docs/DRIFT.md)
     for (const d of DRIFT) if (t >= d.from && !db.settings.driftDone?.[d.id]) out.push(`<span class="alert">🔔 ${d.text} <button data-act="driftOk" data-id="${d.id}">Klaret</button></span>`);
-    const od = liveLinks().filter((l) => l.status === 'bogført' && l.payment !== 'betalt' && l.dueDate && l.dueDate < t);
-    if (od.length) out.push(`<span class="alert">💸 ${od.length} faktura${od.length > 1 ? 'er' : ''} ikke betalt til tiden (${kr(Math.round(od.reduce((s2, l) => s2 + (l.remainder ?? l.gross ?? 0), 0)))}) <button data-tab="faktura">Vis</button></span>`);
-    const bad = liveLinks().filter((l) => l.status === 'fejl' || (l.status === 'kladde' && (l.attempts || 0) >= 3));
+    const od = overdueLinks();
+    if (od.length) out.push(`<span class="alert">💸 ${od.length} faktura${od.length > 1 ? 'er' : ''} ikke betalt til tiden (${kr(Math.round(od.reduce((s2, l) => s2 + D.invoiceRemainder(l), 0)))}) <button data-tab="faktura">Vis</button></span>`);
+    const bad = liveLinks().filter((l) => l.status === 'fejl' || l.status === 'kobling' || l.missing || (l.status === 'kladde' && (l.attempts || 0) >= 3));
     if (bad.length) out.push(`<span class="alert">⚠️ ${bad.length} faktura${bad.length > 1 ? 'er' : ''} kunne ikke laves i e-conomic <button data-tab="faktura">Vis</button></span>`);
   }
   const chk = dataCheck().slice(0, 2).reduce((s2, [, it]) => s2 + it.length, 0);
@@ -596,9 +602,9 @@ function kalender() {
       <dl><dt>Antal besøg</dt><dd>${e.n}</dd><dt>Planlagt omsætning</dt><dd>${kr(Math.round(e.sum))}</dd><dt>Inkl. moms</dt><dd>${kr(Math.round(e.sum * 1.25))}</dd>
       <dt>Tidsforbrug</dt><dd>${D.hm(e.min)} t</dd><dt>Forventet kørsel</dt><dd>${e.google ? '' : '≈ '}${D.hm(e.drive)} t (${e.km} km)</dd><dt>Provision</dt><dd>${kr(Math.round(e.prov))}</dd>
       <dt title="Omsætning delt med arbejde + kørsel">Oms. pr. time</dt><dd>${kr(Math.round(e.perHour))}</dd><dt title="${WAGE_TIP}">Beregnet timeløn</dt><dd>${kr(Math.round(e.wage))}</dd></dl>
-      <h3>Fakturering</h3><dl>${ecoReal() ? (() => { const od = open.filter((l) => l.dueDate && l.dueDate < t); return `<dt><a href="#" data-tab="faktura">Ikke betalt til tiden</a></dt><dd${od.length ? ' style="color:var(--bad)"' : ''}>${od.length} · ${kr(Math.round(od.reduce((s2, l) => s2 + (l.remainder ?? l.gross ?? 0), 0)))}</dd>`; })()
+      <h3>Fakturering</h3><dl>${ecoReal() ? (() => { const od = overdueLinks(); return `<dt><a href="#" data-tab="faktura">Ikke betalt til tiden</a></dt><dd${od.length ? ' style="color:var(--bad)"' : ''}>${od.length} · ${kr(Math.round(od.reduce((s2, l) => s2 + D.invoiceRemainder(l), 0)))}</dd>`; })()
         : `<dt><a href="#" data-tab="faktura">Klar til fakturering</a></dt><dd>${q.length} · ${kr(Math.round(q.reduce((s2, v) => s2 + D.visitTotal(v), 0)))}</dd>`}
-      <dt>Åbne fakturaer</dt><dd>${open.length} · ${kr(Math.round(open.reduce((s2, l) => s2 + (l.remainder ?? l.total * 1.25), 0)))}</dd></dl>
+      <dt>Åbne fakturaer</dt><dd>${open.length} · ${kr(Math.round(open.reduce((s2, l) => s2 + D.invoiceRemainder(l), 0)))}</dd></dl>
       <p class="small mute">${e.google ? 'Kørsel fra Google Maps: hver dag som én tur fra og til startadressen; en rute får sin andel efter arbejdstid.' : db.settings.googleKey ? 'Kørsel: Google hvor dagene er beregnet, ellers skøn (≈). En rute får sin andel af dagens tur efter arbejdstid.' : 'Kørsel ≈ luftlinje × 1,3 ved 50 km/t (Google-nøgle mangler). En rute får sin andel af dagens tur efter arbejdstid.'} Træk et navn til en anden dag for at flytte.</p></aside>
   </div>`;
   document.getElementById('calRoute').onchange = (ev) => { ui.calRoute = ev.target.value; render(); };
@@ -1741,10 +1747,10 @@ function runCsv(r) {
 }
 /** Penge ind: faktureret, betalt, udestående og forfaldent (fra fakturaerne og betalingsstatus fra e-conomic). */
 function moneyCard(sel) {
-  const t = todayIso(); const ls = liveLinks().filter((l) => l.status === 'bogført'); const g = (l) => l.gross ?? l.total * 1.25; const rem = (l) => l.remainder ?? g(l);
-  const inM = ls.filter((l) => (l.createdAt || '').slice(0, 7) === sel); const open = ls.filter((l) => l.payment !== 'betalt'); const od = open.filter((l) => l.dueDate && l.dueDate < t);
-  const cash = ls.filter((l) => l.paymentRegistered && (l.paymentRegistered.at || l.createdAt || '').slice(0, 7) === sel);
-  const notSent = liveLinks().filter((l) => l.status !== 'bogført').length; const sum = (xs, f) => xs.reduce((s2, l) => s2 + f(l), 0);
+  const t = todayIso(); const ls = liveLinks().filter((l) => l.status === 'bogført'); const g = D.invoiceGross, rem = D.invoiceRemainder;
+  const inM = ls.filter((l) => (l.createdAt || '').slice(0, 7) === sel); const open = ls.filter((l) => l.payment !== 'betalt'); const od = overdueLinks();
+  const cash = ls.map((l) => S.cashOf(db, l)).filter((c) => c && c.date.slice(0, 7) === sel); const cashOpen = S.cashToRegister(db).length;
+  const notSent = liveLinks().filter((l) => !DONE_INV.includes(l.status)).length; const sum = (xs, f) => xs.reduce((s2, l) => s2 + f(l), 0);
   let synced = null; try { synced = Number(localStorage.getItem('vindue-paysync')) || null; } catch {}
   const box = (label, val, sub, bad) => `<div><div class="mute small">${label}</div><div class="kpi" style="font-size:22px${bad ? ';color:var(--bad)' : ''}">${val}</div><div class="small mute">${sub}</div></div>`;
   return `<div class="card"><div class="row"><h2 class="sp">💰 Penge ind</h2><button class="small" data-act="syncPay">Hent betalingsstatus</button></div>
@@ -1753,7 +1759,7 @@ function moneyCard(sel) {
       ${box(`Heraf betalt`, kr(Math.round(sum(inM.filter((l) => l.payment === 'betalt'), g))), `${inM.filter((l) => l.payment === 'betalt').length} af ${inM.length}`)}
       ${box('Udestående i alt', kr(Math.round(sum(open, rem))), `${open.length} ubetalte fakturaer`)}
       ${box('Forfaldent', kr(Math.round(sum(od, rem))), od.length ? `<a href="#" data-tab="faktura">${od.length} fakturaer – send påmindelse</a>` : 'ingen 👍', od.length > 0)}
-      ${box(`Kontant ${mLabel(sel)}`, kr(Math.round(sum(cash, (l) => l.paymentRegistered.amount || 0))), `${cash.length} betalinger i kassekladden`)}
+      ${box(`Kontant ${mLabel(sel)}`, kr(sum(cash, (c) => c.amount || 0)), cashOpen ? `<a href="#" data-tab="faktura">${cashOpen} mangler at blive registreret i e-conomic</a>` : `${cash.length} betalinger`)}
     </div>
     <p class="small mute">Beløb inkl. moms. Betalingsstatus kommer fra e-conomic${synced ? ` (sidst hentet ${fmtTs(synced)})` : ''} – hentes automatisk hver 3. time, mens appen er åben.${notSent ? ` <b>${notSent} fakturaer er ikke færdige i e-conomic</b> – se Fakturering.` : ''}${ecoReal() ? '' : ' <b>e-conomic er ikke forbundet – tallene er øve-tal.</b>'}</p></div>`;
 }
@@ -1800,19 +1806,19 @@ async function installApp() {
 /* ---------------- Fakturering ---------------- */
 /** Forfaldne fakturaer: vælg og send betalingspåmindelse som SMS fra egen telefon. */
 function overdueCard() {
-  const t = todayIso(); const od = liveLinks().filter((l) => l.status === 'bogført' && l.payment !== 'betalt' && l.dueDate && l.dueDate < t).sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+  const t = todayIso(); const od = overdueLinks().sort((a, b) => a.dueDate.localeCompare(b.dueDate));
   if (!od.length) return ''; ui.odSel ||= new Set();
   const last = (l) => (l.reminders || []).map((r) => r.at).sort().at(-1);
   return `<div class="card"><div class="row"><h2 class="sp">💸 Ikke betalt til tiden (${od.length})</h2><button class="small" data-act="odAll">Vælg alle</button><button class="pri" data-act="remindSel" ${ui.odSel.size ? '' : 'disabled'}>📱 Send påmindelse til valgte (${[...ui.odSel].filter((id) => od.some((l) => l.id === id)).length})</button></div>
     <table><tr><th></th><th>Kunde</th><th>Faktura</th><th>Forfald</th><th style="text-align:right">Mangler</th><th>Sidst påmindet</th></tr>
-    ${od.map((l) => `<tr><td><input type="checkbox" data-od="${l.id}" ${ui.odSel.has(l.id) ? 'checked' : ''}></td><td><a href="#" data-cust="${l.customerId}">${esc(cust(l.customerId)?.name)}</a></td><td>${esc(l.invoiceNumber || '')}</td><td>${fmt(l.dueDate)} <span class="small mute">(${D.diffDays(l.dueDate, t)} dage)</span></td><td style="text-align:right">${kr(Math.round(l.remainder ?? l.gross ?? l.total * 1.25))}</td><td class="small">${last(l) ? fmtTs(last(l)) + ` (${l.reminders.length})` : '–'}</td></tr>`).join('')}</table>
+    ${od.map((l) => `<tr><td><input type="checkbox" data-od="${l.id}" ${ui.odSel.has(l.id) ? 'checked' : ''}></td><td><a href="#" data-cust="${l.customerId}">${esc(cust(l.customerId)?.name)}</a></td><td>${esc(l.invoiceNumber || '')}</td><td>${fmt(l.dueDate)} <span class="small mute">(${D.diffDays(l.dueDate, t)} dage)</span></td><td style="text-align:right">${kr(D.invoiceRemainder(l))}</td><td class="small">${last(l) ? fmtTs(last(l)) + ` (${l.reminders.length})` : '–'}</td></tr>`).join('')}</table>
     <p class="small mute">Betalingsstatus hentes fra e-conomic (automatisk hver 3. time, mens appen er åben – eller "Hent betalingsstatus" nedenfor). Teksten rettes under Admin → SMS-skabeloner ("paamindelse").</p></div>`;
 }
 function remindDialog() {
   db.templates.paamindelse ||= DEFAULT_TEMPLATES.paamindelse;
   const ls = db.invoiceLinks.filter((l) => ui.odSel.has(l.id)); const by = new Map(); for (const l of ls) by.set(l.customerId, [...(by.get(l.customerId) || []), l]);
-  ui._remList = [...by.entries()].map(([cid, xs]) => { const c = cust(cid); const amt = xs.reduce((s2, l) => s2 + (l.remainder ?? l.gross ?? l.total * 1.25), 0);
-    return { c, ids: xs.map((l) => l.id), text: D.renderTemplate(db.templates.paamindelse, { navn: (c?.name || '').split(' ')[0], fakturanr: xs.map((l) => l.invoiceNumber).join(', ').replace(/, ([^,]*)$/, ' og $1'), beloeb: kr(Math.round(amt)), forfald: fmt(xs.map((l) => l.dueDate).sort()[0]) }) }; });
+  ui._remList = [...by.entries()].map(([cid, xs]) => { const c = cust(cid); const amt = xs.reduce((s2, l) => s2 + D.invoiceRemainder(l), 0);
+    return { c, ids: xs.map((l) => l.id), text: D.renderTemplate(db.templates.paamindelse, { navn: (c?.name || '').split(' ')[0], fakturanr: xs.map((l) => l.invoiceNumber).join(', ').replace(/, ([^,]*)$/, ' og $1'), beloeb: kr(D.round2(amt)), forfald: fmt(xs.map((l) => l.dueDate).sort()[0]) }) }; });
   openDlg(`<h2>Betalingspåmindelse (${ui._remList.length})</h2><p class="small mute">Tryk på hver kunde – telefonens SMS-app åbner med teksten. Påmindelsen noteres på fakturaen.</p>
     ${ui._remList.map((x, i) => { const tel = D.normalizePhone(x.c?.phone); return `<div class="row" style="border-bottom:1px solid var(--line);padding:6px 0"><div class="sp"><b>${esc(x.c?.name)}</b><div class="small mute">${esc(x.text)}</div></div>${tel ? `<a class="btn pri" data-remi="${i}" href="${smsLink(tel, x.text)}">📱 Send</a>` : '<span class="pill bad">intet mobilnr.</span>'}</div>`; }).join('')}`, null, 'Færdig');
 }
@@ -1824,17 +1830,56 @@ function autoRunnerHtml() {
       : `<b class="bad">ingen enhed – automatikken er sat på pause</b> <button class="small pri" data-act="autoHere">Kør automatikken på denne enhed</button>`)
     + (late ? ` <span class="pill bad">${late} besøg venter i over 2 timer</span>` : '');
 }
+const invPay = (l) => { if (!l.payment || l.status !== 'bogført') return ''; const late = l.payment !== 'betalt' && l.dueDate && l.dueDate < todayIso(); return `<span class="pill ${l.payment === 'betalt' ? 'ok' : late ? 'bad' : 'warn'}">${late ? 'forfalden ' + fmt(l.dueDate) : l.payment}</span>`; };
+function invButtons(l, drafts) {
+  const b = (act, text, cls = 'small') => `<button class="${cls}" data-act="${act}" data-id="${l.id}">${text}</button>`;
+  if (l.status === 'fejl') return b('retry', 'Prøv igen', '');
+  if (l.status === 'kobling') return `<button class="pri" data-act="ecoLink" data-id="${l.customerId}">Vælg kunde</button>`;
+  if (l.status === 'kladde') return l.missing ? b('draftGone', 'Læg besøgene i køen igen') : drafts ? '<span class="small mute">Bogfør i e-conomic</span>' : b('book', 'Bogfør & send', '');
+  if (l.status === 'bogført') return b('credited', 'Krediteret …') + (l.payment !== 'betalt' && !ecoReal() ? ' ' + b('pay', 'Simulér betaling') : '');
+  return l.status === 'krediteret' ? (l.released ? '' : b('creditRelease', 'Fakturér besøgene igen') + ' ') + b('creditUndo', 'Fortryd') : '';
+}
+/** Kontant modtaget på stedet: Jim registrerer det i hånden i e-conomic (#111 fare 14). */
+function cashCard() {
+  const ls = S.cashToRegister(db); if (!ls.length) return '';
+  return `<div class="card"><h2>💵 Kontant – registrér i e-conomic (${ls.length})</h2><table><tr><th>Modtaget</th><th>Kunde</th><th>Faktura</th><th style="text-align:right">Beløb</th><th></th></tr>
+    ${ls.map((l) => { const c = S.cashOf(db, l); return `<tr><td>${fmt(c.date)}</td><td>${esc(cust(l.customerId)?.name)}</td><td>${esc(l.invoiceNumber)}</td><td style="text-align:right">${c.amount == null ? 'ukendt' : kr(c.amount)}</td><td><button class="small" data-act="cashDone" data-id="${l.id}">Registreret ✓</button></td></tr>`; }).join('')}</table>
+    <p class="small mute">Registrér indbetalingen på fakturaen i e-conomic. Linjen forsvinder, når du trykker "Registreret", eller når e-conomic melder fakturaen betalt.</p></div>`;
+}
+/** Kobl en kunde til e-conomic: vælg en fundet kunde, skriv et nummer, eller opret ny. Intet ændres hos eksisterende kunder. */
+async function ecoLinkDialog(customerId) {
+  const c = cust(customerId); const m = await S.customerMatches(db, c, ecoApi()); const xs = [m.byNumber, ...m.sameName].filter(Boolean);
+  const row = (x) => `<label style="display:block;padding:4px 0"><input type="radio" name="pick" value="${esc(x.customerNumber)}"> <b>${esc(x.customerNumber)}</b> · ${esc(x.name)}<span class="small mute"> ${esc([x.address, x.zip, x.city, x.email].filter(Boolean).join(', '))}</span></label>`;
+  openDlg(`<h2>Vælg kunde i e-conomic</h2><p><b>${esc(c.name)}</b> <span class="small mute">${esc([c.customerNo ? 'nr. ' + c.customerNo : '', S.billingText(c.billing) || db.addresses.find((a) => a.customerId === c.id && !a.archived)?.street, c.email].filter(Boolean).join(' · '))}</span></p>
+    ${xs.length ? '<p class="small">Fundet i e-conomic:</p>' + xs.map(row).join('') : '<p class="small mute">Ingen kunde med samme nummer eller navn.</p>'}
+    <label style="display:block;padding:4px 0"><input type="radio" name="pick" value="other"> Andet kundenummer <input name="number" inputmode="numeric" style="width:110px"></label>
+    <label style="display:block;padding:4px 0"><input type="radio" name="pick" value="new"> Opret som ny kunde i e-conomic</label>
+    <p class="small mute">Kundekortet i e-conomic ændres ikke.</p>`, async (f) => {
+    if (!f.pick) return 'Vælg en mulighed';
+    const api = ecoApi(); const waiting = await S.linkCustomer(db, ui.user, c.id, f.pick === 'new' ? { create: true } : { number: f.pick === 'other' ? f.number : f.pick }, api);
+    await save(); for (const l of waiting) await S.retryInvoice(db, ui.user, l.id, api); await save(); toast('Kunden er koblet');
+  });
+}
+/** Vis forskellen, og send kun appens oplysninger, når Jim trykker Gem. */
+async function ecoPushDialog(customerId) {
+  const c = cust(customerId); const diff = await S.customerDiff(db, c, ecoApi());
+  if (!diff.length) { delete c.economicDirty; save(); render(); return toast('Kunden er ens i e-conomic'); }
+  openDlg(`<h2>Ret kunde ${esc(c.economicNumber)} i e-conomic?</h2><table><tr><th></th><th>e-conomic nu</th><th>Bliver til</th></tr>${diff.map((d) => `<tr><td>${d.label}</td><td>${esc(d.from) || '–'}</td><td><b>${esc(d.to)}</b></td></tr>`).join('')}</table><p class="small mute">Kundegruppe, momszone, layout og betalingsbetingelse ændres ikke.</p>`,
+    async () => { await S.pushCustomer(db, ui.user, c.id, ecoApi()); await save(); toast('Kunden er rettet i e-conomic'); });
+}
 function faktura() {
   const q = invQueue().sort((a, b) => a.completion.at.localeCompare(b.completion.at));
   const links = [...liveLinks()].reverse();
-  $view.innerHTML = ecoTabs() + overdueCard() + `<div class="card"><div class="row"><h2 class="sp">Faktureringskø (${q.length})</h2><label class="small"><input type="checkbox" id="perC" ${db.settings.perCustomerInvoice ? 'checked' : ''}> Samlefaktura pr. kunde</label></div>
-    ${q.length ? `<table><tr><th><input type="checkbox" id="all" checked></th><th>Udført</th><th>Kunde</th><th class="hide-m">Ydelse</th><th>Af</th><th>Pris</th></tr>${q.map((v) => `<tr><td><input type="checkbox" class="qv" value="${v.id}" checked></td><td>${fmt(v.completion.at.slice(0, 10))}</td><td>${esc(cust(v.customerId).name)}${cust(v.customerId).billTo ? `<div class="small mute">💳 faktureres via ${esc(cust(cust(v.customerId).billTo)?.name)}</div>` : ''}</td><td class="hide-m small">${esc(v.service)}${v.status === 'delvis' ? ' (delvis)' : ''}${v.completion.priceChanged ? ' <span class="pill warn">pris ændret</span>' : ''}${v.completion.note ? `<br>💬 ${esc(v.completion.note)}` : ''}</td><td>${esc(emp(v.completion.by)?.name ?? v.completion.by)}<div class="small mute">${esc(PAY[cust(v.customerId).paymentMethod] ?? '')}${v.completion.cashPaid ? ` <span class="pill ok">${v.completion.payMethod === 'mobilepay' ? 'MobilePay' : 'kontant'} modtaget</span>` : ''}</div></td><td>${kr(v.price)}</td></tr>`).join('')}</table>
-    <div class="row" style="margin-top:10px"><button class="${ecoReal() ? '' : 'pri'}" data-act="approve">${ecoReal() ? 'Fakturér valgte nu' : 'Godkend valgte → opret kladder (øve-udgave)'}</button>${ecoReal() ? '' : `<label class="small"><input type="checkbox" id="fail" ${eco.failNext ? 'checked' : ''}> Simulér timeout ved næste kald</label>`}</div>
-    ${ecoReal() ? `<p class="small"><b>Automatisk:</b> færdigmeldte besøg faktureres af sig selv efter 5 minutter (så fejl kan nå at rettes). Kunder med "samlet pr. måned" faktureres den 1. i næste måned. Det sker, mens appen er åben på ${autoRunnerHtml()}.</p><p class="small mute">Fakturaerne bogføres og ${db.settings.economic.sendEmail === false ? '<b>sendes ikke</b> (slået fra under Admin)' : 'sendes pr. mail til kunder med e-mail og "Email"-faktura'}. Kontant betalt på stedet lægges i kassekladden; bank og MobilePay afstemmes i e-conomic.</p>` : '<p class="small mute">⚠️ e-conomic er ikke forbundet – dette er en øve-udgave uden rigtige fakturaer. Opsætning: Admin → e-conomic.</p>'}` : '<p class="mute">Intet klar til fakturering. Registrér et besøg som udført i 📱 Dagsrute.</p>' + (ecoReal() ? `<p class="small"><b>Automatisk fakturering</b> kører på ${autoRunnerHtml()}.</p>` : '')}</div>
+  const drafts = onlyDrafts(); const manual = D.releasedVisits(db.invoiceLinks); const dirty = ecoReal() ? db.customers.filter((c) => c.economicDirty && !c.deleted) : [];
+  $view.innerHTML = ecoTabs() + overdueCard() + cashCard() + `<div class="card"><div class="row"><h2 class="sp">Faktureringskø (${q.length})</h2><label class="small"><input type="checkbox" id="perC" ${db.settings.perCustomerInvoice ? 'checked' : ''}> Samlefaktura pr. kunde</label></div>
+    ${q.length ? `<table><tr><th><input type="checkbox" id="all" checked></th><th>Udført</th><th>Kunde</th><th class="hide-m">Ydelse</th><th>Af</th><th>Pris</th></tr>${q.map((v) => `<tr><td><input type="checkbox" class="qv" value="${v.id}" checked></td><td>${fmt(v.completion.at.slice(0, 10))}</td><td>${esc(cust(v.customerId).name)}${cust(v.customerId).billTo ? `<div class="small mute">💳 faktureres via ${esc(cust(cust(v.customerId).billTo)?.name)}</div>` : ''}</td><td class="hide-m small">${esc(v.service)}${v.status === 'delvis' ? ' (delvis)' : ''}${v.completion.priceChanged ? ' <span class="pill warn">pris ændret</span>' : ''}${manual.has(v.id) ? ' <span class="pill warn" title="Krediteret eller slettet kladde – faktureres ikke automatisk">kun i hånden</span>' : ''}${v.completion.note ? `<br>💬 ${esc(v.completion.note)}` : ''}</td><td>${esc(emp(v.completion.by)?.name ?? v.completion.by)}<div class="small mute">${esc(PAY[cust(v.customerId).paymentMethod] ?? '')}${v.completion.cashPaid ? ` <span class="pill ok">${v.completion.payMethod === 'mobilepay' ? 'MobilePay' : 'kontant'} modtaget</span>` : ''}</div></td><td>${kr(v.price)}</td></tr>`).join('')}</table>
+    <div class="row" style="margin-top:10px"><button class="${ecoReal() ? '' : 'pri'}" data-act="approve">${ecoReal() ? (drafts ? 'Opret kladder for valgte' : 'Fakturér valgte nu') : 'Godkend valgte → opret kladder (øve-udgave)'}</button>${ecoReal() ? '' : `<label class="small"><input type="checkbox" id="fail" ${eco.failNext ? 'checked' : ''}> Simulér timeout ved næste kald</label>`}</div>
+    ${ecoReal() ? `<p class="small"><b>Automatisk:</b> færdigmeldte besøg ${drafts ? 'bliver til kladder' : 'faktureres'} af sig selv efter 5 minutter (så fejl kan nå at rettes). Kunder med "samlet pr. måned" faktureres den 1. i næste måned. Det sker, mens appen er åben på ${autoRunnerHtml()}.</p><p class="small mute">${drafts ? '<b>Kun kladder:</b> du kontrollerer og bogfører selv i e-conomic. Appen opdager det og henter betalingsstatus.' : `Fakturaerne bogføres og ${db.settings.economic.sendEmail === false ? '<b>sendes ikke</b> (slået fra under Admin)' : 'sendes pr. mail til kunder med e-mail og "Email"-faktura'}.`} Kontant registrerer du selv i e-conomic (listen ovenfor); bank og MobilePay afstemmes i e-conomic.</p>` : '<p class="small mute">⚠️ e-conomic er ikke forbundet – dette er en øve-udgave uden rigtige fakturaer. Opsætning: Admin → e-conomic.</p>'}` : '<p class="mute">Intet klar til fakturering. Registrér et besøg som udført i 📱 Dagsrute.</p>' + (ecoReal() ? `<p class="small"><b>Automatisk fakturering</b> kører på ${autoRunnerHtml()}.</p>` : '')}</div>
   <div class="card"><div class="row"><h2 class="sp">Fakturaer${ecoReal() ? '' : ' (øve-udgave)'}</h2><button data-act="syncPay">Hent betalingsstatus</button></div>
-    ${links.length ? `<table><tr><th>Kunde</th><th>Besøg</th><th>Beløb</th><th>e-conomic</th><th>Status</th><th></th></tr>${links.map((l) => `<tr><td>${esc(cust(l.customerId)?.name)}</td><td>${l.visitIds.length}</td><td>${kr(l.total)}${l.gross ? `<div class="small mute">${kr(l.gross)} inkl. moms</div>` : ''}</td><td class="small">${l.invoiceNumber ? 'Faktura ' + l.invoiceNumber : l.draftNumber ? 'Kladde ' + l.draftNumber : '–'}${l.error ? `<div style="color:var(--bad)">${esc(l.error)}</div>` : ''}</td>
-      <td><span class="pill ${INV[l.status]}">${l.status}</span> ${l.payment ? `<span class="pill ${l.payment === 'betalt' ? 'ok' : l.dueDate && l.dueDate < todayIso() ? 'bad' : 'warn'}">${l.payment === 'betalt' ? 'betalt' : l.dueDate && l.dueDate < todayIso() ? 'forfalden ' + fmt(l.dueDate) : l.payment}</span>` : ''}${l.sentBy === 'Email' ? ' <span class="pill">✉️ sendt</span>' : ''}${l.paymentRegistered ? ` <span class="pill ok" title="Indbetaling lagt i kassekladden">${l.paymentRegistered.method === 'kontant' ? '💵' : '📱'} ${kr(l.paymentRegistered.amount)}</span>` : ''}</td>
-      <td>${l.status === 'fejl' ? `<button data-act="retry" data-id="${l.id}">Prøv igen</button>` : ''}${l.status === 'kladde' ? `<button data-act="book" data-id="${l.id}">Bogfør & send</button>` : ''}${l.status === 'bogført' && l.payment !== 'betalt' && !ecoReal() ? `<button class="small" data-act="pay" data-id="${l.id}" title="Kun øve-udgave">Simulér betaling</button>` : ''}</td></tr>`).join('')}</table>` : '<p class="mute">Ingen endnu.</p>'}
+    ${dirty.length ? `<p class="small">✏️ ${dirty.length} kunder afviger fra e-conomic (sendes ikke af sig selv): ${dirty.slice(0, 10).map((c) => `<a href="#" data-cust="${c.id}">${esc(c.name)}</a>`).join(', ')}${dirty.length > 10 ? ' …' : ''}</p>` : ''}
+    ${links.length ? `<table><tr><th>Kunde</th><th>Besøg</th><th>Beløb inkl. moms</th><th>e-conomic</th><th>Status</th><th></th></tr>${links.map((l) => `<tr><td>${esc(cust(l.customerId)?.name)}</td><td>${l.visitIds.length}</td><td>${l.gross ? kr(l.gross) : l.total ? 'ca. ' + kr(D.invoiceGross(l)) : '–'}${l.total ? `<div class="small mute">${kr(l.total)} ekskl.</div>` : ''}</td><td class="small">${l.invoiceNumber ? 'Faktura ' + l.invoiceNumber : l.draftNumber ? 'Kladde ' + l.draftNumber : '–'}${l.error ? `<div style="color:var(--bad)">${esc(l.error)}</div>` : ''}</td>
+      <td><span class="pill ${INV[l.status]}">${INVT[l.status] || l.status}</span> ${invPay(l)}${l.sentBy === 'Email' ? ' <span class="pill">✉️ sendt</span>' : ''}${l.paymentRegistered ? ` <span class="pill ok" title="Kontant registreret i e-conomic">💵 ${l.paymentRegistered.amount ? kr(l.paymentRegistered.amount) : ''}</span>` : ''}</td>
+      <td>${invButtons(l, drafts)}</td></tr>`).join('')}</table>` : '<p class="mute">Ingen endnu.</p>'}
     <p class="small mute">Status vises først som "kladde"/"bogført", når e-conomic har bekræftet. Regnskab, moms og bank ligger i e-conomic – appen henter betalingsstatus.</p></div>`;
   const all = document.getElementById('all'); if (all) all.onchange = () => $view.querySelectorAll('.qv').forEach((x) => (x.checked = all.checked));
   document.getElementById('perC').onchange = (e) => { db.settings.perCustomerInvoice = e.target.checked; save(); };
@@ -2133,7 +2178,7 @@ document.addEventListener('click', async (e) => {
         if (!confirm(`Afregn provision til og med ${fmt(to)} (${n} linjer)?\n\nBesøgene markeres som afregnet og kommer ikke med igen. Løngrundlaget hentes som CSV.`)) return;
         const r = S.settlePayroll(db, ui.user, to); runCsv(r); toast('Afregnet – løngrundlag hentet'); render(); return danlonDialog(r); }
       case 'payCsv': { const r = S.payrollRuns(db).find((x) => x.id === id); if (r) runCsv(r); return; }
-      case 'odAll': { const t = todayIso(); ui.odSel = new Set(liveLinks().filter((l) => l.status === 'bogført' && l.payment !== 'betalt' && l.dueDate && l.dueDate < t).map((l) => l.id)); break; }
+      case 'odAll': ui.odSel = new Set(overdueLinks().map((l) => l.id)); break;
       case 'remindSel': return remindDialog();
       case 'rebuildRoutes': return rebuildDialog();
       case 'optWhy': optState().whyC = id; break;
@@ -2224,12 +2269,19 @@ document.addEventListener('click', async (e) => {
       case 'up': case 'down': { const st = ui._stops; const i = +b.dataset.i; const j = act === 'up' ? i - 1 : i + 1; if (j < 0 || j >= st.length) return; [st[i], st[j]] = [st[j], st[i]]; setOrder(st.map((v) => v.addressId)); break; }
       case 'applySuggest': setOrder(ui._sug.map((a) => a.id)); toast('Ny fast rækkefølge gemt'); break;
       case 'reg': return regDialog(id, b.dataset.r, b.dataset.cash);
-      case 'approve': { const ids = [...$view.querySelectorAll('.qv:checked')].map((x) => x.value); if (!ids.length) return; b.disabled = true; b.textContent = 'Opretter…'; const real = ecoReal(); if (real && !confirm(`Fakturér ${ids.length} besøg i e-conomic? Fakturaerne bogføres${db.settings.economic.sendEmail === false ? '' : ' og sendes til kunderne'} med det samme.`)) { b.disabled = false; return render(); }
+      case 'approve': { const ids = [...$view.querySelectorAll('.qv:checked')].map((x) => x.value); if (!ids.length) return; b.disabled = true; b.textContent = 'Opretter…'; const real = ecoReal(); const drafts = onlyDrafts(); if (real && !confirm(drafts ? `Opret kladder for ${ids.length} besøg i e-conomic? De bogføres ikke.` : `Fakturér ${ids.length} besøg i e-conomic? Fakturaerne bogføres${db.settings.economic.sendEmail === false ? '' : ' og sendes til kunderne'} med det samme.`)) { b.disabled = false; return render(); }
         const r = await S.approveAndBook(db, ui.user, ids, ecoApi(), { book: real });
-        const n = (st) => r.filter((l) => l.status === st).length; toast(real ? `${n('bogført')} faktura(er) bogført${n('kladde') ? ', ' + n('kladde') + ' kladde(r) mangler bogføring' : ''}${n('fejl') ? ', ' + n('fejl') + ' fejl' : ''}` : `${n('kladde')} kladde(r) oprettet${n('fejl') ? ', ' + n('fejl') + ' fejl' : ''}`); break; }
-      case 'retry': { b.disabled = true; const l = await S.retryInvoice(db, ui.user, id, ecoApi()); if (ecoReal() && l.status === 'kladde') await S.bookInvoice(db, ui.user, id, ecoApi()); break; }
+        const n = (st) => r.filter((l) => l.status === st).length; toast((n('kobling') ? `${n('kobling')} mangler valg af kunde · ` : '') + (real && !drafts ? `${n('bogført')} faktura(er) bogført${n('kladde') ? ', ' + n('kladde') + ' kladde(r) mangler bogføring' : ''}${n('fejl') ? ', ' + n('fejl') + ' fejl' : ''}` : `${n('kladde')} kladde(r) oprettet${n('fejl') ? ', ' + n('fejl') + ' fejl' : ''}`)); break; }
+      case 'retry': { b.disabled = true; const l = await S.retryInvoice(db, ui.user, id, ecoApi()); if (ecoReal() && !onlyDrafts() && l.status === 'kladde') await S.bookInvoice(db, ui.user, id, ecoApi()); break; }
+      case 'ecoLink': try { await ecoLinkDialog(id); } catch (er) { toast('Fejl: ' + er.message); } return;
+      case 'ecoPush': try { await ecoPushDialog(id); } catch (er) { toast('Fejl: ' + er.message); } return;
+      case 'cashDone': S.markCashRegistered(db, ui.user, id); break;
+      case 'credited': if (!confirm('Har du lavet en kreditnota for hele fakturaen i e-conomic? Appen laver den ikke.')) return; S.markCredited(db, ui.user, id); break;
+      case 'creditRelease': if (!confirm('Læg besøgene i faktureringskøen igen? De faktureres kun, når du selv trykker – ret først prisen, hvis den var forkert.')) return; S.markCredited(db, ui.user, id, { release: true }); break;
+      case 'creditUndo': S.undoCredited(db, ui.user, id); break;
+      case 'draftGone': if (!confirm('Er kladden slettet i e-conomic og IKKE bogført? Så lægges besøgene i køen igen (faktureres kun i hånden).')) return; await S.releaseDraft(db, ui.user, id, ecoApi()); break;
       case 'book': b.disabled = true; await S.bookInvoice(db, ui.user, id, ecoApi()); break;
-      case 'autoHere': if (!confirm('Lad denne enhed stå for automatisk fakturering? Den starter om 10 minutter, så en anden enhed når at stoppe.')) return; S.moveAutoRunner(db.settings, thisDevice()); break;
+      case 'autoHere': if (!confirm('Lad denne enhed stå for automatisk fakturering? Den starter om 10 minutter, så en anden enhed når at stoppe.')) return; S.moveAutoRunner(db.settings, thisDevice()); await save(); doSync(); break; // gemt og sendt med det samme
       case 'pay': eco.simulatePayment(db.invoiceLinks.find((l) => l.id === id).invoiceNumber); await S.syncPayments(db, eco); break;
       case 'syncPay': try { await S.syncPayments(db, ecoApi(), ui.user); toast('Betalingsstatus hentet'); } catch (er) { toast('Fejl: ' + er.message); } break;
       case 'fakeInbound': return openDlg(`<h2>Simulér indgående SMS</h2><label><span>Fra nummer</span><select name="from">${db.customers.filter((c) => !c.deleted).map((c) => `<option value="${esc(c.phone)}">${esc(c.name)} (${esc(c.phone)})</option>`).join('')}<option value="+4599887766">Ukendt: +45 99 88 77 66</option></select></label><label><span>Tekst</span><input name="text" value="Det passer fint, tak!" required></label>`, (f) => { S.receiveSms(db, { providerId: S.uid('in'), from: f.from, text: f.text }); });
@@ -2629,7 +2681,7 @@ async function autoEconomic() {
     if (!S.mayRunAuto(db.settings, thisDevice())) return; // kun på den valgte automatik-enhed (#117 R3) – også betalingsstatus
     const api = ecoApi(); const r = await S.autoInvoice(db, ui.user, api, { from: db.settings.economic.autoFrom, device: thisDevice() });
     const last = +(localStorage.getItem('vindue-paysync') || 0);
-    if (Date.now() - last > 3 * 3600e3 && liveLinks().some((l) => l.status === 'bogført' && l.payment !== 'betalt')) { await S.syncPayments(db, api, ui.user); localStorage.setItem('vindue-paysync', String(Date.now())); r.push(1); }
+    if (Date.now() - last > 3 * 3600e3 && liveLinks().some((l) => l.status === 'kladde' || (l.status === 'bogført' && l.payment !== 'betalt'))) { await S.syncPayments(db, api, ui.user); localStorage.setItem('vindue-paysync', String(Date.now())); r.push(1); }
     if (r.length) { await save(); softRender(); }
   } catch (e) { console.warn('Automatisk fakturering', e); }
   finally { autoBusy = false; }
@@ -2690,7 +2742,7 @@ async function ecoCard() {
   if (ag && cfg.agreementNumber !== ag) {
     const n = db.invoiceLinks.filter((l) => !l.archived).length; ui._ecoAg = ag;
     el.innerHTML = head + `<div class="warnbox"><b>Forbundet til ${esc(info.company || '')} (aftale ${esc(ag)})</b>${cfg.agreementNumber ? ` – før: aftale ${esc(cfg.agreementNumber)}` : ''}.<br>
-      Er det dit <b>rigtige regnskab</b>? Så skal appen skifte: ${n} fakturaer fra det gamle regnskab arkiveres (vises ikke og hentes ikke status på), kundernes numre i e-conomic glemmes (de oprettes i det nye regnskab med samme kundenummer, første gang de faktureres), opsætningen skal vælges igen, og automatisk fakturering starter først, når du slår den til – kun besøg færdigmeldt derefter faktureres (dem før har SkvizBiz faktureret).
+      Er det dit <b>rigtige regnskab</b>? Så skal appen skifte: ${n} fakturaer fra det gamle regnskab arkiveres (vises ikke og hentes ikke status på), kundernes numre i e-conomic glemmes (de kobles eller oprettes i det nye regnskab, første gang de faktureres), opsætningen skal vælges igen, og automatisk fakturering starter først, når du slår den til – kun besøg færdigmeldt derefter faktureres (dem før har SkvizBiz faktureret).
       <div class="row" style="margin-top:8px"><button class="pri" data-act="ecoSwitch">Ja, skift til dette regnskab</button><button data-act="ecoSame">Nej – det er samme regnskab som før</button></div></div>`;
     return;
   }
@@ -2703,15 +2755,15 @@ async function ecoCard() {
       const ds = Object.keys(cnt).sort((a, b) => a - b); if (ds.length < 2 && !cfg.termByDays) return '';
       return `<h3>Betalingsbetingelse pr. kunde</h3><p class="small mute">Kunderne har forskellige betalingsfrister (fra SkvizBiz / kundekortet). Vælg hvilken betingelse i e-conomic hver frist svarer til – ellers bruges standard ovenfor. Opret de manglende betingelser i e-conomic (Indstillinger → Betalingsbetingelser) og tryk "Genindlæs lister".</p>
         <div class="grid">${ds.map((d) => `<label><span>${d} dage (${cnt[d]} kunder)</span><select data-term="${d}"><option value="">Standard</option>${opts.paymentTerms.map((x) => `<option value="${esc(x.id)}" ${String(cfg.termByDays?.[d] ?? '') === String(x.id) ? 'selected' : ''}>${esc(x.id + ' · ' + x.name)}</option>`).join('')}</select></label>`).join('')}</div>`; })()}
-    <h3>Kontant betaling på stedet</h3><div class="grid">${sel('journal', opts.journals, 'Kassekladde')}${sel('cashAccount', opts.accounts.filter((a) => a.type === 'status'), 'Konto for kontant')}</div>
+    <h3>Bogføring</h3><label class="small"><input type="checkbox" data-eco="autoBook" ${cfg.autoBook === true ? 'checked' : ''}> Appen bogfører selv fakturaerne (ellers <b>kun kladder</b>, som du bogfører i e-conomic)</label><br>
     <label class="small"><input type="checkbox" data-eco="sendEmail" ${cfg.sendEmail === false ? '' : 'checked'}> Send fakturaen pr. mail ved bogføring (kunder med e-mail og fakturatype "Email")</label><br>
     <label class="small"><input type="checkbox" data-eco="enabled" ${cfg.enabled ? 'checked' : ''} ${missing.length ? 'disabled' : ''}> <b>Brug e-conomic til fakturering</b>${missing.length ? ' – udfyld felterne ovenfor først' : ''}</label>
-    ${cfg.autoFrom ? `<p class="small">Automatisk fakturering af besøg færdigmeldt efter <b>${fmtTs(cfg.autoFrom)}</b>. ${cfg.invoiceFrom ? 'Ældre besøg er faktureret i SkvizBiz og vises ikke i faktureringskøen.' : 'Ældre besøg kan faktureres manuelt under Fakturering.'}</p>` : ''}<p class="small mute">Når den er slået til, laver "Fakturering" rigtige fakturaer i e-conomic. Kunder oprettes automatisk (med samme kundenummer som i appen, når det er ledigt).</p>
+    ${cfg.autoFrom ? `<p class="small">Automatisk fakturering af besøg færdigmeldt efter <b>${fmtTs(cfg.autoFrom)}</b>. ${cfg.invoiceFrom ? 'Ældre besøg er faktureret i SkvizBiz og vises ikke i faktureringskøen.' : 'Ældre besøg kan faktureres manuelt under Fakturering.'}</p>` : ''}<p class="small mute">Når den er slået til, laver "Fakturering" ${cfg.autoBook === true ? 'rigtige fakturaer' : 'kladder'} i e-conomic. Nye kunder oprettes med samme kundenummer som i appen. Findes nummeret eller navnet allerede, vælger du kunden selv, og eksisterende kundekort ændres kun, når du beder om det. Kontant registrerer du selv i e-conomic.</p>
     <div class="row"><button data-act="ecoRetry">Genindlæs lister</button></div>`;
   el.querySelectorAll('[data-term]').forEach((x) => (x.onchange = () => { cfg.termByDays ||= {}; if (x.value) cfg.termByDays[x.dataset.term] = Number(x.value); else delete cfg.termByDays[x.dataset.term];
-    for (const c of db.customers) if (String(c.paymentDays ?? 8) === x.dataset.term) c.economicSynced = false; // kundekortene i e-conomic opdateres
     S.audit(db, ui.user.id, 'economic.termByDays', x.dataset.term, { value: x.value }); save(); toast('Gemt'); }));
   el.querySelectorAll('[data-eco]').forEach((x) => (x.onchange = () => { const k = x.dataset.eco;
+    if (k === 'autoBook' && x.checked && !confirm('Skal appen selv bogføre? Bogførte fakturaer kan ikke fortrydes – kun krediteres.')) { x.checked = false; return; }
     cfg[k] = x.type === 'checkbox' ? x.checked : x.value === '' ? null : (k === 'product' ? x.value : Number(x.value));
     if (k === 'enabled' && x.checked && !cfg.autoFrom) cfg.autoFrom = new Date().toISOString(); // gamle besøg faktureres ikke automatisk
     if (k === 'enabled' && x.checked && cfg.setInvoiceFrom) { cfg.invoiceFrom = cfg.autoFrom; delete cfg.setInvoiceFrom; } // skæringsdato: ældre besøg er faktureret i SkvizBiz
