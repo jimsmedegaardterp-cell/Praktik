@@ -198,13 +198,14 @@ const MAX_CONFLICTS = 100;
  * Medarbejdere laver en fuld afstemning første gang pr. opstart: poster de ikke længere har adgang til, fjernes lokalt.
  */
 export class SyncEngine {
-  constructor({ backend, state, role, onConflict = null }) {
-    this.b = backend; this.s = state; this.role = role; this.onConflict = onConflict; // (db, konflikt) → fx auditlog i db (holdbar sammen med db)
+  constructor({ backend, state, role, onConflict = null, now = Date.now }) {
+    this.now = now; this.b = backend; this.s = state; this.role = role; this.onConflict = onConflict; // (db, konflikt) → fx auditlog i db (holdbar sammen med db)
     if (this.s.v !== STATE_V) { this.s.v = STATE_V; this.s.lastPull = null; this.s.hashes = {}; }
     this.s.hashes ||= {}; this.reconciled = false;
     // versioner til betinget skrivning; mangler de (ældre version), hentes alt først, så de kendes, før der skrives
     if (!this.s.ver) { this.s.ver = {}; if (this.s.lastPull) { this.s.lastPull = null; this.pullFirst = true; } }
     this.s.conflicts ||= []; this.newConflicts = [];
+    this.s.sent ||= {}; // skrivninger uden kvittering (forbindelsen røg): { hash, tidspunkt, kendt version } – ryddes ved svar
   }
   logConflict(c, db) { if (db && this.onConflict) this.onConflict(db, c); this.newConflicts.push(c); this.s.conflicts.push(c); if (this.s.conflicts.length > MAX_CONFLICTS) this.s.conflicts.splice(0, this.s.conflicts.length - MAX_CONFLICTS); }
   /** Hvad er ændret lokalt siden sidste synk? */
@@ -247,12 +248,14 @@ export class SyncEngine {
       const retry = [];
       for (let i = 0; i < queue.length; i += 400) {
         const batch = queue.slice(i, i + 400);
+        const lost = new Map(batch.map((r) => [key(r), this.s.sent[key(r)]])); // kun TIDLIGERE forsøg uden svar
+        const at = this.now(); for (const r of batch) { const k = key(r), h = r.deleted ? null : hash(r.data); if (this.s.sent[k]?.h !== h) this.s.sent[k] = { h, at, ver: r.ver }; }
         const res = await this.b.pushCas(this.s.orgId, batch.map(({ kind, id, data, deleted, emps, ver }) => ({ kind, id, data, deleted: !!deleted, emps: emps ?? null, ver })));
         // Under ventetiden kan posten være ændret lokalt (fx færdigmeldt). En kvittering gælder kun det sendte øjebliksbillede (nyere
         // lokale ændringer forbliver usynkede); alt andet – fletning, server-vinder, sletning – afgøres mod den AKTUELLE lokale post.
         let nowMap = null; const current = (k) => { if (!nowMap) nowMap = new Map(this.pending(db).map((p) => [key(p), p])); return nowMap.get(k) || null; };
         batch.forEach((s0, j) => {
-          const x = res[j]; const k = key(s0);
+          const x = res[j]; const k = key(s0); delete this.s.sent[k];
           if (x.ok) { if (s0.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = s0._h; this.s.ver[k] = x.updated_at; pushed++; return; }
           const cur = current(k); // null: ingen usynkede lokale ændringer (længere)
           if (!cur) {
@@ -287,7 +290,12 @@ export class SyncEngine {
           // serverens data er uændret siden enheden sidst så posten (kun versionen/adgangen er ny) → skriv igen uden konflikt
           const base = this.s.hashes[k]?.split('|')[0];
           if (base && !sv.deleted && hash(sv.data) === base) { retry.push({ ...r, emps, _h: r.deleted ? r._h : rhash(r.data, emps), ver: sv.updated_at }); return; }
-          const m = resolveConflict(r, sv);
+          // svaret på enhedens forrige skrivning gik tabt, og en anden enhed har ændret posten siden: enheden har intet nyere → serverens
+          // version beholdes. (Kendes posten ikke fra før, er rækken på serveren enhedens egen; ellers afgør tidspunktet.) Et registreret
+          // besøg viger dog aldrig for et lavere trin, og fakturaer følger altid deres egen regel.
+          const w = lost.get(k); const newer = w && !r.deleted && w.h === hash(r.data) && r.kind !== 'invoice' && (!w.ver || Date.parse(sv.updated_at) > w.at)
+            && (r.kind !== 'visit' || visitRank(sv.deleted ? null : sv.data) >= visitRank(r.data));
+          const m = newer ? { take: 'server', note: 'svaret på enhedens skrivning gik tabt – en nyere ændring fra en anden enhed er beholdt' } : resolveConflict(r, sv);
           this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: m.take, note: m.note, local: r.deleted ? null : r.data, server: sv.deleted ? null : sv.data }, db);
           if (m.take === 'server') {
             const had = this.role === 'admin' && r.kind === 'visit' && r.deleted; applyRecords(db, [sv]); this.s.ver[k] = sv.updated_at;
