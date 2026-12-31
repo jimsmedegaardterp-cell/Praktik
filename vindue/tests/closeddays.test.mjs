@@ -5,6 +5,7 @@ import * as D from '../js/domain.js';
 import * as S from '../js/services.js';
 import * as O from '../js/optimizer.js';
 
+const admin = { id: 'u1', role: 'admin', employeeId: 'e1' };
 const START = '2027-03-01', SHIFT = '2027-02-01', WEEK = ['2027-03-08', '2027-03-09', '2027-03-10', '2027-03-11', '2027-03-12'];
 const clone = (x) => JSON.parse(JSON.stringify(x));
 function mkDb(closed = []) {
@@ -68,6 +69,9 @@ test('start efter en lukket uge: hver motordag i perioden har præcis de minutte
   const S1 = '2027-03-15'; const db = mkDb(WEEK); const ign = new Set();
   const drift = [extra(db, 'ag16', '2027-03-17'), extra(db, 'ag1', '2027-03-18')]; // i "drivdagene" (faktisk før båndets dag for start)
   extra(db, 'ag16', '2027-04-07'); extra(db, 'ag0', '2027-04-14', 45); // inde i perioden (fast rute og flytbar kunde)
+  // flyttet i hånden "kun denne gang": fast rute og en ellers flytbar kunde (som så ikke flyttes)
+  S.moveVisit(db, admin, db.visits.find((x) => x.agreementId === 'ag16' && x.rhythmDate === '2027-03-29').id, '2027-04-07', 'keep');
+  S.moveVisit(db, admin, db.visits.find((x) => x.agreementId === 'ag2' && x.rhythmDate === '2027-03-29').id, '2027-04-08', 'keep');
   const P = O.buildProblem(db, { ...opts, start: S1, mode: 'free', stopMin: 0 });
   assert.equal(D.plannedFor(S1, WEEK), '2027-03-22', 'en uges drift');
   const motor = new Map(); const add = (d, m) => motor.set(d, (motor.get(d) || 0) + m);
@@ -95,3 +99,37 @@ test('manuelt valg over grænsen: 500 + 60 manuelle min. før kørsel vises som 
     assert.ok(r.ow.every((x) => x.date === S0), 'kun den manuelt overfyldte dag');
   }
 });
+
+test('flyttet i hånden "kun denne gang" på en rute, der ikke flyttes: tælles på sin faktiske dato, ikke rytmedagen (ChatGPT P1 #113)', () => withShift(SHIFT, () => {
+  const run = (keep) => { const db = mkDb(WEEK); const v = db.visits.find((x) => x.agreementId === 'ag16' && x.rhythmDate === '2027-03-08');
+    assert.equal(v.plannedDate, '2027-03-15'); if (keep) S.moveVisit(db, admin, v.id, '2027-03-17', 'keep');
+    const P = O.buildProblem(db, opts); return { v: db.visits.find((x) => x.id === v.id), f: P.fixed.filter((x) => x.visitId === v.id) }; };
+  const a = run(false), b = run(true);
+  assert.deepEqual(a.f.map((x) => x.date), ['2027-03-08'], 'uden flytning: rytmedagen (kører 15/3)');
+  assert.deepEqual(b.f.map((x) => x.date), ['2027-03-10'], 'flyttet til 17/3: motordagen, der kører 17/3');
+  assert.equal(D.plannedFor('2027-03-10', WEEK), '2027-03-17'); assert.equal(b.v.plannedDate, '2027-03-17', 'valget er bevaret');
+}));
+
+test('en flytbar kunde med et besøg flyttet i hånden flyttes ikke (Gennemfør ville slette valget); besøgene tæller som faste', () => withShift(SHIFT, () => {
+  const db = mkDb(WEEK); const v = db.visits.find((x) => x.agreementId === 'ag3' && x.rhythmDate === '2027-03-29'); S.moveVisit(db, admin, v.id, '2027-04-08', 'keep');
+  const P = O.buildProblem(db, opts);
+  assert.ok(P.skipped.some((x) => x.agreementId === 'ag3' && /flyttet i hånden/.test(x.why)));
+  assert.ok(!P.items.some((it) => it.agreementIds.includes('ag3')), 'ingen flytning af kunden');
+  assert.deepEqual(P.fixed.filter((x) => x.visitId === v.id).map((x) => x.date), [D.rhythmFor('2027-04-08', WEEK)], 'det flyttede besøg på sin faktiske dag');
+  assert.ok(P.fixed.filter((x) => db.visits.find((y) => y.id === x.visitId)?.agreementId === 'ag3').length >= 3, 'kundens øvrige besøg tæller som faste');
+}));
+
+test('ekstra besøg bevidst lagt på en lukkedag belaster ikke dagen, der kører ugen efter; advarslen regnes pr. faktisk dato (ChatGPT P2 #113)', () => withShift(SHIFT, () => {
+  const mk = (dates) => { const db = S.emptyDb(); db.closedDays = WEEK; db.routes = [{ id: 'M', name: 'M', intervalWeeks: 1, anchorDate: '2027-03-01', order: [] }];
+    for (let i = 0; i < 12; i++) { db.addresses.push({ id: 'm' + i, customerId: 'k' + i, street: 'Vej ' + i, lat: 57.47 + i * 0.001, lng: 10.2 });
+      db.agreements.push({ id: 'g' + i, customerId: 'k' + i, addressId: 'm' + i, routeId: 'M', service: 'V', price: 200, intervalWeeks: 1, durationMin: 20, anchorDate: '2027-03-01', seasonMonths: [], active: true }); }
+    S.planAhead(db, '2027-12-31', '2027-01-01'); const vs = dates.map((d, i) => extra(db, 'g' + i, d, 300));
+    const P = O.buildProblem(db, { start: START, stopMin: 0, startPoint: { lat: 57.47, lng: 10.2 } }); return { P, vs, ow: O.overWork(P, 540, (d) => D.plannedFor(d, WEEK)) }; };
+  const a = mk(['2027-03-10', '2027-03-17']);
+  assert.deepEqual(a.ow, [], 'ingen af dagene er over 540 (300 hver)');
+  assert.ok(!a.P.fixed.some((f) => f.visitId === a.vs[0].id), 'lukkedagens besøg er ikke på motordagen 10/3 (= kører 17/3)');
+  assert.deepEqual(a.P.offDays.map((x) => [x.date, x.min]), [['2027-03-10', 300]]);
+  assert.deepEqual(a.P.fixed.filter((f) => f.visitId === a.vs[1].id).map((f) => f.date), ['2027-03-10'], '17/3 tælles på motordagen 10/3');
+  assert.deepEqual(mk(['2027-03-17', '2027-03-17']).ow, [{ date: '2027-03-17', work: 600, over: 60 }], 'to besøg samme åbne dag: +60');
+  assert.deepEqual(mk(['2027-03-10', '2027-03-10']).ow, [{ date: '2027-03-10', work: 600, over: 60 }], 'to besøg samme lukkedag: +60 på lukkedagen');
+}));

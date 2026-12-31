@@ -54,10 +54,12 @@ function occN(a, anchor, n, end, slack, wrap = (p) => p) {
 export function buildProblem(db, opts = {}) {
   const o = { ...DEFAULTS, ...opts }; const free = o.mode === 'free'; const start = o.start; const H = Math.max(28, Math.round(o.horizonDays / 28) * 28); const end = D.addDays(start, H - 1); const closed = db.closedDays || [];
   // Lukkedage (#109): motoren regner i "rytmerum" (hverdage). Med transportbåndet (appens standard) kører den k-te hverdag på den
-  // k-te åbne dag – samme besøg pr. dag, kun datoen rykker – så alt, der dannes ud fra rytmen, ligger rigtigt. Et MANUELT besøg
-  // (ekstra enkeltbesøg, D.manualVisit) har derimod en faktisk dato; den føres tilbage med båndets egen inverse (D.rhythmFor: før båndets start, på en lukkedag
-  // eller i weekenden bruges datoen som den er). Uden båndet ignoreres lukkedage bevidst (en engangsferie må ikke flytte kunder
-  // permanent). shiftFrom i opts holder beregnings-workeren i takt med appen.
+  // k-te åbne dag – samme besøg pr. dag, kun datoen rykker – så alt, der dannes ud fra rytmen, ligger rigtigt. Et LÅST besøg – ekstra
+  // enkeltbesøg (D.manualVisit) eller flyttet i hånden "kun denne gang" (D.handMoved) – har derimod en faktisk dato, som er Jims valg;
+  // den føres tilbage med båndets egen inverse (D.rhythmFor; før båndets start bruges datoen som den er). Ligger et låst besøg på en
+  // lukkedag/weekend, deler det ikke dag med nogen motordag: det holdes ude af motoren og tælles kun på sin egen dato (P.offDays).
+  // Uden båndet ignoreres lukkedage bevidst (en engangsferie må ikke flytte kunder permanent). shiftFrom i opts holder
+  // beregnings-workeren i takt med appen.
   if ('shiftFrom' in o) D.setHolidayShift(o.shiftFrom);
   const conv = !!D.holidayShiftFrom(); const invMemo = new Map();
   const inv = (p) => { if (!conv) return p; let r = invMemo.get(p); if (r === undefined) { r = D.rhythmFor(p, closed); invMemo.set(p, r); } return r; }; // faktisk dato → motorens hverdag
@@ -70,7 +72,8 @@ export function buildProblem(db, opts = {}) {
   const ptOf = (addressId) => { const a = addrById.get(addressId); if (a?.lat == null) return -1; if (!ptIdx.has(addressId)) { ptIdx.set(addressId, pts.length); pts.push({ lat: a.lat, lng: a.lng }); } return ptIdx.get(addressId); };
   // Rutens dage = de dage ruten faktisk har planlagte besøg i kalenderen (rutens egen dato/rytme kun hvis den ingen besøg har)
   const visDays = new Map(); const hi = D.addDays(end, o.windowFwd);
-  const rd = (v) => (v.manual ? inv(v.plannedDate) : wkday(v.rhythmDate || v.plannedDate)); // rytmedagen (uden helligdagsflytning); manuelt besøg: se inv
+  const locked = (v) => v.manual || D.handMoved(v); const offDay = (v) => conv && locked(v) && D.isClosedDay(v.plannedDate, closed); // låst besøg på lukkedag/weekend
+  const rd = (v) => (locked(v) ? inv(v.plannedDate) : wkday(v.rhythmDate || v.plannedDate)); // rytmedagen (uden helligdagsflytning); låst besøg: se inv
   for (const v of db.visits) { if (!v.routeId || !(v.status === 'planlagt' || v.status === 'udsat')) continue; const d = rd(v); if (d < D.addDays(start, -o.windowBack) || d > hi) continue; if (!visDays.has(v.routeId)) visDays.set(v.routeId, new Set()); visDays.get(v.routeId).add(d); }
   // ruteflytning gælder en "rutedag" = rutens kunder med samme dag i rutens rytme (nøgle `${ruteId}@${dag i rytmen}`)
   const shifts = o.routeShifts || {}; const BASE = '2000-01-03';
@@ -84,16 +87,18 @@ export function buildProblem(db, opts = {}) {
   const routeById = new Map(routes.map((r) => [r.id, r]));
   // flytbare: aktive faste aftaler på en ikke-udelukket rute, med koordinater
   const groups = new Map(); const skipped = [];
+  // en aftale med et kommende besøg, der er flyttet i hånden, flyttes ikke: Gennemfør genskaber hele serien og ville slette Jims valg
+  const pinnedAg = new Set(db.visits.filter((v) => (v.status === 'planlagt' || v.status === 'udsat') && v.plannedDate >= start && !v.manual && D.handMoved(v)).map((v) => v.agreementId));
   for (const a of db.agreements) {
     const why = !a.active ? 'aftalen er ikke aktiv' : !a.intervalWeeks ? 'ikke fast interval' : !a.routeId && !free ? 'ikke på en fast rute' : ign.has(a.routeId) ? 'ruten udføres af en anden og tæller ikke med' : excl.has(a.routeId) ? 'ruten er sat til "flyttes ikke"'
-      : !free && !routeById.has(a.routeId) ? 'ruten mangler dato/interval' : null;
+      : !free && !routeById.has(a.routeId) ? 'ruten mangler dato/interval' : pinnedAg.has(a.id) ? 'har et besøg, der er flyttet i hånden – det bevares, så kunden flyttes ikke' : null;
     if (why) { skipped.push({ agreementId: a.id, addressId: a.addressId, customerId: a.customerId, routeId: a.routeId, why }); continue; }
     // samme adresse + rute + samme næste dato flyttes samlet; aftaler med forskellige datoer flyttes hver for sig
     const fp = firstPlanned(a); const k = a.addressId + '|' + (free ? '' : a.routeId) + '|' + (fp ? rd(fp) : nextRhythm(a, start)); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(a);
   }
   const movable = new Set([...groups.values()].flat().map((a) => a.id));
-  const live = (v) => (v.status === 'planlagt' || v.status === 'udsat') && rd(v) >= start && rd(v) <= end;
-  const isMovableVisit = (v) => movable.has(v.agreementId) && !v.manual && v.status === 'planlagt';
+  const live = (v) => (v.status === 'planlagt' || v.status === 'udsat') && !offDay(v) && rd(v) >= start && rd(v) <= end;
+  const isMovableVisit = (v) => movable.has(v.agreementId) && !locked(v) && v.status === 'planlagt';
   const fixed = db.visits.filter((v) => live(v) && !isMovableVisit(v) && !ign.has(v.routeId)).map((v) => ({ date: rd(v), pt: ptOf(v.addressId), min: (v.durationMin ?? 15) + (o.stopMin || 0), visitId: v.id }));
   const items = [];
   for (const [key, ags] of groups) {
@@ -172,7 +177,9 @@ export function buildProblem(db, opts = {}) {
     }
   }
   const dates = []; for (let d = start; d <= end; d = D.addDays(d, 1)) if (!isOff(d)) dates.push(d);
-  return { pts, dates, items, fixed, routes, skipped, opts: o, start, end };
+  const offDays = db.visits.filter((v) => (v.status === 'planlagt' || v.status === 'udsat') && offDay(v) && !ign.has(v.routeId) && v.plannedDate >= start && v.plannedDate <= D.plannedFor(end, closed))
+    .map((v) => ({ date: v.plannedDate, min: (v.durationMin ?? 15) + (o.stopMin || 0), visitId: v.id }));
+  return { pts, dates, items, fixed, routes, skipped, offDays, opts: o, start, end };
 }
 
 /* ---------- Tilstand: én tur pr. dato (liste af stop {pt, min, item}) ---------- */
@@ -445,12 +452,15 @@ export function capacity(P) {
   for (const it of P.items) for (const c of it.cur) { const bl = at(c.date); if (!bl) continue; bl.work += c.min; if (it.nOf && [...it.nOf.values()].every((n) => n * 2 <= Math.ceil(blocks.length))) bl.w8 += c.min; }
   return blocks.map((b) => ({ ...b, cap: b.days * o.maxDay }));
 }
-/** Dage, hvor arbejdet FØR kørsel allerede er over grænsen i den nuværende plan (fx bevidste manuelle besøg). Det er tilladt –
- *  appen advarer uden at blokere, og optimeringen må ikke gøre dem værre (se services.optApplyCheck). [{ date, work, over }] */
-export function overWork(P, capMin) {
-  const w = new Map(); const add = (d, m) => w.set(d, (w.get(d) || 0) + m);
-  for (const x of P.fixed) add(x.date, x.min); for (const it of P.items) for (const c of it.cur) add(c.date, c.min);
-  return P.dates.filter((d) => (w.get(d) || 0) > capMin).map((d) => ({ date: d, work: w.get(d), over: w.get(d) - capMin }));
+/** Dage, hvor arbejdet FØR kørsel allerede er over grænsen i den nuværende plan (fx bevidste manuelle valg). Det er tilladt –
+ *  appen advarer uden at blokere, og optimeringen må ikke gøre dem værre (se services.optApplyCheck). Regnes pr. FAKTISK dato:
+ *  actual(motordag) = den dato, dagen køres (appen: D.plannedFor), plus låste besøg på lukkedage (P.offDays). [{ date, work, over }] */
+export function overWork(P, capMin, actual = (d) => d) {
+  const days = new Set(P.dates); const w = new Map(); const add = (d, m) => w.set(d, (w.get(d) || 0) + m);
+  for (const x of P.fixed) if (days.has(x.date)) add(actual(x.date), x.min);
+  for (const it of P.items) for (const c of it.cur) if (days.has(c.date)) add(actual(c.date), c.min);
+  for (const x of P.offDays || []) add(x.date, x.min);
+  return [...w].filter(([, m]) => m > capMin).sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([date, m]) => ({ date, work: m, over: m - capMin }));
 }
 /** Standard for fri optimering (målt på syntetiske data, se tests): fast pris pr. brugt dag, tidlighed, ingen hul-straf, lineær periode på 48 uger
  *  (4/8/12/16 uger går op), LNS-søgning. margin = planlægningsbuffer i min. under maks. (appens dagsskøn er lidt grovere end motorens). */
