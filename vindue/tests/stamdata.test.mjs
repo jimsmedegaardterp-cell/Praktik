@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import * as SD from '../js/stamdata.js';
 import * as G from '../js/gdpr.js';
 import * as I from '../js/import.js';
-import { seedDb } from '../js/seed.js';
+import * as S from '../js/services.js';
+import * as D from '../js/domain.js';
+import { seedDb, freshDb } from '../js/seed.js';
 import { uid } from '../js/services.js';
 
 // Opdigtede kunder, men samme positioner som SkvizBiz' stamdata-PDF
@@ -248,4 +250,19 @@ test('ruteoversigt: forkortet navn og adresse i ét tekststykke ("Navn... Vej 1"
   const r = SD.parseRouteOverviewItems(it);
   assert.deepEqual(r.rows.map((x) => [x.name, x.street, x.zipCity]), [['Landbrug ved Johnny Jørgen...', 'Stabækvej 1', '9800 Hjørring'], ['Ejerforeningen Skjoldborgsvej...', 'Skjoldborgsvej 11A', '9800 Hjørring']]);
   assert.equal(r.rows[0].agreements[0].price, '840,00');
+});
+
+test('skiftedagen samlet: import → noter/OBS → ryd → import igen: intet dobbelt, noter og OBS følger med, første fakturakø er kun nyt arbejde', () => {
+  const T = '2026-11-02', admin = { id: 'u1', role: 'admin', employeeId: 'e1' }; const db = freshDb();
+  const imp = () => { const plan = SD.buildSkvizPlan([{ fileName: 'alle.pdf', routeId: '', customers: SD.parseStamdataItems(ITEMS) }], null, db, { today: T }); SD.addRouteOverviews(plan, [{ ...SD.parseRouteOverviewItems(OV), fileName: 'r.pdf' }], db, { today: T });
+    const batchId = uid('imp'); const ids = SD.materializeRoutes(db, plan, { uid, today: T, employeeId: 'e1', batchId }); I.applyImportPlan(db, plan, { batchId, uid, horizon: D.addDays(T, 120), today: T });
+    SD.applyRouteUpdates(db, plan, ids, uid); SD.applyRouteOrder(db, plan, ids); SD.linkBillingFromStamdata(db, plan); G.resolveBillTo(db); S.relinkCarriedNotes(db); };
+  const shape = () => ({ k: db.customers.map((c) => c.name).sort(), v: db.visits.map((v) => [db.customers.find((c) => c.id === v.customerId).name, v.plannedDate, v.price].join()).sort(), r: db.routes.map((r) => [r.name, r.order.length]) });
+  const karin = () => db.customers.find((c) => c.name === 'Karin Test'); const adr = () => db.addresses.find((a) => a.customerId === karin().id);
+  imp(); const first = shape(); db.customerNotes.push({ id: 'n1', customerId: karin().id, addressId: adr().id, text: 'note' }); adr().obs = 'Løs hund'; karin().rememberNext = 'Tag stige';
+  S.registerVisit(db, admin, db.visits.find((v) => v.status === 'planlagt').id, { result: 'udfoert', opId: 'demo' });
+  S.clearCustomerData(db, admin); imp(); assert.deepEqual(shape(), first);
+  assert.deepEqual([db.customerNotes[0].customerId, db.customerNotes[0].addressId, adr().obs, karin().rememberNext, db.settings.carryObs], [karin().id, adr().id, 'Løs hund', 'Tag stige', undefined]);
+  assert.deepEqual(D.invoiceQueue(db.visits, db.invoiceLinks), []); const v = db.visits.find((x) => x.customerId === karin().id); S.registerVisit(db, admin, v.id, { result: 'udfoert', opId: 'ny' });
+  assert.deepEqual(D.invoiceQueue(db.visits, db.invoiceLinks).map((x) => x.id), [v.id]);
 });

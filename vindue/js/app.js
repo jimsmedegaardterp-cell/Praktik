@@ -2308,7 +2308,12 @@ document.addEventListener('click', async (e) => {
           db.routes.push({ id: S.uid('r'), name, employeeId: db.employees[0].id, intervalWeeks: iv, anchorDate: anchor }); n++; }
         S.audit(db, ui.user.id, 'route.createFromImport', '-', { n }); toast(`${n} ruter oprettet – tjek medarbejder og rytme under Admin`); break; }
       case 'clearCust': { const age = db.settings.lastBackupAt ? (Date.now() - Date.parse(db.settings.lastBackupAt)) / 60000 : Infinity; if (age >= 60) return toast('Tag backup først');
-        if (prompt(`Ryd ${db.customers.length} kunder, ${db.routes.length} ruter og ${db.visits.length} besøg? Opsætningen bevares.\n\nSkriv RYD for at fortsætte.`)?.trim().toUpperCase() !== 'RYD') return toast('Ikke ryddet');
+        // alt fra serveren skal være hentet og med i backuppen, før der ryddes (ellers kan en kunde og et besøg komme til at stå dobbelt)
+        if (syncer) { const sig = () => SY.hash([db.customers, db.agreements, db.visits.filter((v) => v.status !== 'planlagt'), db.invoiceLinks, db.customerNotes]); const h = sig(); await doSync(true);
+          if (syncInfo.status !== 'ok') return toast('Ikke ryddet: synkroniseringen er ikke færdig – prøv igen, når der er forbindelse');
+          if (sig() !== h) return toast('Ikke ryddet: der er lige kommet nye data fra en anden enhed – tag en ny backup først'); }
+        const open = invQueue().length;
+        if (prompt(`Ryd ${db.customers.length} kunder, ${db.routes.length} ruter og ${db.visits.length} besøg? Opsætningen bevares.${open ? `\n\n⚠ ${open} udførte besøg er ikke faktureret og forsvinder fra fakturakøen.` : ''}${syncer ? '\n\nTjek først, at alle andre telefoner og computere har været åbnet med forbindelse og viser, at de er synkroniseret.' : ''}\n\nSkriv RYD for at fortsætte.`)?.trim().toUpperCase() !== 'RYD') return toast('Ikke ryddet');
         const n = S.clearCustomerData(db, ui.user); await KV.del('vindue-optops'); await KV.del('vindue-optundo'); await KV.del('vindue-optorig'); await KV.del('vindue-optafter'); ui._optOps = []; ui._optLegacy = null; ui.opt = null; ui._google = {}; KV.set('vindue-gcache', {}).catch(() => {});
         save(); toast(`${n.customers} kunder ryddet – vælg filerne fra SkvizBiz`); break; }
       case 'agrAddr': return agrAddrDialog(id);
