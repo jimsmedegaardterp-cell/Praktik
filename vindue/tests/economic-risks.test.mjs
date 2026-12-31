@@ -180,14 +180,14 @@ test('kontrol af selve tjekket: manglende besøg, dobbelt besøg og ukendt refer
 // ---------- Fase 1 (valg A): beskyttelser ud over HUL 1–5 ----------
 const devA = { id: 'dev_a', name: 'iPhone A' }, devB = { id: 'dev_b', name: 'Mac B' };
 
-test('fare 7a: automatikken kører kun på én enhed – første enhed tager den, den anden laver ingen kald; kan flyttes', async () => {
+test('fare 7a: automatikken kører kun på den valgte enhed – den anden laver ingen kald; kan flyttes', async () => {
   const a = seedDb('2026-11-02'); a.settings.economic = { ...cfg }; const f = fakeEconomic({ dedupeInFlight: false });
-  const ids = done(a, 1); const t = Date.parse(a.visits.find((v) => v.id === ids[0]).completion.at) + 6 * 60e3;
-  assert.equal(S.claimAutoRunner(a.settings, devA), true); const b = clone(a); // B har hentet indstillingerne med A som automatik-enhed
+  const ids = done(a, 1); const t = Date.parse(a.visits.find((v) => v.id === ids[0]).completion.at) + 16 * 60e3;
+  S.moveAutoRunner(a.settings, devA, t - 11 * 60e3); const b = clone(a); // B har hentet valget af A
   await Promise.all([S.autoInvoice(a, admin, f.api(), { from: '2000-01-01', nowMs: t, device: devA }), S.autoInvoice(b, admin, f.api(), { from: '2000-01-01', nowMs: t, device: devB })]);
   assertExactlyOnce(f.st.booked, [...a.invoiceLinks, ...b.invoiceLinks], ids);
   assert.equal(b.invoiceLinks.length, 0, 'enhed B må ikke fakturere');
-  S.moveAutoRunner(b.settings, devB); assert.equal(S.claimAutoRunner(b.settings, devA), false); assert.equal(S.claimAutoRunner(b.settings, devB), true);
+  S.moveAutoRunner(b.settings, devB, t); assert.equal(S.mayRunAuto(b.settings, devA, t + 11 * 60e3), false); assert.equal(S.mayRunAuto(b.settings, devB, t + 11 * 60e3), true);
 });
 
 test('fare 7a: advarsel, når automatikken ikke har kørt (besøg venter i over 2 timer); månedskunder først efter månedsskifte', () => {
@@ -245,4 +245,44 @@ test('HUL 1 på tværs af enheder: et fejlet link prøves ikke igen, når en and
   a.invoiceLinks.push(clone(l2)); // A har hentet B's nye link, men endnu ikke B's ændring af l1
   await S.autoInvoice(a, admin, f.api(), { from: '2000-01-01', nowMs: Date.parse('2026-12-01T08:00:00Z') });
   assert.equal(l1.status, 'erstattet'); assertExactlyOnce(f.st.booked, b.invoiceLinks, vs.map((v) => v.id));
+});
+
+// ---------- #117 review (ChatGPT 8251191328) ----------
+const oldServer = (f) => new EconomicApi(async (op, p) => { if (op === 'findDraft') throw new Error('Ukendt handling'); return f.call(op, p); }, cfg);
+
+test('#117 R1: samme enhed, to samtidige faktureringer [a,b] og [a,b,c] (fx automatik + klik) → hvert besøg præcis én gang', async () => {
+  const db = seedDb('2026-11-02'); db.settings.economic = cfg; const f = fakeEconomic();
+  const c = db.customers[0]; const vs = db.visits.filter((v) => v.customerId === c.id && v.status === 'planlagt').slice(0, 3);
+  vs.forEach((v, i) => S.registerVisit(db, admin, v.id, { result: 'udfoert', opId: 's' + i, at: `2026-11-0${3 + i}T10:00:00Z` }));
+  const ids = vs.map((v) => v.id);
+  await Promise.all([S.approveAndBook(db, admin, ids.slice(0, 2), f.api(), { perCustomer: true }), S.approveAndBook(db, admin, ids, f.api(), { perCustomer: true })]);
+  assertExactlyOnce(f.st.booked, db.invoiceLinks, ids);
+});
+
+test('#117 R2: gammel serverfunktion (intet kladdeopslag) + tabt svar på [a,b] → reservationen bevares, ingen forældreløs kladde', async () => {
+  const db = seedDb('2026-11-02'); db.settings.economic = cfg; const f = fakeEconomic();
+  const c = db.customers[0]; const vs = db.visits.filter((v) => v.customerId === c.id && v.status === 'planlagt').slice(0, 3);
+  vs.forEach((v, i) => S.registerVisit(db, admin, v.id, { result: 'udfoert', opId: 'o' + i, at: `2026-11-0${3 + i}T10:00:00Z` }));
+  const ids = vs.map((v) => v.id); f.st.lose.createDraft = 1;
+  const [l1] = await S.approveAndBook(db, admin, ids.slice(0, 2), oldServer(f), { perCustomer: true }); assert.equal(l1.status, 'fejl');
+  const r = await S.approveAndBook(db, admin, ids, oldServer(f), { perCustomer: true });
+  assert.deepEqual(r.flatMap((l) => l.visitIds), [ids[2]], 'a og b må ikke tages med, når det ikke kan afgøres, om deres kladde findes'); assert.equal(l1.status, 'fejl');
+  await S.retryInvoice(db, admin, l1.id, oldServer(f)); await S.bookInvoice(db, admin, l1.id, oldServer(f)); // inden for 1 time: samme nøgle → samme kladde
+  assertExactlyOnce(f.st.booked, db.invoiceLinks, ids); assert.equal(Object.keys(f.st.drafts).length, 0, 'forældreløs kladde');
+});
+
+test('#117 R3: ingen automatisk overtagelse – to enheder uden valgt automatik-enhed fakturerer ikke; ny ejer venter 10 min; gammel ejer stopper efter synk', async () => {
+  const a = seedDb('2026-11-02'); a.settings.economic = { ...cfg }; const f = fakeEconomic({ dedupeInFlight: false });
+  const ids = done(a, 1); const t = Date.parse(a.visits.find((v) => v.id === ids[0]).completion.at) + 6 * 60e3;
+  const b = clone(a); // indstillingerne klones FØR nogen enhed er valgt
+  await Promise.all([S.autoInvoice(a, admin, f.api(), { from: '2000-01-01', nowMs: t, device: devA }), S.autoInvoice(b, admin, f.api(), { from: '2000-01-01', nowMs: t, device: devB })]);
+  assert.equal(f.st.calls.length, 0, 'ingen enhed må fakturere uden et udtrykkeligt valg');
+  S.moveAutoRunner(a.settings, devA, t); const b2 = clone(a); // A vælges; B henter valget
+  await S.autoInvoice(a, admin, f.api(), { from: '2000-01-01', nowMs: t + 5 * 60e3, device: devA }); assert.equal(f.st.calls.length, 0, 'ny ejer venter 10 min');
+  await Promise.all([S.autoInvoice(a, admin, f.api(), { from: '2000-01-01', nowMs: t + 11 * 60e3, device: devA }), S.autoInvoice(b2, admin, f.api(), { from: '2000-01-01', nowMs: t + 11 * 60e3, device: devB })]);
+  assertExactlyOnce(f.st.booked, [...a.invoiceLinks, ...b2.invoiceLinks], ids); assert.equal(b2.invoiceLinks.length, 0);
+  S.moveAutoRunner(b2.settings, devB, t + 20 * 60e3); a.settings.economic = { ...b2.settings.economic }; // flyttet til B; A har synkroniseret
+  assert.equal(S.mayRunAuto(a.settings, devA, t + 40 * 60e3), false, 'gammel ejer stopper');
+  assert.equal(S.mayRunAuto(b2.settings, devB, t + 25 * 60e3), false, 'B venter 10 min efter skiftet');
+  assert.equal(S.mayRunAuto(b2.settings, devB, t + 31 * 60e3), true);
 });

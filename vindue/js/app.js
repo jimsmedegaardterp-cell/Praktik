@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-31 #135';
+export const VERSION = '2026-12-31 #136';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -1819,7 +1819,9 @@ function remindDialog() {
 /** Hvilken enhed kører automatikken – og advarsel, hvis den ikke har kørt (#111 fare 7a). */
 function autoRunnerHtml() {
   const e = db.settings.economic || {}; const mine = e.autoDevice === thisDevice().id; const late = S.autoBacklog(db);
-  return (mine ? '<b>denne enhed</b>' : e.autoDevice ? `<b>${esc(e.autoDeviceName || 'en anden enhed')}</b> (ikke denne) <button class="small" data-act="autoHere">Kør automatikken her i stedet</button>` : 'den første admin-enhed, der åbner appen')
+  const wait = mine && !S.mayRunAuto(db.settings, thisDevice()) ? Math.ceil((Date.parse(e.autoDeviceAt) + S.AUTO_SETTLE_MS - Date.now()) / 60000) : 0;
+  return (mine ? `<b>denne enhed</b>${wait > 0 ? ` (starter om ${wait} min)` : ''}` : e.autoDevice ? `<b>${esc(e.autoDeviceName || 'en anden enhed')}</b> (ikke denne) <button class="small" data-act="autoHere">Kør automatikken her i stedet</button>`
+      : `<b class="bad">ingen enhed – automatikken er sat på pause</b> <button class="small pri" data-act="autoHere">Kør automatikken på denne enhed</button>`)
     + (late ? ` <span class="pill bad">${late} besøg venter i over 2 timer</span>` : '');
 }
 function faktura() {
@@ -2227,7 +2229,7 @@ document.addEventListener('click', async (e) => {
         const n = (st) => r.filter((l) => l.status === st).length; toast(real ? `${n('bogført')} faktura(er) bogført${n('kladde') ? ', ' + n('kladde') + ' kladde(r) mangler bogføring' : ''}${n('fejl') ? ', ' + n('fejl') + ' fejl' : ''}` : `${n('kladde')} kladde(r) oprettet${n('fejl') ? ', ' + n('fejl') + ' fejl' : ''}`); break; }
       case 'retry': { b.disabled = true; const l = await S.retryInvoice(db, ui.user, id, ecoApi()); if (ecoReal() && l.status === 'kladde') await S.bookInvoice(db, ui.user, id, ecoApi()); break; }
       case 'book': b.disabled = true; await S.bookInvoice(db, ui.user, id, ecoApi()); break;
-      case 'autoHere': if (!confirm('Lad denne enhed stå for automatisk fakturering? Den anden enhed stopper, når den har hentet ændringen.')) return; S.moveAutoRunner(db.settings, thisDevice()); break;
+      case 'autoHere': if (!confirm('Lad denne enhed stå for automatisk fakturering? Den starter om 10 minutter, så en anden enhed når at stoppe.')) return; S.moveAutoRunner(db.settings, thisDevice()); break;
       case 'pay': eco.simulatePayment(db.invoiceLinks.find((l) => l.id === id).invoiceNumber); await S.syncPayments(db, eco); break;
       case 'syncPay': try { await S.syncPayments(db, ecoApi(), ui.user); toast('Betalingsstatus hentet'); } catch (er) { toast('Fejl: ' + er.message); } break;
       case 'fakeInbound': return openDlg(`<h2>Simulér indgående SMS</h2><label><span>Fra nummer</span><select name="from">${db.customers.filter((c) => !c.deleted).map((c) => `<option value="${esc(c.phone)}">${esc(c.name)} (${esc(c.phone)})</option>`).join('')}<option value="+4599887766">Ukendt: +45 99 88 77 66</option></select></label><label><span>Tekst</span><input name="text" value="Det passer fint, tak!" required></label>`, (f) => { S.receiveSms(db, { providerId: S.uid('in'), from: f.from, text: f.text }); });
@@ -2624,9 +2626,8 @@ async function autoEconomic() {
   if (autoBusy || !ecoReal() || gate || !navigator.onLine) return; autoBusy = true;
   try {
     if (!db.settings.economic.autoFrom) { db.settings.economic.autoFrom = new Date().toISOString(); await save(); } // allerede slået til før denne version
-    const had = db.settings.economic.autoDevice; const api = ecoApi(); const r = await S.autoInvoice(db, ui.user, api, { from: db.settings.economic.autoFrom, device: thisDevice() });
-    if (!had && db.settings.economic.autoDevice) await save(); // denne enhed har taget automatikken
-    if (db.settings.economic.autoDevice !== thisDevice().id) return; // betalingsstatus hentes også kun på automatik-enheden
+    if (!S.mayRunAuto(db.settings, thisDevice())) return; // kun på den valgte automatik-enhed (#117 R3) – også betalingsstatus
+    const api = ecoApi(); const r = await S.autoInvoice(db, ui.user, api, { from: db.settings.economic.autoFrom, device: thisDevice() });
     const last = +(localStorage.getItem('vindue-paysync') || 0);
     if (Date.now() - last > 3 * 3600e3 && liveLinks().some((l) => l.status === 'bogført' && l.payment !== 'betalt')) { await S.syncPayments(db, api, ui.user); localStorage.setItem('vindue-paysync', String(Date.now())); r.push(1); }
     if (r.length) { await save(); softRender(); }

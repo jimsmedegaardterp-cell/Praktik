@@ -95,8 +95,15 @@ export function moveVisit(db, user, visitId, newDate, mode) {
  *  3) ved succes → 'kladde'; ved fejl → 'fejl' (kan genforsøges med SAMME nøgle)
  * Et besøg med et link i 'afventer'/'kladde'/'bogført' kan ikke komme i køen igen.
  */
-export async function approveInvoices(db, user, visitIds, economic, { perCustomer } = {}) {
+/** #117 R1: fakturahandlinger på samme enhed køres én ad gangen, så to samtidige kald (automatik + klik) ikke ser den samme tomme linkliste. */
+const invoiceLocks = new WeakMap();
+function serial(db, fn) { const run = (invoiceLocks.get(db) || Promise.resolve()).then(() => fn()); invoiceLocks.set(db, run.catch(() => {})); return run; }
+
+export async function approveInvoices(db, user, visitIds, economic, opts = {}) {
   require_(user, 'invoice.approve');
+  return serial(db, () => approveInvoicesNow(db, user, visitIds, economic, opts));
+}
+async function approveInvoicesNow(db, user, visitIds, economic, { perCustomer } = {}) {
   const queue = D.invoiceQueue(db.visits, db.invoiceLinks).filter((v) => visitIds.includes(v.id));
   // betaler = den kunde der faktureres (kan være en anden konto end leveringskunden)
   const payerOf = (v) => db.customers.find((c) => c.id === v.customerId)?.billTo || v.customerId;
@@ -128,7 +135,7 @@ async function settleOverlapping(db, user, ids, economic) {
   const blocked = new Set();
   for (const l of db.invoiceLinks.filter((x) => x.status === 'fejl' && !x.archived && x.visitIds.some((id) => ids.includes(id)))) {
     let found = false;
-    try { found = await lookupExisting(db, user, l, economic); }
+    try { found = await lookupExisting(db, user, l, economic, { strict: true }); }
     catch (e) { l.error = 'Kan ikke afstemmes endnu: ' + e.message; found = true; } // uafklaret → reservationen bevares
     if (found) l.visitIds.forEach((id) => blocked.add(id));
     else { Object.assign(l, { status: 'erstattet', error: null }); audit(db, user.id, 'invoice.replaced', l.id, { visitIds: l.visitIds }); }
@@ -136,8 +143,9 @@ async function settleOverlapping(db, user, ids, economic) {
   return blocked;
 }
 
-/** Findes linket allerede i e-conomic (bogført eller som kladde) via referencen SV-<id>? Opdaterer linket. Flere fund → fejl (intet gæt). */
-async function lookupExisting(db, user, link, economic) {
+/** Findes linket allerede i e-conomic (bogført eller som kladde) via referencen SV-<id>? Opdaterer linket. Flere fund → fejl (intet gæt).
+ *  strict: kan kladder ikke slås op (ældre serverfunktion), er fravær ikke bevist → fejl (#117 R2), så reservationen bevares. */
+async function lookupExisting(db, user, link, economic, { strict = false } = {}) {
   const ref = 'SV-' + link.id;
   if (economic.findBooked) {
     const f = await economic.findBooked(ref);
@@ -146,6 +154,7 @@ async function lookupExisting(db, user, link, economic) {
   }
   if (economic.findDraft) {
     const d = await economic.findDraft(ref);
+    if (d?.unsupported) { if (strict) throw new Error('kladder kan ikke slås op – læg den nye serverfunktion "economic" i Supabase'); return false; }
     if (d?.ambiguous) throw new Error(`${d.ambiguous} kladder har referencen ${ref} – slet de overskydende i e-conomic`);
     if (d?.draftNumber) { Object.assign(link, { status: 'kladde', draftNumber: d.draftNumber, error: null, ...(d.gross ? { gross: d.gross } : {}) }); audit(db, user.id, 'invoice.draftFound', link.id, { draftNumber: d.draftNumber }); return true; }
   }
@@ -192,15 +201,14 @@ const splitAddr = (a) => { const m = String(a?.street || '').match(/^(.*?),\s*(\
  * Kunder med "samlet pr. måned" faktureres samlet, når måneden er slut.
  */
 /**
- * #111 fare 7a: automatikken kører kun på ÉN enhed (deterministisk, ingen kapløb om en lås). Er ingen valgt, tager den første
- * admin-enhed, der kører den, opgaven (settings synkroniseres). Jim kan flytte den under Faktura. Returnerer true, hvis denne enhed kører.
+ * #111 fare 7a / #117 R3: automatikken kører kun på den ÉNE enhed, Jim udtrykkeligt har valgt (ingen automatisk overtagelse, som to
+ * enheder kunne gøre samtidig). Efter et valg eller skift venter den nye enhed AUTO_SETTLE_MS, så den gamle når at hente ændringen.
  */
-export function claimAutoRunner(settings, device) {
-  const e = settings.economic; if (!e || !device?.id) return false;
-  if (!e.autoDevice) Object.assign(e, { autoDevice: device.id, autoDeviceName: device.name || 'enhed', autoDeviceAt: now() });
-  return e.autoDevice === device.id;
+export const AUTO_SETTLE_MS = 10 * 60000;
+export function moveAutoRunner(settings, device, nowMs = Date.now()) { Object.assign(settings.economic, { autoDevice: device.id, autoDeviceName: device.name || 'enhed', autoDeviceAt: new Date(nowMs).toISOString() }); }
+export function mayRunAuto(settings, device, nowMs = Date.now()) {
+  const e = settings?.economic; return !!(e && device?.id && e.autoDevice === device.id && nowMs - (Date.parse(e.autoDeviceAt) || 0) >= AUTO_SETTLE_MS);
 }
-export function moveAutoRunner(settings, device) { Object.assign(settings.economic, { autoDevice: device.id, autoDeviceName: device.name || 'enhed', autoDeviceAt: now() }); }
 /** Besøg, som automatikken burde have faktureret for mere end `hours` timer siden (fx fordi den valgte enhed ikke har været åben). */
 export function autoBacklog(db, { nowMs = Date.now(), hours = 2, graceMin = 5 } = {}) {
   const from = db.settings.economic?.autoFrom; if (!from) return 0;
@@ -212,7 +220,7 @@ export function autoBacklog(db, { nowMs = Date.now(), hours = 2, graceMin = 5 } 
 
 export async function autoInvoice(db, user, economic, { nowMs = Date.now(), graceMin = 5, from, device } = {}) {
   if (!from) return []; // kun besøg færdigmeldt efter automatikken blev slået til (gamle/importerede er faktureret andetsteds)
-  if (device && !claimAutoRunner(db.settings, device)) return []; // en anden enhed kører automatikken
+  if (device && !mayRunAuto(db.settings, device, nowMs)) return []; // ikke den valgte automatik-enhed (eller venter efter skift)
   // #111 HUL 2: et link, der har stået i 'afventer' i over 5 min, blev afbrudt (appen lukket midt i kaldet) → genoptages som fejl;
   // genforsøget finder en evt. oprettet kladde via referencen
   for (const l of db.invoiceLinks) if (l.status === 'afventer' && !l.archived && (l.pendingAt || l.createdAt) >= from && nowMs - Date.parse(l.pendingAt || l.createdAt) > 5 * 60000) {
@@ -270,6 +278,9 @@ export async function registerOnSitePayment(db, user, link, economic) {
 
 export async function retryInvoice(db, user, linkId, economic) {
   require_(user, 'invoice.approve');
+  return serial(db, () => retryInvoiceNow(db, user, linkId, economic));
+}
+async function retryInvoiceNow(db, user, linkId, economic) {
   const link = db.invoiceLinks.find((l) => l.id === linkId);
   if (link.status !== 'fejl') return link;
   // #111 HUL 1: er besøgene faktureret i et andet link, må dette ikke prøves igen
