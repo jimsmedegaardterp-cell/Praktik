@@ -285,6 +285,33 @@ test('nyt besøg fra en medarbejder: kun på egen rute for en kunde, medarbejder
   assert.ok(!phS.pending(ph).some((r) => r.id === 'plan-lokal'), 'et nyt planlagt besøg skubbes ikke fra en medarbejder');
 });
 
+for (const variant of ['samme adgangsliste', 'forskellig adgangsliste']) test(`identitet: en serverrække med et andet id i data (${variant}) isoleres hos admin – ingen dublet, det andet besøg uændret; næste skrivning erstatter den`, async () => {
+  const { pc, pcS, ph, phS, server } = await twoDevices();
+  const [v1, v2] = pc.visits.filter((x) => x.routeId === 'r1' && x.status === 'planlagt');
+  const k1 = Object.keys(server.store.rows).find((k) => k.endsWith('|visit/' + v1.id)); const r2 = Object.values(server.store.rows).find((r) => r.kind === 'visit' && r.id === v2.id);
+  // som skrevet af en ældre/fejlbehæftet klient: række v1 indeholder v2's data
+  server.store.rows[k1] = { ...server.store.rows[k1], data: { ...r2.data, status: 'udfoert' }, emps: variant === 'samme adgangsliste' ? r2.emps : ['e1'], updated_at: new Date(Date.UTC(2026, 0, 1) + ++server.store.clock * 1000).toISOString() };
+  const before2 = JSON.stringify(pc.visits.find((x) => x.id === v2.id)); const before1 = JSON.stringify(pc.visits.find((x) => x.id === v1.id));
+  await pcS.sync(pc);
+  const ids = pc.visits.map((x) => x.id); assert.equal(new Set(ids).size, ids.length, 'ingen dublet-id');
+  assert.equal(JSON.stringify(pc.visits.find((x) => x.id === v2.id)), before2, 'det andet besøg er uændret'); assert.equal(JSON.stringify(pc.visits.find((x) => x.id === v1.id)), before1, 'besøget selv er uændret');
+  assert.ok(!Object.values(server.store.rows).find((r) => r.kind === 'visit' && r.id === v1.id).deleted, 'ingen sletning');
+  assert.ok(pcS.s.conflicts.some((c) => c.id === v1.id && /andet id i data/.test(c.note)), 'isolationen er logget');
+  pc.visits.find((x) => x.id === v1.id).note = 'rettet'; await pcS.sync(pc);
+  assert.equal(server.store.rows[k1].data.id, v1.id, 'næste skrivning erstatter den inkonsistente række');
+  await phS.sync(ph); const pids = ph.visits.map((x) => x.id); assert.equal(new Set(pids).size, pids.length, 'telefonen: ingen dublet');
+});
+
+test('identitet og planlægning i databasen: medarbejder kan ikke skrive et andet data-id eller oprette et planlagt besøg', async () => {
+  const { ph, phS, server } = await twoDevices(); const [v1, v2] = ph.visits.filter((x) => x.routeId === 'r1' && x.status === 'planlagt');
+  const r1 = Object.values(server.store.rows).find((r) => r.kind === 'visit' && r.id === v1.id);
+  await assert.rejects(phS.b.pushCas('o', [{ kind: 'visit', id: v1.id, data: { ...v2, note: 'x' }, deleted: false, emps: r1.emps, ver: r1.updated_at }]), /row-level/, 'opdatering med andet data-id');
+  const mk = (id, d) => ({ kind: 'visit', id, data: { ...v1, id, completion: { opId: id, by: 'e2' }, ...d }, deleted: false, emps: ['e2'], ver: null });
+  assert.deepEqual((await phS.b.pushCas('o', [mk('n7', { id: v2.id, status: 'udfoert' })]))[0], { ok: false, server: null }, 'oprettelse med andet data-id');
+  assert.deepEqual((await phS.b.pushCas('o', [mk('n8', { status: 'planlagt', completion: undefined })]))[0], { ok: false, server: null }, 'planlagt besøg');
+  assert.ok((await phS.b.pushCas('o', [mk('n9', { status: 'udfoert' })]))[0].ok, 'registreret besøg på egen rute');
+});
+
 test('ændret på to admin-enheder → ingen overskrivning uset: konflikten logges med begge versioner', async () => {
   const server = new SY.MemoryBackend(); const org = 'o';
   const a = seedDb('2026-11-02'); const aS = new SY.SyncEngine({ backend: server.as('admin'), state: { orgId: org }, role: 'admin' }); await aS.sync(a);

@@ -70,7 +70,9 @@ create trigger records_touch before insert or update on public.records for each 
 --    ikke indirekte kan ændre det, admins enhed beregner adgang ud fra; registrering (status, færdigmelding, fordeling, pris, ydelse,
 --    tillæg) kun til en højere rang (udført > forgæves > aflyst > udsat > planlagt – samme regel som appens fletning) og kun i eget
 --    navn – ellers beholdes serverens; medarbejderen sletter ikke besøg;
---  * nyt eller genskabt besøg fra en medarbejder: kun på egen rute, for en kunde medarbejderen allerede ser, og ikke i en andens navn.
+--  * nyt eller genskabt besøg fra en medarbejder: kun registreret (ikke planlagt), på egen rute, for en kunde medarbejderen allerede
+--    ser, og ikke i en andens navn;
+--  * identitet: postens id i data skal være rækkens id (krævet for besøg).
 -- Fordeling til en kollega (split) ved registrering er tilladt delegation; admins enhed giver kollegaen adgang ved næste synk.
 -- Bagudkompatibel: appen sender kun sådanne skrivninger; ældre app-versioner virker uændret (afvigelser ignoreres).
 create or replace function public.visit_rank(d jsonb) returns int language sql immutable as $$
@@ -92,6 +94,10 @@ begin
   elsif exists (select 1 from public.records x where x.org_id = new.org_id and x.kind = new.kind and x.id = new.id) then
     return new; -- findes allerede: databasen svarer 23505 (appen henter rækken og fletter)
   end if;
+  -- identitet: postens id i data er altid rækkens id (ellers forveksles/dubleres poster hos admin); for besøg skal det være der
+  if new.data is not null and (new.data ? 'id' or new.kind = 'visit') and (new.data ->> 'id') is distinct from new.id then
+    raise exception 'Postens id stemmer ikke med rækken' using errcode = '42501';
+  end if;
   if new.kind <> 'visit' then return new; end if;
   -- nyt/genskabt besøg: kun på egen rute, for en kunde medarbejderen ser, og ikke i en andens navn
   ok_new := exists (select 1 from public.records r where r.org_id = new.org_id and r.kind = 'route' and r.id = new.data ->> 'routeId'
@@ -100,7 +106,9 @@ begin
                     and not c.deleted and (c.emps is null or me = any(c.emps)))
         and coalesce(new.data -> 'completion' ->> 'by', me) = me;
   if tg_op = 'INSERT' then
-    if not ok_new then raise exception 'Medarbejder kan kun oprette besøg på egen rute for egne kunder' using errcode = '42501'; end if;
+    if not (ok_new and public.visit_rank(new.data) > 0) then -- medarbejder planlægger ikke: kun registrerede besøg kan oprettes
+      raise exception 'Medarbejder kan kun oprette registrerede besøg på egen rute for egne kunder' using errcode = '42501';
+    end if;
     return new;
   end if;
   if new.deleted then new.deleted := old.deleted; new.data := old.data; return new; end if; -- medarbejder sletter ikke besøg

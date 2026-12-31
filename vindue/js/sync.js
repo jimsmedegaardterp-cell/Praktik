@@ -7,6 +7,7 @@
 // Samlinger der er lister med id
 const LISTS = { customers: 'customer', addresses: 'address', agreements: 'agreement', routes: 'route', employees: 'employee', visits: 'visit',
   invoiceLinks: 'invoice', smsMessages: 'sms', audit: 'audit', customerNotes: 'note' };
+const LIST_KINDS = new Set(Object.values(LISTS));
 // Samlinger der er objekter (nøgle → værdi)
 const MAPS = { dayPlans: 'dayplan', vdraft: 'vdraft' };
 // Det medarbejdere må skrive (skal matche employee_may_write i schema.sql)
@@ -59,8 +60,9 @@ export function toRecords(db, todayIso) {
   return out;
 }
 
-/** Læg modtagne poster ind i db (overskriver lokalt; deleted fjerner). */
-export function applyRecords(db, rows) {
+/** Læg modtagne poster ind i db (overskriver lokalt; deleted fjerner). En række, hvis data-id ikke er rækkens id, anvendes ikke
+ * (den ville dublere/forveksle poster) – den lægges i `bad`, hvis givet. */
+export function applyRecords(db, rows, bad = null) {
   const byCol = Object.fromEntries(Object.entries(LISTS).map(([c, k]) => [k, c]));
   const mapCol = Object.fromEntries(Object.entries(MAPS).map(([c, k]) => [k, c]));
   for (const r of rows) {
@@ -70,6 +72,7 @@ export function applyRecords(db, rows) {
     if (r.kind === IMPORT_KIND) { db.imports ||= []; const i = db.imports.findIndex((x) => String(x.batchId) === r.id); if (r.deleted) { if (i >= 0) db.imports.splice(i, 1); } else if (i >= 0) db.imports[i] = r.data; else db.imports.push(r.data); continue; }
     if (mapCol[r.kind]) { const c = mapCol[r.kind]; db[c] ||= {}; if (r.deleted) delete db[c][r.id]; else db[c][r.id] = r.data; continue; }
     const col = byCol[r.kind]; if (!col) continue;
+    if (!r.deleted && String(r.data?.id) !== r.id) { bad?.push(r); continue; } // inkonsistent identitet → isoleres
     db[col] ||= []; const i = db[col].findIndex((x) => String(x.id) === r.id);
     if (r.deleted) { if (i >= 0) db[col].splice(i, 1); }
     else if (i >= 0) db[col][i] = r.data; else db[col].push(r.data);
@@ -240,6 +243,9 @@ export class SyncEngine {
             applyRecords(db, [{ kind: r.kind, id: r.id, deleted: true }]); delete this.s.hashes[k]; delete this.s.ver[k]; return;
           }
           const sv = x.server;
+          if (!sv.deleted && LIST_KINDS.has(r.kind) && String(sv.data?.id) !== r.id) { // serverrækken er inkonsistent → isolér, skriv lokal version
+            this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: 'local', note: `rækken på serveren har et andet id i data (${String(sv.data?.id)}) – erstattet`, local: r.deleted ? null : r.data, server: sv.data });
+            retry.push({ ...r, ver: sv.updated_at }); return; }
           // adgangen styres af admin: en medarbejder skriver altid med serverens aktuelle adgangsliste (aldrig en forældet lokal)
           const emps = this.role === 'admin' ? r.emps ?? null : sv.emps ?? null;
           // svaret på en tidligere skrivning gik tabt: serveren har allerede præcis enhedens version → ingen konflikt
@@ -290,9 +296,11 @@ export class SyncEngine {
     // færdigmeldte besøg fra en ældre rytme, som enheden ikke havde (slettet ved optimering): deres afløser i den nye rytme fjernes
     // (kun admin, og kun besøg admin har kendt og selv fjernet – ikke ved første hentning eller ændret adgang)
     const back = this.role !== 'admin' ? [] : incoming.filter((r) => r.kind === 'visit' && !r.deleted && isFinal(r.data) && !local.has(key(r)) && this.s.ver[key(r)]);
-    applyRecords(db, incoming);
+    const bad = []; applyRecords(db, incoming, bad);
+    for (const r of bad) this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: 'local', note: `rækken på serveren har et andet id i data (${String(r.data?.id)}) – ikke anvendt`, local: null, server: r.data });
     for (const r of back) { const g = dropReplacedOccurrence(db, r.data); if (!g) continue; if (g.removed) this._dropped = true; this.logConflict({ at: new Date().toISOString(), kind: 'visit', id: g.removed || r.id, take: 'server', note: g.note }); }
-    for (const r of rows) { const k = key(r); this.s.ver[k] = r.updated_at; if (r.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = rhash(r.data, r.emps ?? null); }
+    const badK = new Set(bad.map(key)); // isolerede rækker noteres ikke som kendt (næste lokale skrivning konflikter og erstatter dem)
+    for (const r of rows) { const k = key(r); if (badK.has(k)) continue; this.s.ver[k] = r.updated_at; if (r.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = rhash(r.data, r.emps ?? null); }
     for (const r of rows0) if (!this.s.lastPull || r.updated_at > this.s.lastPull) this.s.lastPull = r.updated_at;
     if (!this.s.lastPull) this.s.lastPull = new Date(0).toISOString();
     return incoming.length;
@@ -327,11 +335,12 @@ export class MemoryBackend {
   /** Som records_guard i databasen: hvad en medarbejder faktisk kan skrive på en række (null = afvist). */
   guard(orgId, r, old) {
     const as = (x) => ({ emps: x.emps ?? null, deleted: !!x.deleted, data: x.data ?? null });
+    if (this.role !== 'admin' && r.data && (r.kind === 'visit' || 'id' in r.data) && String(r.data.id) !== r.id) return null; // identitet
     if (this.role === 'admin' || r.kind !== 'visit') return old ? { ...as(r), emps: this.role === 'admin' ? r.emps ?? null : old.emps ?? null } : as(r);
     const okNew = (d) => { const route = this.store.rows[orgId + '|route/' + d?.routeId]; const cust = this.store.rows[orgId + '|customer/' + d?.customerId];
       return !!route && !route.deleted && route.data?.employeeId === this.emp && !!cust && !cust.deleted && (cust.emps == null || cust.emps.includes(this.emp))
         && (d?.completion?.by == null || d.completion.by === this.emp); };
-    if (!old) return okNew(r.data) ? as(r) : null;
+    if (!old) return okNew(r.data) && visitRank(r.data) > 0 ? as(r) : null; // medarbejder planlægger ikke
     const keep = as(old);
     if (r.deleted) return keep; // medarbejder sletter ikke besøg
     if (old.deleted || !old.data) return okNew(r.data) && visitRank(r.data) > 0 ? { ...as(r), emps: old.emps ?? null } : keep; // genskabt med registrering
