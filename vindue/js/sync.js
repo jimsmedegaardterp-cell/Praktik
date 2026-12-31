@@ -122,6 +122,7 @@ function mergeInvoice(L, Sv) {
   const rl = INV_RANK[L.status] ?? 0, rs = INV_RANK[Sv.status] ?? 0; const [win, other] = rs > rl ? [Sv, L] : [L, Sv]; const d = { ...win };
   if (L.archived || Sv.archived) { d.archived = true; d.archivedFrom = win.archivedFrom ?? other.archivedFrom; } // et gammelt regnskabs faktura må ikke vågne op i det nye
   for (const k of ['paymentRegistered', 'sentBy', 'invoiceNumber', 'draftNumber', 'gross']) if (d[k] == null && other[k] != null) d[k] = other[k];
+  if (win.status === other.status && other.released) d.released = true; // besøgene er frigivet på den anden enhed
   const rem = mergeHistory(Sv.reminders, L.reminders); if (rem.length) d.reminders = rem;
   // to forskellige bogførte numre for samme link = mulig dobbeltfaktura: begge bevares og vises
   const alt = [...new Set([...(L.altInvoiceNumbers || []), ...(Sv.altInvoiceNumbers || []), L.invoiceNumber, Sv.invoiceNumber])].filter((n) => n != null && n !== d.invoiceNumber).sort((a, b) => a - b);

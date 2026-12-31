@@ -20,6 +20,7 @@ test('fletning: arkivering, påmindelser og kontantmarkering tabes ikke; to fakt
   assert.deepEqual(m.reminders.map((r) => r.at), ['1', '2']); assert.equal(m.paymentRegistered.amount, 5);
   for (const [a, b] of [[10, 11], [11, 10]]) { const x = result({ ...booked, invoiceNumber: a }, { ...booked, invoiceNumber: b }); assert.deepEqual([x.invoiceNumber, ...x.altInvoiceNumbers].sort(), [10, 11]); }
   assert.equal(result(booked, booked).altInvoiceNumbers, undefined);
+  for (const [x, y] of [[{ released: true }, {}], [{}, { released: true }]]) assert.equal(result({ status: 'krediteret', ...x }, { status: 'krediteret', ...y }).released, true, 'frigivelsen må ikke tabes');
 });
 
 test('to enheder: A bogfører, mens B (usynket) har en fejl på samme link → bogført overalt, og besøget kommer ikke i køen igen – begge synk-rækkefølger', async () => {
