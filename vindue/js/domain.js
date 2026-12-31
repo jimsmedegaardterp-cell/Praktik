@@ -299,6 +299,8 @@ export function agreementFitsRoute(agreement, route) {
   if (!route || !agreement.intervalWeeks) return true;
   return routeRuns(route, agreement.anchorDate) && agreement.intervalWeeks % route.intervalWeeks === 0;
 }
+/** Besøg flyttet i hånden "kun denne gang" (moveVisit keep / ferieflytning): datoen er et bevidst valg og ligger fast (som services.movableVisit). */
+export const handMoved = (v) => (v.history || []).some((h) => h.action === 'flyttet');
 /** Enkeltbesøg ("Ikke fast"-kunder eller ekstra besøg). Id indeholder dato → samme dag kan ikke bookes to gange. */
 export function manualVisit(agreement, dateIso, existing = []) {
   const id = `${agreement.id}@${dateIso}`;

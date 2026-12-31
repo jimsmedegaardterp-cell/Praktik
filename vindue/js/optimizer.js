@@ -53,6 +53,16 @@ function occN(a, anchor, n, end, slack, wrap = (p) => p) {
  */
 export function buildProblem(db, opts = {}) {
   const o = { ...DEFAULTS, ...opts }; const free = o.mode === 'free'; const start = o.start; const H = Math.max(28, Math.round(o.horizonDays / 28) * 28); const end = D.addDays(start, H - 1); const closed = db.closedDays || [];
+  // Lukkedage (#109): motoren regner i "rytmerum" (hverdage). Med transportbåndet (appens standard) kører den k-te hverdag på den
+  // k-te åbne dag – samme besøg pr. dag, kun datoen rykker – så alt, der dannes ud fra rytmen, ligger rigtigt. Et LÅST besøg – ekstra
+  // enkeltbesøg (D.manualVisit) eller flyttet i hånden "kun denne gang" (D.handMoved) – har derimod en faktisk dato, som er Jims valg;
+  // den føres tilbage med båndets egen inverse (D.rhythmFor; før båndets start bruges datoen som den er). Ligger et låst besøg på en
+  // lukkedag/weekend, deler det ikke dag med nogen motordag: det holdes ude af motoren (appens dagsskøn tæller det på sin egen dato).
+  // Uden båndet ignoreres lukkedage bevidst (en engangsferie må ikke flytte kunder permanent). shiftFrom i opts holder
+  // beregnings-workeren i takt med appen.
+  if ('shiftFrom' in o) D.setHolidayShift(o.shiftFrom);
+  const conv = !!D.holidayShiftFrom(); const invMemo = new Map();
+  const inv = (p) => { if (!conv) return p; let r = invMemo.get(p); if (r === undefined) { r = D.rhythmFor(p, closed); invMemo.set(p, r); } return r; }; // faktisk dato → motorens hverdag
   // ring: efter slutningen → starten (H er hele uger, så ugedagen bevares). Fri tilstand: lineær (som den rigtige kalender) – besøg efter
   // slutningen lander på "hale-dage", der kun tæller kørsel/overtid; ellers ville ringen fylde de første dage med besøg, der i virkeligheden kommer efter perioden.
   const wrap = free && o.linear !== false ? (p) => p : (p) => { while (p > end) p = D.addDays(p, -H); return p; };
@@ -62,7 +72,8 @@ export function buildProblem(db, opts = {}) {
   const ptOf = (addressId) => { const a = addrById.get(addressId); if (a?.lat == null) return -1; if (!ptIdx.has(addressId)) { ptIdx.set(addressId, pts.length); pts.push({ lat: a.lat, lng: a.lng }); } return ptIdx.get(addressId); };
   // Rutens dage = de dage ruten faktisk har planlagte besøg i kalenderen (rutens egen dato/rytme kun hvis den ingen besøg har)
   const visDays = new Map(); const hi = D.addDays(end, o.windowFwd);
-  const rd = (v) => (v.manual ? v.plannedDate : wkday(v.rhythmDate || v.plannedDate)); // rytmedagen (uden helligdagsflytning)
+  const locked = (v) => v.manual || D.handMoved(v); const offDay = (v) => conv && locked(v) && D.isClosedDay(v.plannedDate, closed); // låst besøg på lukkedag/weekend
+  const rd = (v) => (locked(v) ? inv(v.plannedDate) : wkday(v.rhythmDate || v.plannedDate)); // rytmedagen (uden helligdagsflytning); låst besøg: se inv
   for (const v of db.visits) { if (!v.routeId || !(v.status === 'planlagt' || v.status === 'udsat')) continue; const d = rd(v); if (d < D.addDays(start, -o.windowBack) || d > hi) continue; if (!visDays.has(v.routeId)) visDays.set(v.routeId, new Set()); visDays.get(v.routeId).add(d); }
   // ruteflytning gælder en "rutedag" = rutens kunder med samme dag i rutens rytme (nøgle `${ruteId}@${dag i rytmen}`)
   const shifts = o.routeShifts || {}; const BASE = '2000-01-03';
@@ -76,16 +87,18 @@ export function buildProblem(db, opts = {}) {
   const routeById = new Map(routes.map((r) => [r.id, r]));
   // flytbare: aktive faste aftaler på en ikke-udelukket rute, med koordinater
   const groups = new Map(); const skipped = [];
+  // en aftale med et kommende besøg, der er flyttet i hånden, flyttes ikke: Gennemfør genskaber hele serien og ville slette Jims valg
+  const pinnedAg = new Set(db.visits.filter((v) => (v.status === 'planlagt' || v.status === 'udsat') && v.plannedDate >= start && !v.manual && D.handMoved(v)).map((v) => v.agreementId));
   for (const a of db.agreements) {
     const why = !a.active ? 'aftalen er ikke aktiv' : !a.intervalWeeks ? 'ikke fast interval' : !a.routeId && !free ? 'ikke på en fast rute' : ign.has(a.routeId) ? 'ruten udføres af en anden og tæller ikke med' : excl.has(a.routeId) ? 'ruten er sat til "flyttes ikke"'
-      : !free && !routeById.has(a.routeId) ? 'ruten mangler dato/interval' : null;
+      : !free && !routeById.has(a.routeId) ? 'ruten mangler dato/interval' : pinnedAg.has(a.id) ? 'har et besøg, der er flyttet i hånden – det bevares, så kunden flyttes ikke' : null;
     if (why) { skipped.push({ agreementId: a.id, addressId: a.addressId, customerId: a.customerId, routeId: a.routeId, why }); continue; }
     // samme adresse + rute + samme næste dato flyttes samlet; aftaler med forskellige datoer flyttes hver for sig
     const fp = firstPlanned(a); const k = a.addressId + '|' + (free ? '' : a.routeId) + '|' + (fp ? rd(fp) : nextRhythm(a, start)); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(a);
   }
   const movable = new Set([...groups.values()].flat().map((a) => a.id));
-  const live = (v) => (v.status === 'planlagt' || v.status === 'udsat') && rd(v) >= start && rd(v) <= end;
-  const isMovableVisit = (v) => movable.has(v.agreementId) && !v.manual && v.status === 'planlagt';
+  const live = (v) => (v.status === 'planlagt' || v.status === 'udsat') && !offDay(v) && rd(v) >= start && rd(v) <= end;
+  const isMovableVisit = (v) => movable.has(v.agreementId) && !locked(v) && v.status === 'planlagt';
   const fixed = db.visits.filter((v) => live(v) && !isMovableVisit(v) && !ign.has(v.routeId)).map((v) => ({ date: rd(v), pt: ptOf(v.addressId), min: (v.durationMin ?? 15) + (o.stopMin || 0), visitId: v.id }));
   const items = [];
   for (const [key, ags] of groups) {

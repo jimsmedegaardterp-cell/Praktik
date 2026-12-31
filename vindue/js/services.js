@@ -984,6 +984,26 @@ export function optApplyCheck(db, user, fm, { startIso, untilIso, todayIso, leve
   return { violations: violations.sort((p, q) => (p.d < q.d ? -1 : 1)), diag: diag.sort((p, q) => (p.d < q.d ? -1 : 1)), after, base };
 }
 
+/** #114: øjebliksbillede af besøgenes datoer før et manuelt valg; changedDates giver bagefter de datoer, valget faktisk har lagt
+ *  planlagte/udsatte besøg på (flyttede og nye besøg – også senere besøg ved en permanent flytning). */
+export const dateSnap = (db) => new Map(db.visits.map((v) => [v.id, v.plannedDate]));
+export const changedDates = (db, snap) => [...new Set(db.visits.filter((v) => (v.status === 'planlagt' || v.status === 'udsat') && snap.get(v.id) !== v.plannedDate).map((v) => v.plannedDate))].sort();
+/** #114: bevidste manuelle valg må gå over grænsen – appen advarer uden at blokere. De af `dates`, hvis tid (arbejde + kørsel,
+ *  samme mål som kapacitetskontrollen) er over capMin: [{ d, total, over }]. */
+export function overCapDays(db, dates, capMin, measure = {}) {
+  const out = [];
+  for (const d of [...new Set(dates)].filter(Boolean).sort()) { const t = Math.round(dayTotals(db, d, d, measure)[d]?.total || 0); if (t > capMin) out.push({ d, total: t, over: t - capMin }); }
+  return out;
+}
+
+/** Faktiske datoer i [fromIso, toIso], hvor arbejdet FØR kørsel allerede er over capMin (fx bevidste manuelle valg). Det er tilladt –
+ *  appen advarer uden at blokere, og optimeringen må ikke gøre dem værre (optApplyCheck). Samme mål som kalenderens dagsskøn
+ *  (dayTotals: tillæg tæller med, ét stop pr. adresse). [{ date, work, over }] */
+export function overWorkDays(db, fromIso, toIso, capMin, measure = {}) {
+  return Object.entries(dayTotals(db, fromIso, toIso, { ...measure, start: null })).filter(([, x]) => x.work > capMin)
+    .sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([date, x]) => ({ date, work: x.work, over: x.work - capMin }));
+}
+
 /** Perioder med lukkede hverdage (til visning). */
 export function holidayPeriods(db, fromIso, toIso) {
   const isWk = (d) => D.weekday(d) < 5; const days = []; for (let d = fromIso; d <= toIso; d = D.addDays(d, 1)) if (isWk(d) && D.isClosedDay(d, db.closedDays || [])) days.push(d);
