@@ -114,9 +114,10 @@ const mergeHistory = (a = [], b = []) => { const seen = new Set(); const out = [
 const autoAt = (d) => Date.parse(d?.settings?.economic?.autoDeviceAt) || 0;
 /**
  * Fakturalinks: en senere fase i e-conomic må ikke rulles tilbage af en ændring på en anden enhed (ellers kan samme besøg faktureres igen).
- * krediteret (kun fra bogført) > bogført > annulleret (kladden er bevist slettet) > kladde > afventer > fejl > kobling > erstattet.
+ * krediteret (kun fra bogført) > bogført > annulleret (kladden er bevist slettet) > kladde > erstattet > afventer > fejl > kobling.
+ * erstattet slår afventer/fejl, fordi serveren har spærret referencen for altid (#118 valg B): den kan ikke længere blive til en kladde.
  */
-const INV_RANK = { erstattet: 0, kobling: 1, fejl: 2, afventer: 3, kladde: 4, annulleret: 5, bogført: 6, krediteret: 7 };
+const INV_RANK = { kobling: 0, fejl: 1, afventer: 2, erstattet: 3, kladde: 4, annulleret: 5, bogført: 6, krediteret: 7 };
 function mergeInvoice(L, Sv) {
   const rl = INV_RANK[L.status] ?? 0, rs = INV_RANK[Sv.status] ?? 0; const [win, other] = rs > rl ? [Sv, L] : [L, Sv]; const d = { ...win };
   if (L.archived || Sv.archived) { d.archived = true; d.archivedFrom = win.archivedFrom ?? other.archivedFrom; } // et gammelt regnskabs faktura må ikke vågne op i det nye

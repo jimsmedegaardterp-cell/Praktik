@@ -262,3 +262,110 @@ grant execute on function public.is_member(uuid) to authenticated;
 grant execute on function public.is_admin(uuid) to authenticated;
 grant execute on function public.my_employee(uuid) to authenticated;
 grant execute on function public.mfa_ok() to authenticated;
+
+-- ===== Lås mod dobbeltfakturering (#118 valg B) =====
+-- Før en kladde oprettes i e-conomic, reserveres ALLE gruppens besøg i én transaktion: ét besøg kan kun høre til én reference (SV-<link-id>).
+-- Referencen har også en tidsbegrænset lås (lease), så kun ét kald ad gangen kan oprette eller frigive den. En frigivet reference kan aldrig
+-- bruges igen. Tabellerne skrives kun gennem funktionerne herunder (kaldes af serverfunktionen "economic" med brugerens egen session).
+-- agreement = e-conomics aftalenummer, så prøveregnskab og rigtigt regnskab ikke blandes. Kun id'er – ingen kundeoplysninger.
+create table if not exists public.invoice_refs (
+  org_id uuid not null references public.orgs(id) on delete cascade,
+  agreement text not null,
+  ref text not null,
+  visit_ids text[] not null default '{}',
+  state text not null default 'aktiv' check (state in ('aktiv', 'frigives', 'frigivet')),
+  reason text check (reason in ('erstattet', 'annulleret', 'krediteret')),
+  lease uuid,
+  lease_until timestamptz,
+  updated_by uuid,
+  updated_at timestamptz not null default now(),
+  primary key (org_id, agreement, ref)
+);
+create table if not exists public.invoice_visits (
+  org_id uuid not null,
+  agreement text not null,
+  visit_id text not null,
+  ref text not null,
+  primary key (org_id, agreement, visit_id),
+  foreign key (org_id, agreement, ref) references public.invoice_refs(org_id, agreement, ref) on delete cascade
+);
+alter table public.invoice_refs enable row level security;
+alter table public.invoice_visits enable row level security;
+revoke all on public.invoice_refs, public.invoice_visits from public, anon, authenticated;
+grant select on public.invoice_refs, public.invoice_visits to authenticated;
+drop policy if exists invoice_refs_select on public.invoice_refs;
+create policy invoice_refs_select on public.invoice_refs for select to authenticated using (public.is_admin(org_id));
+drop policy if exists invoice_visits_select on public.invoice_visits;
+create policy invoice_visits_select on public.invoice_visits for select to authenticated using (public.is_admin(org_id));
+
+-- Fælles indgang: kun admin (med to-trinslogin), og ét kald ad gangen pr. firma og regnskab
+create or replace function public.invoice_enter(o uuid, a text) returns void language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_admin(o) then raise exception 'Kun admin kan fakturere' using errcode = '42501'; end if;
+  if coalesce(a, '') = '' then raise exception 'Aftalenummer mangler'; end if;
+  perform pg_advisory_xact_lock(hashtextextended('invoice:' || o::text || ':' || a, 0));
+end $$;
+
+-- Reservér: { state: ok, lease } | { state: busy, until } | { state: released, reason } | { state: conflict, refs } | { state: mismatch }
+create or replace function public.invoice_reserve(o uuid, a text, r text, visits text[]) returns jsonb language plpgsql security definer set search_path = public as $$
+declare x public.invoice_refs; v text[]; c text[]; l uuid := gen_random_uuid(); t timestamptz;
+begin
+  perform public.invoice_enter(o, a); t := clock_timestamp();
+  select array_agg(distinct i order by i) into v from unnest(visits) i where i <> '';
+  if v is null or cardinality(v) > 500 or coalesce(r, '') = '' then raise exception 'Ugyldig reservation'; end if;
+  select * into x from public.invoice_refs where org_id = o and agreement = a and ref = r;
+  if found then
+    if x.state = 'frigivet' then return jsonb_build_object('state', 'released', 'reason', x.reason); end if;
+    if x.lease_until > t then return jsonb_build_object('state', 'busy', 'until', x.lease_until); end if;
+    if x.visit_ids <> '{}' and x.visit_ids <> v then return jsonb_build_object('state', 'mismatch'); end if;
+  end if;
+  select array_agg(distinct i.ref order by i.ref) into c from public.invoice_visits i where i.org_id = o and i.agreement = a and i.visit_id = any(v) and i.ref <> r;
+  if c is not null then return jsonb_build_object('state', 'conflict', 'refs', to_jsonb(c)); end if; -- alt eller intet
+  insert into public.invoice_refs(org_id, agreement, ref, visit_ids, lease, lease_until, updated_by) values (o, a, r, v, l, t + interval '10 minutes', auth.uid())
+    on conflict (org_id, agreement, ref) do update set state = 'aktiv', visit_ids = excluded.visit_ids, lease = excluded.lease, lease_until = excluded.lease_until, updated_by = excluded.updated_by, updated_at = t;
+  insert into public.invoice_visits(org_id, agreement, visit_id, ref) select o, a, i, r from unnest(v) i on conflict do nothing;
+  return jsonb_build_object('state', 'ok', 'lease', l);
+end $$;
+
+-- Udfaldet er kendt (oprettet, eller afvist af e-conomic): låsen slippes, reservationen består. Ved timeout kaldes den IKKE – så udløber låsen selv.
+create or replace function public.invoice_done(o uuid, a text, r text, l uuid) returns void language plpgsql security definer set search_path = public as $$
+begin
+  perform public.invoice_enter(o, a);
+  update public.invoice_refs set lease = null, lease_until = null, updated_at = clock_timestamp() where org_id = o and agreement = a and ref = r and lease = l;
+end $$;
+
+-- Frigivelse i to trin: begin spærrer referencen, serverfunktionen kontrollerer i e-conomic, og end afgør det.
+create or replace function public.invoice_release_begin(o uuid, a text, r text) returns jsonb language plpgsql security definer set search_path = public as $$
+declare x public.invoice_refs; l uuid := gen_random_uuid(); t timestamptz;
+begin
+  perform public.invoice_enter(o, a); t := clock_timestamp();
+  if coalesce(r, '') = '' then raise exception 'Ugyldig reference'; end if;
+  select * into x from public.invoice_refs where org_id = o and agreement = a and ref = r;
+  if found and x.state = 'frigivet' then return jsonb_build_object('state', 'released', 'reason', x.reason); end if;
+  if found and x.lease_until > t then return jsonb_build_object('state', 'busy', 'until', x.lease_until); end if;
+  insert into public.invoice_refs(org_id, agreement, ref, state, lease, lease_until, updated_by) values (o, a, r, 'frigives', l, t + interval '10 minutes', auth.uid())
+    on conflict (org_id, agreement, ref) do update set state = 'frigives', lease = excluded.lease, lease_until = excluded.lease_until, updated_by = excluded.updated_by, updated_at = t;
+  return jsonb_build_object('state', 'ok', 'lease', l);
+end $$;
+-- why = null: ikke frigivet (findes stadig i e-conomic). Returnerer false, hvis låsen er udløbet og overtaget af et andet kald.
+create or replace function public.invoice_release_end(o uuid, a text, r text, l uuid, why text) returns boolean language plpgsql security definer set search_path = public as $$
+begin
+  perform public.invoice_enter(o, a);
+  if why is null then
+    update public.invoice_refs set state = 'aktiv', lease = null, lease_until = null, updated_at = clock_timestamp() where org_id = o and agreement = a and ref = r and lease = l and state = 'frigives';
+    return found;
+  end if;
+  update public.invoice_refs set state = 'frigivet', reason = why, lease = null, lease_until = null, updated_at = clock_timestamp() where org_id = o and agreement = a and ref = r and lease = l and state = 'frigives' and lease_until > clock_timestamp();
+  if not found then return false; end if;
+  delete from public.invoice_visits where org_id = o and agreement = a and ref = r;
+  return true;
+end $$;
+revoke all on function public.invoice_enter(uuid, text) from public, anon, authenticated;
+revoke all on function public.invoice_reserve(uuid, text, text, text[]) from public, anon;
+revoke all on function public.invoice_done(uuid, text, text, uuid) from public, anon;
+revoke all on function public.invoice_release_begin(uuid, text, text) from public, anon;
+revoke all on function public.invoice_release_end(uuid, text, text, uuid, text) from public, anon;
+grant execute on function public.invoice_reserve(uuid, text, text, text[]) to authenticated;
+grant execute on function public.invoice_done(uuid, text, text, uuid) to authenticated;
+grant execute on function public.invoice_release_begin(uuid, text, text) to authenticated;
+grant execute on function public.invoice_release_end(uuid, text, text, uuid, text) to authenticated;

@@ -17,7 +17,7 @@ import { showRouteMap } from './map.js';
 import * as KV from './store.js';
 import * as O from './optimizer.js';
 
-export const VERSION = '2026-12-31 #141';
+export const VERSION = '2026-12-31 #142';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -1837,7 +1837,7 @@ function invButtons(l, drafts) {
   if (l.status === 'kobling') return `<button class="pri" data-act="ecoLink" data-id="${l.customerId}">Vælg kunde</button>`;
   if (l.status === 'kladde') return l.missing ? b('draftGone', 'Læg besøgene i køen igen') : drafts ? '<span class="small mute">Bogfør i e-conomic</span>' : b('book', 'Bogfør & send', '');
   if (l.status === 'bogført') return b('credited', 'Krediteret …') + (l.payment !== 'betalt' && !ecoReal() ? ' ' + b('pay', 'Simulér betaling') : '');
-  return l.status === 'krediteret' ? (l.released ? '' : b('creditRelease', 'Fakturér besøgene igen') + ' ') + b('creditUndo', 'Fortryd') : '';
+  return l.status === 'krediteret' ? (l.released ? '' : b('creditRelease', 'Fakturér besøgene igen') + ' ' + b('creditUndo', 'Fortryd')) : '';
 }
 /** Kontant modtaget på stedet: Jim registrerer det i hånden i e-conomic (#111 fare 14). */
 function cashCard() {
@@ -2276,8 +2276,8 @@ document.addEventListener('click', async (e) => {
       case 'ecoLink': try { await ecoLinkDialog(id); } catch (er) { toast('Fejl: ' + er.message); } return;
       case 'ecoPush': try { await ecoPushDialog(id); } catch (er) { toast('Fejl: ' + er.message); } return;
       case 'cashDone': S.markCashRegistered(db, ui.user, id); break;
-      case 'credited': if (!confirm('Har du lavet en kreditnota for hele fakturaen i e-conomic? Appen laver den ikke.')) return; S.markCredited(db, ui.user, id); break;
-      case 'creditRelease': if (!confirm('Læg besøgene i faktureringskøen igen? De faktureres kun, når du selv trykker – ret først prisen, hvis den var forkert.')) return; S.markCredited(db, ui.user, id, { release: true }); break;
+      case 'credited': if (!confirm('Har du lavet en kreditnota for hele fakturaen i e-conomic? Appen laver den ikke.')) return; await S.markCredited(db, ui.user, id); break;
+      case 'creditRelease': if (!confirm('Læg besøgene i faktureringskøen igen? De faktureres kun, når du selv trykker – ret først prisen, hvis den var forkert. Kan ikke fortrydes.')) return; await S.markCredited(db, ui.user, id, { release: true, economic: ecoApi() }); break;
       case 'creditUndo': S.undoCredited(db, ui.user, id); break;
       case 'draftGone': if (!confirm('Er kladden slettet i e-conomic og IKKE bogført? Så lægges besøgene i køen igen (faktureres kun i hånden).')) return; await S.releaseDraft(db, ui.user, id, ecoApi()); break;
       case 'book': b.disabled = true; await S.bookInvoice(db, ui.user, id, ecoApi()); break;
