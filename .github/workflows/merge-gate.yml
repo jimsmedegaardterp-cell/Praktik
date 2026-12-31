@@ -1,0 +1,143 @@
+# Merge-gate (docs/merge-gate.md). pull_request_target = workflowet og scripts køres altid fra main,
+# så en PR ikke kan ændre sin egen kontrol. Resultaterne sættes som commit-statusser på PR'ens head-SHA
+# af gate-appen (GitHub App, nøgle i miljøet "merge-gate", som kun main må bruge):
+#   gate/test og gate/codex-review (gate/policy sættes af merge-gate-policy.yml) – alle tre er påkrævede i rulesettet "main-gate".
+# PR'ens kode køres kun i jobbet "tests-runner", som hverken har secrets eller skrive-rettigheder.
+name: merge-gate
+on:
+  pull_request_target:
+    branches: [main] # kun PR'er mod main (statusser er pr. commit – andre baser må ikke kunne sætte dem)
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited] # edited: kun base-skift (se jobbene)
+permissions: {}
+concurrency: # kørsler for samme commit køres én ad gangen og afbrydes aldrig: et blokerende fund skrives, før næste kørsel læser historikken
+  group: gate-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: false
+jobs:
+  start:
+    name: gate-start
+    if: github.event.pull_request.head.repo.full_name == github.repository && (github.event.action != 'edited' || github.event.changes.base)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: merge-gate
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (main)
+        with:
+          persist-credentials: false
+      - id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.GATE_CLIENT_ID }}
+          private-key: ${{ secrets.GATE_APP_KEY }}
+          permission-statuses: write
+      - name: Gamle resultater på denne commit → pending (fail-closed)
+        env:
+          STATUS_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node .github/scripts/gate.mjs start
+
+  tests:
+    name: tests-runner
+    needs: start
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {} # ingen token-rettigheder og ingen secrets: her køres PR'ens kode
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: node --test vindue/tests/*.mjs .github/scripts/*.test.mjs
+      - name: RLS-test mod PostgreSQL (obligatorisk – mangler eller fejler scriptet, fejler trinnet)
+        run: vindue/supabase/test/run.sh
+
+  review:
+    name: codex-run
+    needs: start
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft &&
+      (github.event.action != 'edited' || github.event.changes.base)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: merge-gate
+    permissions:
+      contents: read
+    outputs:
+      final_message: ${{ steps.codex.outputs.final-message }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (main: regler, prompt, skema)
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (PR'ens kode – kun til læsning)
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Diff og prompt
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          git -C pr diff "$BASE_SHA...$HEAD_SHA" > pr.diff
+          git -C pr diff --name-only "$BASE_SHA...$HEAD_SHA" > pr-files.txt
+          node .github/scripts/gate.mjs prompt > codex-prompt.md
+          wc -l pr.diff pr-files.txt codex-prompt.md
+      - name: Codex (read-only)
+        id: codex
+        uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          prompt-file: codex-prompt.md
+          output-schema-file: .github/codex/review-schema.json
+          permission-profile: ":read-only"
+          safety-strategy: drop-sudo
+
+  verdict:
+    name: verdict-runner
+    needs: [start, tests, review]
+    if: >-
+      always() && needs.start.result == 'success' && github.event.pull_request.head.repo.full_name == github.repository &&
+      (needs.tests.result != 'skipped' || needs.review.result != 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: merge-gate
+    permissions:
+      contents: read
+      issues: write # kommentar med fundene
+      statuses: read # historik: blokerende fund er klæbende pr. commit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (main)
+        with:
+          persist-credentials: false
+      - id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.GATE_CLIENT_ID }}
+          private-key: ${{ secrets.GATE_APP_KEY }}
+          permission-statuses: write
+      - name: Afgørelse (deterministisk)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          STATUS_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          TESTS_RESULT: ${{ needs.tests.result }}
+          REVIEW_RESULT: ${{ needs.review.result }}
+          CODEX_OUT: ${{ needs.review.outputs.final_message }}
+          APP_LOGIN: ${{ steps.app.outputs.app-slug }}[bot] # kun gate-appens egne statusser tæller i historikken
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node .github/scripts/gate.mjs verdict

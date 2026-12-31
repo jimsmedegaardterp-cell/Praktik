@@ -1,0 +1,14 @@
+# Signal til merge-gate-policy.yml, når et review afgives eller afvises. Workflows udløst af pull_request_review kører
+# PR'ens version uden adgang til gate-nøglerne; derfor gør dette job intet selv. Policy-workflowet (workflow_run, fra
+# main) genberegner alt ud fra GitHubs aktuelle tilstand og stoler ikke på noget fra denne kørsel.
+name: merge-gate-review-ping
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+permissions: {}
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "review-hændelse – merge-gate-policy genberegner"
