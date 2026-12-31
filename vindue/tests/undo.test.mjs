@@ -258,3 +258,21 @@ test('slettet gang i den forlængelse, operationen selv dannede, kommer ikke ige
   assert.ok(!mine.some((d) => Math.abs(D.diffDays(d, ext[0].rhythmDate)) <= 14), 'den slettede gang kommer ikke igen');
   assert.ok(mine.some((d) => Math.abs(D.diffDays(d, ext[1].rhythmDate)) <= 14), 'de øvrige i forlængelsen fyldes i den gamle rytme');
 });
+
+for (const kind of ['flyttet', 'udført', 'ingen']) test(`optimering forlænger selv horisonten; bagefter ${kind === 'ingen' ? 'ingen Planlæg mere' : 'én ny gang, ' + kind}: fortryd mister ingen mellemliggende gange (eller giver præcis den gamle plan)`, () => {
+  const db = seedDb(T); const a = ag4(db); a.anchorDate = '2027-01-04'; a.seasonMonths = []; delete a.idPrefix;
+  db.visits = db.visits.filter((v) => v.agreementId !== a.id); S.planAhead(db, '2027-07-04', T);
+  const orig = clone(db.visits.filter((v) => v.agreementId === a.id)); assert.equal(orig.length, 7);
+  const o1 = op(db, () => S.applyRouteMoves(db, admin, [{ agreementIds: [a.id], addressId: a.addressId, anchors: { [a.id]: '2027-01-11' } }], D.addDays(T, 7), '2027-09-05', {}));
+  assert.equal(db.visits.filter((v) => v.agreementId === a.id).length, 9);
+  if (kind !== 'ingen') {
+    S.planAhead(db, '2027-10-04', T); const nv = db.visits.find((v) => v.agreementId === a.id && v.rhythmDate === '2027-09-20'); assert.ok(nv);
+    if (kind === 'flyttet') S.moveVisit(db, admin, nv.id, '2027-09-21', 'keep'); else S.registerVisit(db, admin, nv.id, { result: 'udfoert', opId: 'z' });
+  }
+  S.undoOps(db, admin, [o1], T);
+  const mine = () => db.visits.filter((v) => v.agreementId === a.id).map((v) => v.rhythmDate).sort();
+  const want = kind === 'ingen' ? orig.map((v) => v.rhythmDate).sort()
+    : ['2027-01-04', '2027-02-01', '2027-03-01', '2027-03-29', '2027-04-26', '2027-05-24', '2027-06-21', '2027-07-19', '2027-08-16', '2027-09-20'];
+  assert.deepEqual(mine(), want);
+  S.planAhead(db, kind === 'ingen' ? D.addDays(T, 120) : '2027-10-04', T); assert.deepEqual(mine(), want, 'uændret efter Planlæg mere/genindlæsning');
+});

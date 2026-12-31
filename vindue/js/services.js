@@ -536,9 +536,11 @@ export function undoDelta(db, delta, todayIso, out = { reverted: 0, restored: 0,
     const pristine = v.status === 'planlagt' && !v.manual && !v.completion && !(v.history || []).length && Object.keys(v).every((k) => gen.has(k)) && v.price === a?.price && v.service === a?.service && v.durationMin === (a?.durationMin ?? 15);
     if (pristine) { drop.add(v.id); out.removed++; } else conflict('besøg', v.id, 'dannet efter optimeringen og ændret siden');
   }
-  // vinduet, som besøg dannet BAGEFTER i operationens rytme (fx "Planlæg mere") dækkede for hver aftale – fyldes nedenfor i den gamle rytme.
+  // vinduet, som besøg dannet BAGEFTER i operationens rytme (fx "Planlæg mere") dækker for hver aftale – fyldes nedenfor i den gamle rytme.
   // Operationens egne besøg er allerede ført tilbage én til én ovenfor (så et hul, der fandtes før operationen, består)
-  const win = new Map(); for (const v of db.visits) if (drop.has(v.id) && !inDelta.has(v.id) && v.agreementId && !agBlocked.has(v.agreementId)) { const d = key(v), w = win.get(v.agreementId);
+  // Både fjernede (urørte) og bevarede (flyttede/afsluttede) besøg dannet bagefter tæller med – horisonten, de udgjorde, må ikke delvis gå tabt
+  const later = (v) => !inDelta.has(v.id) && agPrefix.has(v.agreementId) && v.id.startsWith(agPrefix.get(v.agreementId) + '#');
+  const win = new Map(); for (const v of db.visits) if (later(v) && v.agreementId && !agBlocked.has(v.agreementId)) { const d = key(v), w = win.get(v.agreementId);
     if (!w) win.set(v.agreementId, { lo: d, hi: d }); else { if (d < w.lo) w.lo = d; if (d > w.hi) w.hi = d; } }
   // gange slettet efter operationen må ikke komme igen: operationens egne besøg, der mangler nu, og huller i serien dannet i dens rytme
   const tomb = new Map(); const addT = (agId, d) => (tomb.get(agId) || tomb.set(agId, []).get(agId)).push(d);
