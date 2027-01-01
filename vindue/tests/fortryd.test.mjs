@@ -170,3 +170,21 @@ test('Den gamle registrering faktureres i samme øjeblik, som den nye er ved at 
   const create = t.A.createDraftInvoice.bind(t.A); t.A.createDraftInvoice = async (p) => { t.A.createDraftInvoice = create; await t.bill(t.b, t.B); return create(p); };
   const [l] = await t.bill(t.a, t.A); assert.deepEqual([t.docs(), l.status, l.total, warn(t.a)], [1, 'kladde', old, [t.v.id]]);
 });
+
+test('I samme øjeblik og til samme beløb: serveren oplyser, at kladden fandtes, så den gamle dato ikke overses (#118 punkt 15)', async () => {
+  for (const [server, booked] of [['ny', false], ['ny', true], ['gammel', false]]) {
+    const t = two(); await t.undo(t.a, t.A, async () => false); t.rest.st.now += 601e3; done(t.a, t.v, { opId: 'ny', at: AT }); const old = D.visitTotal(t.get(t.b)); assert.equal(D.visitTotal(t.get(t.a)), old);
+    const create = t.A.createDraftInvoice.bind(t.A); t.A.createDraftInvoice = async (p) => { t.A.createDraftInvoice = create; await t.bill(t.b, t.B); if (booked) t.rest.book(Object.keys(t.rest.st.drafts)[0]); const r = await create(p); if (server === 'gammel') delete r.found; return r; };
+    const [l] = await t.bill(t.a, t.A); const why = `${server} serverfunktion, ${booked ? 'bogført' : 'kladde'}`; assert.deepEqual([t.docs() + Object.keys(t.rest.st.booked).length, l.status, l.total], [1, booked ? 'bogført' : 'kladde', old], why);
+    assert.deepEqual(warn(t.a), [t.v.id], why); // en ældre serverfunktion kan ikke skelne: så er fakturaen også uafklaret
+    if (!booked) { await S.bookInvoice(t.a, admin, l.id, t.A); assert.equal(l.status, 'kladde', 'bogføres ikke uafklaret'); if (server === 'ny') assert.ok(t.a.audit.some((x) => x.action === 'invoice.draftFound' && x.ref === l.id)); }
+  }
+});
+
+test('Fortrudt og registreret igen: kun found = false OG det ventede beløb beviser, at kladden er ny', async () => {
+  for (const [found, amount, clear] of [[false, 0, true], [false, 50, false], [true, 0, false], [undefined, 0, false], [undefined, 50, false], [null, 0, false]]) {
+    const t = two(); await t.undo(t.a, t.A, async () => false); t.rest.st.now += 601e3; done(t.a, t.v, { opId: 'ny', at: AT });
+    const create = t.A.createDraftInvoice.bind(t.A); t.A.createDraftInvoice = async (p) => { const r = { ...(await create(p)), found }; if (found === undefined) delete r.found; r.net += amount; return r; };
+    const [l] = await t.bill(t.a, t.A); assert.equal(l.status, 'kladde', l.error); assert.deepEqual(warn(t.a), clear ? [] : [t.v.id], JSON.stringify({ found, amount })); await S.bookInvoice(t.a, admin, l.id, t.A); assert.equal(l.status, clear ? 'bogført' : 'kladde', l.error);
+  }
+});

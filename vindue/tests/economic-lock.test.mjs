@@ -9,7 +9,7 @@ import * as SY from '../js/sync.js';
 import { admin, cfg, fakeRest, serve, setup, done, later } from './helpers/economic-server.mjs';
 
 const clone = (x) => structuredClone(x);
-const draft = (reference, visitIds, over = {}) => ({ reference, visitIds, customerNumber: 1, lines: [{ description: 'x', quantity: 1, unitNetPrice: 100 }], settings: cfg, idem: 'k' + reference, ...over });
+const draft = (reference, visitIds, over = {}) => ({ reference, visitIds, customerNumber: 1, lines: [{ description: 'x', quantity: 1, unitNetPrice: 100 }], settings: cfg, idem: 'k' + reference, knowsFound: true, ...over });
 const inEco = (rest) => [...Object.values(rest.st.drafts), ...Object.values(rest.st.booked)];
 /** Levende fakturaer pr. besøg (krediterede tæller ikke). */
 function perVisit(rest, links) {
@@ -110,4 +110,15 @@ test('invariant, to enheder: samtidige og overlappende faktureringer, tabte svar
     const free = D.releasedVisits(db.invoiceLinks); const lost = vs.filter((v) => !n[v.id] && !free.has(v.id) && !db.invoiceLinks.some((l) => l.visitIds.includes(v.id) && l.status !== 'erstattet')); assert.deepEqual(lost.map((v) => v.id), [], `frø ${seed}: glemt besøg`);
   }
   assert.ok(conflicts > 20 && busy > 20, `testen skal ramme låsen (${conflicts} konflikter, ${busy} optaget)`);
+});
+
+test('createInvoiceDraft oplyser, om dokumentet blev oprettet nu eller fandtes i forvejen', async () => {
+  const rest = fakeRest(); const call = serve(rest); const go = (i) => call('createInvoiceDraft', draft('SV-f', ['v1'], { idem: i }));
+  assert.equal((await go('1')).found, false); assert.equal((await go('2')).found, true); rest.book(1); const b = await go('3'); assert.deepEqual([b.invoiceNumber, b.found], [100, true]);
+});
+
+test('en app fra før #163 kan oprette nye kladder, men får ikke et dokument, der fandtes i forvejen – og låsen slippes', async () => {
+  const rest = fakeRest(); const call = serve(rest); const old = (i) => call('createInvoiceDraft', draft('SV-g', ['v1'], { idem: i, knowsFound: undefined }));
+  assert.equal((await old('1')).draftNumber, 1); await assert.rejects(old('2'), /Opdatér appen/); rest.book(1); await assert.rejects(old('3'), /Opdatér appen/); assert.equal(inEco(rest).length, 1);
+  assert.equal((await call('createInvoiceDraft', draft('SV-g', ['v1'], { idem: '4' }))).found, true, 'en opdateret app kan fortsætte straks');
 });
