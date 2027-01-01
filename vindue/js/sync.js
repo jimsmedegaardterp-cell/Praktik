@@ -4,7 +4,7 @@
 // serveren imens, flettes den efter faste regler (fx: en faktisk udførelse overskrives aldrig af planlægning eller udsættelse),
 // og konflikten logges med begge versioner (state.conflicts på enheden; appen skriver dem også i auditloggen på serveren).
 import { undoes } from './domain.js';
-import { eraseDeleted, eraseConflicts, isErasedText, ERASED_NAME } from './erase.js';
+import { eraseDeleted, eraseConflicts, isErasedText, mergeLoose, ERASED_NAME } from './erase.js';
 
 // Samlinger der er lister med id
 const LISTS = { customers: 'customer', addresses: 'address', agreements: 'agreement', routes: 'route', employees: 'employee', visits: 'visit',
@@ -132,7 +132,6 @@ function mergeInvoice(L, Sv) {
   const note = (rl === rs ? `begge "${L.status}" – enhedens ændring vinder` : `faktura: "${win.status}" vinder over "${other.status}"`) + (alt.length ? ` – FLERE FAKTURANUMRE: ${[d.invoiceNumber, ...alt].join(', ')}` : '');
   return canon(d) === canon(Sv) ? { take: 'server', note } : { take: canon(d) === canon(L) ? 'local' : 'merge', data: d, deleted: false, note };
 }
-const looseAt = (d) => String(d?.settings?.looseAt || '');
 export function resolveConflict(local, server) {
   const L = local.deleted ? null : local.data; const Sv = !server || server.deleted ? null : server.data;
   if (!Sv && !L) return { take: 'server', note: 'slettet begge steder' };
@@ -156,8 +155,8 @@ export function resolveConflict(local, server) {
   // indstillingerne er én post: et nyere skift af automatik-enhed må ikke rulles tilbage af en anden ændring på den gamle enhed (#117 R4)
   if (local.kind === 'settings' && Sv) { const settings = { ...L.settings }; const kept = [];
     if (autoAt(Sv) > autoAt(L)) { const { autoDevice, autoDeviceName, autoDeviceAt } = Sv.settings.economic; settings.economic = { ...settings.economic, autoDevice, autoDeviceName, autoDeviceAt }; kept.push('det nyeste valg af automatik-enhed'); }
-    // løse noter og flueben (kan nævne en slettet kunde): den nyeste udgave vinder, så en enhed, der var offline, ikke sender dem tilbage
-    if (looseAt(Sv) > looseAt(L)) { for (const k of ['carryObs', 'flagOk', 'dblOk', 'looseAt']) if (Sv.settings[k] !== undefined) settings[k] = Sv.settings[k]; else delete settings[k]; kept.push('den nyeste liste over løse noter'); }
+    const loose = mergeLoose(L.settings, Sv.settings); // løse noter og flueben kan nævne en slettet kunde: det, der er fjernet på en enhed, kommer ikke igen fra en anden
+    if (Object.keys(loose).some((k) => canon(loose[k]) !== canon(settings[k] ?? null))) { Object.assign(settings, loose); kept.push('tilføjede og fjernede løse noter og flueben fra begge'); }
     if (kept.length) return { take: 'merge', data: { ...L, settings }, deleted: false, note: `ændret begge steder – enhedens ændring vinder, men ${kept.join(' og ')} er beholdt` }; }
   // det, der er fjernet om en slettet kunde i en import, kommer ikke igen fra den anden side
   if (local.kind === 'import' && Sv) { const d = { ...L };
