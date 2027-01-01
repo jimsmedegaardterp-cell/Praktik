@@ -58,8 +58,8 @@ export function registerVisit(db, user, visitId, payload) {
   const r = D.completeVisit(v, { ...payload, by: user.employeeId || user.id, at: payload.at || now() });
   if (r.changed) {
     db.visits[i] = r.visit; audit(db, user.id, 'visit.' + payload.result, visitId, { opId: payload.opId, price: r.visit.price });
-    const c = db.customers.find((x) => x.id === v.customerId); // "Husk næste gang" er engangsnote
-    if (c?.rememberNext && payload.result !== 'udsat') { r.visit.history.push({ at: payload.at || now(), action: 'husk', note: c.rememberNext }); c.rememberNext = ''; }
+    const c = db.customers.find((x) => x.id === v.customerId); // "Husk næste gang" er engangsnote – den er først brugt, når arbejdet er udført (ikke ved aflyst/sprunget over/forgæves)
+    if (c?.rememberNext && D.isBillable(r.visit)) { r.visit.history.push({ at: payload.at || now(), action: 'husk', note: c.rememberNext }); c.rememberNext = ''; }
   }
   return r;
 }
@@ -77,6 +77,18 @@ export function finishRoute(db, user, entries) {
   }
   audit(db, user.id, 'route.finish', '-', out);
   return out;
+}
+
+/** Ret en aftale: planlagte besøg følger med. Ved ændret rytme/sæson/aktiv genplanlægges de; ellers får de ny opgave, pris og tid – og ny rute,
+ * medmindre besøget "kun denne gang" er lagt på en anden rute. */
+export function updateAgreement(db, a, vals, todayIso) {
+  const oldRoute = a.routeId || null; const same = (k) => JSON.stringify(a[k]) === JSON.stringify(vals[k]);
+  const rhythmChanged = !['intervalWeeks', 'anchorDate', 'seasonMonths'].every(same) || a.active !== vals.active;
+  Object.assign(a, vals);
+  const open = (v) => v.agreementId === a.id && v.status === 'planlagt' && v.plannedDate >= todayIso;
+  if (rhythmChanged) { a.idPrefix = `${a.id}~${a.anchorDate}~${a.intervalWeeks}`; db.visits = db.visits.filter((v) => !(open(v) && !v.manual)); }
+  else for (const v of db.visits) if (open(v)) Object.assign(v, { price: a.price, service: a.service, durationMin: a.durationMin }, (v.routeId || null) === oldRoute ? { routeId: a.routeId } : {});
+  return rhythmChanged;
 }
 
 export function moveVisit(db, user, visitId, newDate, mode) {
