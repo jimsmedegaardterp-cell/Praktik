@@ -1015,11 +1015,14 @@ export function resolveStranded(db, user, visitId, how) {
 /** Fakturakøen uden arbejde, der mangler admins afgørelse (se strandedWork). */
 export function billableQueue(db) { const q = D.invoiceQueue(db.visits, db.invoiceLinks); const s = new Set(strandedWork(db).map((x) => x.visit.id)); return s.size ? q.filter((v) => !s.has(v.id)) : q; }
 
-/** Efter import: kobl gemte noter og OBS (clearCustomerData) på de nye kunder – kundenr. først, ellers entydigt navn. */
+/** Efter import: kobl gemte noter og OBS (clearCustomerData) på de nye kunder – på kundenr.; kun noter uden nummer kobles på et entydigt navn. */
 export function relinkCarriedNotes(db) {
   const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim(); let n = 0;
   const live = db.customers.filter((c) => !c.deleted);
-  const match = (x, no, name) => (x.unsure === 'nr' ? null : findByNo(live, no, x.unsure ? null : name)); // tvetydig (erase.js): aldrig på navnet, og kun på nummeret, hvis det er entydigt
+  // har noten et nummer, er det nummeret, der gælder (samme regel som looseNotes i erase.js): navnet bruges kun uden nummer, eller når flere kunder deler nummeret.
+  // En tvetydig note (unsure) kobles aldrig på navnet, og kun på nummeret, hvis det er entydigt
+  const known = (no) => live.some((c) => [c.customerNo, c.skvizbizId].some((x) => x && String(x) === String(no)));
+  const match = (x, no, name) => (x.unsure === 'nr' || (no && !known(no)) ? null : findByNo(live, no, x.unsure ? null : name));
   const addrOf = (c, street) => { const st = norm(String(street || '').split(',')[0]); return st ? db.addresses.find((a) => a.customerId === c.id && norm(a.street.split(',')[0]) === st) : null; };
   for (const x of db.customerNotes || []) {
     if (x.customerId || !x.carryName) continue;

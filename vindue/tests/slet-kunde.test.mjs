@@ -232,3 +232,11 @@ test('Nummeret findes hos to, men navnet hos en tredje: den tredje får ikke not
   const { db, c, o } = twins(); const t = db.customers.find((x) => x !== c && x !== o && !x.deleted); c.name = 'Nyt Navn'; o.name = 'Også Nyt'; c.customerNo = '101'; o.skvizbizId = '101';
   db.settings.carryObs = []; db.customerNotes = [{ id: 'l', customerId: null, carryNo: '101', carryName: t.name, text: 'N' }]; assert.equal(S.relinkCarriedNotes(db), 0); assert.equal(E.exportCustomer(db, t.id).notes.length, 0); assert.equal(E.exportCustomer(db, c.id).uncertainLooseNotes, 1);
 });
+test('Noten har et nummer, som ingen kunde har: navnet alene er ikke nok – den venter uafklaret, til nummeret findes (8283369398)', () => {
+  const { db, o, c } = twins(); c.name = 'En Anden'; o.customerNo = '202'; o.skvizbizId = null; const street = db.addresses.find((x) => x.customerId === o.id).street; const obs0 = db.addresses.filter((x) => x.customerId === o.id).map((x) => x.obs);
+  db.settings.carryObs = [{ no: '101', name: o.name, street: 'Gammel Gade 1, 9870 Sindal', obs: 'gammel gade' }, { no: '101', name: o.name, street, obs: 'samme gade' }, { no: '101', name: o.name, rememberNext: 'husk 101' }]; db.customerNotes = [{ id: 'l', customerId: null, carryNo: '101', carryName: o.name, text: 'N' }];
+  const n = () => { const e = E.exportCustomer(db, o.id); return [e.carried.length, e.notes.length, e.uncertainLooseNotes]; }; assert.deepEqual(n(), [0, 0, 4]); assert.equal(S.relinkCarriedNotes(db), 0); assert.deepEqual(n(), [0, 0, 4]);
+  assert.deepEqual([db.customerNotes[0].carryNo, db.settings.carryObs.length, db.addresses.filter((x) => x.customerId === o.id).map((x) => x.obs)], ['101', 3, obs0]); assert.doesNotMatch(o.rememberNext || '', /101/);
+  db.customers.push({ id: 'k101', customerNo: '101', name: 'Nyt Efternavn', phone: '' }); db.addresses.push({ id: 'a101', customerId: 'k101', street: 'Gammel Gade 1, 9870 Sindal' }); assert.equal(S.relinkCarriedNotes(db), 4); assert.equal(db.customerNotes[0].customerId, 'k101'); // nummeret gælder, også hvis navnet er ændret
+  db.customerNotes.push({ id: 'u', customerId: null, carryNo: null, carryName: o.name, text: 'uden nr' }); assert.equal(S.relinkCarriedNotes(db), 1); assert.equal(db.customerNotes.at(-1).customerId, o.id, 'uden nummer bruges navnet stadig');
+});
