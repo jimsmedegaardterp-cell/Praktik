@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-01 #148';
+export const VERSION = '2027-01-01 #149';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -320,17 +320,20 @@ function customerForm(c, preset = null) {
     <label><span>Internt notat (udskrives ikke – undgå følsomme oplysninger)</span><textarea name="notes">${esc(c.notes)}</textarea></label>
     ${isNew ? `<h3>Første aftale</h3>${preset?.routeId ? `<p class="small">📍 Lægges på <b>${esc(route(preset.routeId)?.name)}</b> ${preset.afterName ? `efter ${esc(preset.afterName)}` : 'først'} (rækkefølgen kan rettes under ruten → ↕ Rækkefølge).</p>` : ''}${agreementFields({ routeId: preset?.routeId, durationMin: preset?.durationMin })}` : ''}`,
   (f) => {
+    // alt kontrolleres, før noget ændres: en afvist dialog, der annulleres, må ikke have rettet kunden (#118 punkt 3)
     if (!D.normalizePhone(f.phone)) return 'Ugyldigt mobilnummer';
+    let billing = null; if (f.billMode === 'other') { const m = (f.billStreet || '').trim().match(/^(.*?),\s*(\d{4})\s+(.+)$/);
+      if (!m) return 'Skriv fakturaadressen med postnr. og by (fx Vej 1, 9800 Hjørring) – eller vælg den fra listen';
+      billing = { ...(f.billName.trim() ? { name: f.billName.trim() } : {}), address: m[1].trim(), zipCity: `${m[2]} ${m[3].trim()}` }; }
+    if (isNew && !(Number(f.price) >= 0)) return 'Ugyldig pris';
+    if (!isNew) { c = cust(c.id); if (!c || c.deleted) return 'Kunden er slettet på en anden enhed'; } // synk kan have udskiftet posten, mens dialogen var åben
     const dup = db.customers.find((x) => x !== c && !x.deleted && D.normalizePhone(x.phone) === D.normalizePhone(f.phone));
     if (dup && !confirm(`${dup.name} har samme nummer. Gem alligevel?`)) return false;
     const contact = () => JSON.stringify([c.name, c.phone, c.landline, c.email, c.cvr, S.billingText(c.billing)]); const before = contact();
     Object.assign(c, { customerNo: f.customerNo.trim(), group: f.group, name: f.name.trim(), phone: f.phone.trim(), landline: f.landline.trim(), email: f.email.trim(), cvr: f.cvr.trim(), contact: f.contact.trim(),
       invoiceType: f.invoiceType, invoiceInterval: f.invoiceInterval, paymentDays: Math.max(0, +f.paymentDays || 0), paymentTerms: `Netto ${Math.max(0, +f.paymentDays || 0)} dage`, paymentMethod: f.paymentMethod, vatLiable: !!f.vatLiable,
       callBefore: f.callBefore === '1', smsBefore: f.smsBefore === '1', smsAfter: f.smsAfter === '1', marketingConsent: !!f.marketingConsent, rememberNext: f.rememberNext.trim(), notes: f.notes });
-    if (f.billMode === 'other') { const t = (f.billStreet || '').trim(); const m = t.match(/^(.*?),\s*(\d{4})\s+(.+)$/);
-      if (!m) return 'Skriv fakturaadressen med postnr. og by (fx Vej 1, 9800 Hjørring) – eller vælg den fra listen';
-      c.billing = { ...(f.billName.trim() ? { name: f.billName.trim() } : {}), address: m[1].trim(), zipCity: `${m[2]} ${m[3].trim()}` }; }
-    else c.billing = null;
+    c.billing = billing;
     if (c.economicSynced && contact() !== before) c.economicDirty = true; // sendes kun til e-conomic, når Jim vælger det på kundekortet (#111 fare 11)
     if (isNew) {
       c.id = S.uid('c'); db.customers.push(c);
@@ -785,7 +788,7 @@ function addressDialog(id) {
     ${addrField({ value: a.street, lat: a.lat, lng: a.lng })}
     <p class="small mute">Skriv den rigtige adresse og vælg den fra listen – så får den også de rigtige koordinater til ruterne.</p>
     ${db.addresses.filter((x) => x.customerId === a.customerId && !x.archived).length > 1 ? `<div class="row" style="margin-top:6px"><button type="button" class="bad small" data-act="delAddress" data-a="${a.id}">🗑 Slet adressen</button></div>` : ''}`,
-  async (f) => { const street = f.street.trim(); if (!street) return 'Skriv adressen';
+  async (f) => { const street = f.street.trim(); if (!street) return 'Skriv adressen'; const a = addr(id); if (!a || a.archived) return 'Adressen er slettet på en anden enhed'; // synk kan have udskiftet posten
     const from = a.street; const moved = street !== a.street || num(f.lat) !== a.lat;
     if (!moved) return; a.street = street; a.lat = num(f.lat); a.lng = num(f.lng); await geoIfMissing(a);
     for (const [day, dp] of Object.entries(db.dayPlans || {})) if (db.visits.some((v) => v.addressId === a.id && v.plannedDate === day)) { delete dp.legs; delete dp.legsFor; }
@@ -2299,6 +2302,7 @@ document.addEventListener('click', async (e) => {
       case 'addAgreement': { const adrs = db.addresses.filter((a) => a.customerId === id && !a.archived); return openDlg(`<h2>Ny serviceaftale</h2><label><span>Adresse</span><select name="addressId">${adrs.map((a) => `<option value="${a.id}">${esc(a.street)}</option>`).join('')}</select></label>${agreementFields({})}`, (f) => saveAgreement(null, id, f.addressId, f)); }
       case 'editAgreement': { const a = db.agreements.find((x) => x.id === id); return openDlg(`<h2>Ret aftale</h2><p class="small mute">Ændres interval/startdato/sæson, genplanlægges fremtidige planlagte besøg. Udførte besøg ændres aldrig.</p>${agreementFields(a)}${(() => { const nv = nextOpen(a.id); return `<div class="row" style="margin-top:8px"><label><span>Næste gang</span><input type="date" name="nextDate" value="${nv?.plannedDate || ''}"></label>${nv && a.intervalWeeks ? `<label><span>Ændring gælder</span><select name="nextMode"><option value="shift">denne og de efterfølgende</option><option value="keep">kun denne gang</option></select></label>` : ''}${!nv ? '<span class="small mute">Ingen planlagt – vælg en dato for at booke et besøg.</span>' : ''}</div>`; })()}
       <div class="row" style="margin-top:10px"><button type="button" class="bad" data-act="delAgreement" data-id="${a.id}">🗑 Slet aftale</button></div>`, (f) => {
+        const a = db.agreements.find((x) => x.id === id); if (!a) return 'Aftalen er slettet på en anden enhed'; // synk kan have udskiftet posten, mens dialogen var åben
         const sn = S.dateSnap(db); const err = saveAgreement(a, a.customerId, a.addressId, f); if (err) return err; let shown = false;
         if (f.nextDate) { const nv = nextOpen(a.id);
           if (nv && nv.plannedDate !== f.nextDate) { S.moveVisit(db, ui.user, nv.id, f.nextDate, f.nextMode === 'keep' || !a.intervalWeeks ? 'keep' : 'shift'); toast('Næste besøg flyttet til ' + fmt(f.nextDate) + overCapNote(S.changedDates(db, sn))); shown = true; }
