@@ -86,3 +86,16 @@ test('Samme rute meldt to gange: ens indhold er et genforsøg, andet indhold afv
   const k = db.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt'); const c = { visitId: k.id, result: 'udfoert', cashAmount: 285, payMethod: 'kontant' };
   S.finishRoute(db, admin, [c]); assert.equal(S.finishRoute(db, admin, [c]).failed.length, 0); assert.equal(S.finishRoute(db, admin, [{ ...c, cashAmount: 0 }]).failed.length, 1);
 });
+
+test('Ønsket om gentagelse er en del af indholdet: engang/fast og andet interval afvises, en godkendelse gør ikke', () => {
+  const x = (fast) => ({ ...X, ...(fast ? { fast } : {}) }); // nyt objekt hver gang
+  const two = (a, b, bulk, approve) => { const db = seedDb(T); const v = db.visits.find((y) => y.routeId === 'r1' && y.status === 'planlagt'); const now = () => db.visits.find((y) => y.id === v.id);
+    const go = (e) => { if (!bulk) return S.finishRoute(db, admin, [{ visitId: v.id, result: 'udfoert', extras: [e] }]); db.vdraft = { [v.id]: { extras: [e] } }; return S.finishBulk(db, admin, [v]); };
+    assert.equal(go(a).done, 1); if (approve) now().extras = now().extras.map((y) => ({ ...y, fast: { ...y.fast, done: 'ok', by: 'u1', agreementId: 'g9' } }));
+    const r = go(b); if (bulk) assert.equal(!!db.vdraft[v.id], r.failed.length > 0, 'kladden bevares kun ved konflikt'); return r.failed.length; };
+  for (const bulk of [false, true]) {
+    assert.equal(two(x(), x({ mode: 'interval', weeks: 8 }), bulk), 1); assert.equal(two(x({ mode: 'interval', weeks: 8 }), x(), bulk), 1);
+    assert.equal(two(x({ mode: 'interval', weeks: 4 }), x({ mode: 'interval', weeks: 8 }), bulk), 1); assert.equal(two(x({ mode: 'hver', weeks: 8 }), x({ mode: 'interval', weeks: 8 }), bulk), 1);
+    assert.equal(two(x({ mode: 'hver', weeks: 4 }), x({ mode: 'hver', weeks: 4 }), bulk, true), 0);
+  }
+});

@@ -138,7 +138,7 @@ export const visitTotal = (v) => (v.price || 0) + (v.extras || []).reduce((s, x)
 
 /** Hvad afviger en ny registrering på fra den, besøget allerede har? Felter, der ikke er angivet, sammenlignes ikke. */
 function differs(v, n) {
-  const xs = (l) => JSON.stringify((l || []).map((x) => [String(x.text || '').trim(), Number(x.price) || 0, Number(x.min) || 0]));
+  const xs = (l) => JSON.stringify((l || []).map((x) => [String(x.text || '').trim(), Number(x.price) || 0, Number(x.min) || 0, x.fast ? [x.fast.mode || '', Number(x.fast.weeks) || 0] : null])); // ønsket om fast ydelse tæller med; om det er godkendt (done) gør ikke
   const sp = (l) => JSON.stringify((l || []).map((x) => [x.employeeId, Number(x.pct) || 0]).sort());
   const cash = (amount, paid, how) => JSON.stringify([Number(amount) || 0, !!paid || amount > 0, !!paid || amount > 0 ? (how === 'mobilepay' ? how : 'kontant') : '']); const c = v.completion;
   return [n.price != null && n.price !== v.price && 'pris', n.service && n.service !== v.service && 'opgave', n.extras && xs(n.extras) !== xs(v.extras) && 'ekstraopgaver',
