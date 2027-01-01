@@ -31,3 +31,16 @@ test('Flyttet besøg beholder opgave og ekstraopgaver, men ikke valgt resultat, 
   assert.deepEqual(S.keepDraft({ result: 'spring', skip: 'move', moveDate: '2027-01-12', cashAmount: 99, split: [], service: 'S', extras: [X, { text: '' }] }), { service: 'S', extras: [X] });
   assert.equal(S.keepDraft({ result: 'spring', extras: [] }), null); assert.equal(S.keepDraft(undefined), null);
 });
+
+test('Delvis konflikt: de øvrige registreres, det afviste besøg oplyses, og dets kladde og registrering er urørt', () => {
+  const db = seedDb(T); const [a, b, c] = db.visits.filter((x) => x.routeId === 'r1' && x.status === 'planlagt');
+  db.vdraft = { [a.id]: { extras: [X] }, [c.id]: { extras: [X] } };
+  S.registerVisit(db, admin, a.id, { result: 'forgaeves', opId: 'anden-enhed' }); // nået først på en anden enhed
+  db.visits = db.visits.filter((v) => v.id !== b.id); // fjernet på en anden enhed
+  const r = S.finishBulk(db, admin, [a, b, c]);
+  assert.equal(r.done, 1); assert.deepEqual(r.failed.map((x) => x.visitId), [a.id, b.id]); assert.ok(r.failed.every((x) => x.reason));
+  assert.deepEqual(db.vdraft, { [a.id]: { extras: [X] } });
+  const get = (id) => db.visits.find((x) => x.id === id); assert.equal(get(a.id).status, 'forgaeves'); assert.equal(get(a.id).extras, undefined);
+  assert.equal(get(c.id).status, 'udfoert'); assert.deepEqual(get(c.id).extras, [X]);
+  const fr = S.finishRoute(db, admin, [{ visitId: a.id, result: 'udfoert', extras: [X] }]); assert.deepEqual(fr.failed.map((x) => x.visitId), [a.id]);
+});
