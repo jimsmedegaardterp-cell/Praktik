@@ -10,7 +10,7 @@ export const admin = { id: 'u1', role: 'admin', employeeId: 'e1' };
 export const cfg = { layout: 21, paymentTerms: 1, vatZone: 1, customerGroup: 1, product: '1', enabled: true };
 const r2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 
-/** Falsk e-conomic-REST: kunder, kladder og bogførte. Moms afrundes PR. LINJE (kontrast til appens skøn af summen × 1,25). */
+/** Falsk e-conomic-REST: kunder, kladder og bogførte. Momszone 2 er uden moms. Moms afrundes PR. LINJE (kontrast til appens skøn af summen × 1,25). */
 export function fakeRest() {
   const st = { customers: {}, drafts: {}, booked: {}, seq: { c: 9000, d: 1, i: 100 }, log: [], idem: new Map(), lose: {}, now: Date.now() };
   const lock = invoiceLock({ now: () => st.now });
@@ -26,7 +26,7 @@ export function fakeRest() {
       if (path === '/customers' && method === 'GET') { const n = unescape(filter.replace('name$eq:', '')).toLowerCase(); return res(200, { collection: Object.values(st.customers).filter((c) => c.name.toLowerCase() === n) }); }
       if (path === '/customers') { const n = b.customerNumber || ++st.seq.c; if (st.customers[n]) return res(400, { message: 'Kundenummer optaget' }); st.customers[n] = { ...b, customerNumber: n }; return res(201, st.customers[n]); }
       if (path === '/invoices/drafts' && method === 'POST' && st.reject) { st.reject--; return res(400, { message: 'Afvist' }); }
-      if (path === '/invoices/drafts' && method === 'POST') { const net = r2(b.lines.reduce((s, l) => s + l.unitNetPrice * l.quantity, 0)); const vat = r2(b.lines.reduce((s, l) => s + r2(l.unitNetPrice * l.quantity * 0.25), 0));
+      if (path === '/invoices/drafts' && method === 'POST') { const net = r2(b.lines.reduce((s, l) => s + l.unitNetPrice * l.quantity, 0)); const vat = r2(b.lines.reduce((s, l) => s + r2(l.unitNetPrice * l.quantity * (b.recipient?.vatZone?.vatZoneNumber === 2 ? 0 : 0.25)), 0));
         const n = st.seq.d++; st.drafts[n] = { ...b, draftInvoiceNumber: n, netAmount: net, grossAmount: r2(net + vat) }; return res(201, st.drafts[n]); }
       if (path === '/invoices/booked' && method === 'POST') { const n = book(b.draftInvoice.draftInvoiceNumber); return n ? res(201, st.booked[n]) : res(404, { message: 'Not found' }); }
       if (path === '/invoices/drafts' || path === '/invoices/booked') { const ref = filter.replace('references.other$eq:', ''); return res(200, { collection: Object.values(path.endsWith('drafts') ? st.drafts : st.booked).filter((x) => x.references?.other === ref) }); }

@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-01 #153';
+export const VERSION = '2027-01-01 #154';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -79,6 +79,10 @@ const DAYS = ['man', 'tir', 'ons', 'tor', 'fre', 'lør', 'søn'];
 const fmt = (iso) => { const d = D.toDate(iso); return `${DAYS[D.weekday(iso)]}. ${d.getUTCDate()}/${d.getUTCMonth() + 1}`; };
 const fmtTs = (ts) => new Date(ts).toLocaleString('da-DK', { dateStyle: 'short', timeStyle: 'short' });
 const cust = (id) => db.customers.find((c) => c.id === id);
+/** Inkl. moms, som kunden (eller betaleren) skal have det: momsfri kunder uden moms. */
+const withVat = (customerId, net) => S.grossOf(db, cust(customerId), net);
+const visitGross = (v) => withVat(v.customerId, D.visitTotal(v));
+const yearGross = (ags) => ags.reduce((s, a) => s + withVat(a.customerId, D.annualRevenue(a)), 0);
 const addr = (id) => db.addresses.find((a) => a.id === id);
 const route = (id) => db.routes.find((r) => r.id === id);
 const routeWhen = (r) => `hver ${r.intervalWeeks}. uge · næste ${fmt(D.nextRouteDate(r, todayIso()) || todayIso())}`;
@@ -233,7 +237,7 @@ function kunder() {
       <select data-kf="int"><option value="">Alle intervaller</option>${ints.map((n) => `<option value="${n}" ${ui.kF.int === String(n) ? 'selected' : ''}>${n ? 'Hver ' + n + '. uge' : 'Ikke fast'}</option>`).join('')}</select>
       <select data-kf="flag"><option value="">Alle kunder</option><option value="1" ${ui.kF.flag === '1' ? 'selected' : ''}>⚑ Tjek: flere adresser / andet end vinduesvask (${db.customers.filter((c) => !c.deleted && flagsOf(c).length).length})</option><option value="adr" ${ui.kF.flag === 'adr' ? 'selected' : ''}>⚑ Anden adresse i aftalen – ret før optimering (${db.customers.filter((c) => !c.deleted && adrFix(c).length).length})</option></select>
       ${ui.kF.group || ui.kF.route || ui.kF.int || ui.kF.flag ? '<button class="small" data-act="kFclear">Nulstil filtre</button>' : ''}</div></div>
-  ${selAll.length ? `<div class="card selbar"><div class="row"><b>${selAll.length} valgt</b><span>${sAgs.length} aftaler</span><span>Oms./år <b>${kr(Math.round(sYear))}</b> (${kr(Math.round(sYear * 1.25))} inkl. moms)</span><span>Tid/år <b>${D.hm(Math.round(sYearMin))}</b> t</span>${sYearMin ? `<span title="Omsætning pr. år / arbejdstid pr. år (uden kørsel)">Oms./time <b>${kr(Math.round(sYear / (sYearMin / 60)))}</b></span><span title="Omsætning × medarbejdersats ÷ arbejdstid pr. år (uden kørsel). Ruter på ejeren regnes med standardsatsen.">Timeløn <b>${kr(Math.round(sYearProv / (sYearMin / 60)))}</b></span>` : ''}<span class="small mute">Pr. gang ${kr(Math.round(sRev))} · ${D.hm(sMin)} t</span><span class="sp"></span>${ui.kF.flag ? `<button class="small" data-act="flagOkSel">✓ Det er i orden (${selAll.filter((c) => flagsOf(c).length).length})</button>` : ''}<button class="small" data-act="kSelClear">Ryd valg</button></div>
+  ${selAll.length ? `<div class="card selbar"><div class="row"><b>${selAll.length} valgt</b><span>${sAgs.length} aftaler</span><span>Oms./år <b>${kr(Math.round(sYear))}</b> (${kr(Math.round(yearGross(sAgs)))} inkl. moms)</span><span>Tid/år <b>${D.hm(Math.round(sYearMin))}</b> t</span>${sYearMin ? `<span title="Omsætning pr. år / arbejdstid pr. år (uden kørsel)">Oms./time <b>${kr(Math.round(sYear / (sYearMin / 60)))}</b></span><span title="Omsætning × medarbejdersats ÷ arbejdstid pr. år (uden kørsel). Ruter på ejeren regnes med standardsatsen.">Timeløn <b>${kr(Math.round(sYearProv / (sYearMin / 60)))}</b></span>` : ''}<span class="small mute">Pr. gang ${kr(Math.round(sRev))} · ${D.hm(sMin)} t</span><span class="sp"></span>${ui.kF.flag ? `<button class="small" data-act="flagOkSel">✓ Det er i orden (${selAll.filter((c) => flagsOf(c).length).length})</button>` : ''}<button class="small" data-act="kSelClear">Ryd valg</button></div>
     <div class="row" style="margin-top:6px"><button data-act="kBulk" data-v="sms">📱 SMS</button><button data-act="kBulk" data-v="price">💰 Prisregulering</button><button data-act="kBulk" data-v="route">🗺 Flyt til rute</button><button data-act="kBulk" data-v="group">👥 Kundegruppe</button><button data-act="kBulk" data-v="interval">🧾 Fakturainterval</button><button data-act="kBulk" data-v="remember">📝 Husk næste gang</button><button data-act="kBulk" data-v="csv">⬇ Eksportér</button></div></div>` : ''}
   <div class="card"><div class="small mute" style="margin-bottom:6px">${rows.length} kunder · klik på en kolonne for at sortere</div><table class="clickable"><tr><th class="w1"><input type="checkbox" data-ksel="__all" ${allSel ? 'checked' : ''} title="Vælg alle viste"></th>${th('no', 'Kundenr.')}${th('name', 'Navn / firma')}${th('street', 'Adresse')}${th('zip', 'Postnr.', 'hide-m')}${th('interval', 'Interval', 'hide-m')}${th('route', 'Rute', 'hide-m')}${th('next', 'Næste besøg', 'hide-m')}${th('year', 'Oms./år', 'hide-m')}</tr>
   ${rows.slice(0, 1000).map((x) => { const c = x.c;
@@ -255,7 +259,7 @@ function kundekort(c) {
     <div class="card"><h2>${esc(c.name)} ${c.customerNo || c.skvizbizId ? `<span class="small mute">#${esc(c.customerNo || c.skvizbizId)}</span>` : ''}</h2>
       <div>📞 <a href="tel:${esc(D.normalizePhone(c.phone) || '')}">${esc(c.phone)}</a></div>
       ${c.email ? `<div>✉️ ${esc(c.email)}</div>` : ''}
-      <div class="small mute">${esc(PAY[c.paymentMethod] ?? 'Bankoverførsel')} · ${esc(c.paymentTerms)} · ${c.vatLiable ? 'Momspligtig' : 'Momsfri'} · e-conomic kundenr.: ${c.economicNumber ?? '<i>ikke oprettet</i>'}${ecoReal() ? ` <button class="small" data-act="ecoLink" data-id="${c.id}">${c.economicSynced ? 'Ret kobling' : 'Kobl'}</button>${c.economicSynced ? ` <button class="small ${c.economicDirty ? 'pri' : ''}" data-act="ecoPush" data-id="${c.id}">${c.economicDirty ? 'Send ændringer til e-conomic' : 'Sammenlign med e-conomic'}</button>` : ''}` : ''}</div>
+      <div class="small mute">${esc(PAY[c.paymentMethod] ?? 'Bankoverførsel')} · ${esc(c.paymentTerms)} · ${D.isVatFree(c) ? 'Momsfri' : 'Momspligtig'} · e-conomic kundenr.: ${c.economicNumber ?? '<i>ikke oprettet</i>'}${ecoReal() ? ` <button class="small" data-act="ecoLink" data-id="${c.id}">${c.economicSynced ? 'Ret kobling' : 'Kobl'}</button>${c.economicSynced ? ` <button class="small ${c.economicDirty ? 'pri' : ''}" data-act="ecoPush" data-id="${c.id}">${c.economicDirty ? 'Send ændringer til e-conomic' : 'Sammenlign med e-conomic'}</button>` : ''}` : ''}</div>
       <div class="small mute">${esc(c.group || 'Privat kunder')} · ${esc(INVTYPE[c.invoiceType || 'email'])} · ${c.invoiceInterval === 'maaned' ? 'samlet pr. måned' : 'faktura ved hvert besøg'}${c.cvr ? ' · CVR ' + esc(c.cvr) : ''}</div>
       <div class="row small" style="margin-top:4px">${c.callBefore ? '<span class="pill warn">📞 Ring før besøg</span>' : ''}${c.smsBefore ? '<span class="pill">SMS før besøg</span>' : ''}${c.smsAfter ? '<span class="pill">SMS efter besøg</span>' : ''}</div>
       ${S.billingText(c.billing) && !c.billTo ? `<div class="small" style="margin-top:4px">🧾 Faktura sendes til: ${c.billing.name ? esc(c.billing.name) + ', ' : ''}${esc(S.billingText(c.billing))}</div>` : ''}
@@ -315,8 +319,8 @@ function customerForm(c, preset = null) {
     <label><span>Fakturainterval</span><select name="invoiceInterval"><option value="besoeg" ${c.invoiceInterval !== 'maaned' ? 'selected' : ''}>Ved hvert besøg</option><option value="maaned" ${c.invoiceInterval === 'maaned' ? 'selected' : ''}>Samlet pr. måned</option></select></label>
     <label><span>Betalingsbetingelser: d.d. +</span><input name="paymentDays" type="number" min="0" value="${c.paymentDays ?? 8}" style="width:70px"> dage</label></div>
     <div class="row"><label><span>Betaling</span><select name="paymentMethod">${Object.entries(PAY).map(([k, v]) => `<option value="${k}" ${k === (c.paymentMethod || 'bank') ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
-    <label><input type="checkbox" name="vatLiable" ${c.vatLiable ? 'checked' : ''}> Momspligtig</label></div>
-    ${c.billTo && cust(c.billTo) ? `<p class="small">💳 Faktureres via <b>${esc(cust(c.billTo).name)}</b> – fakturaen går til betalerens adresse.</p>` : ''}
+    <label><input type="checkbox" name="vatLiable" ${D.isVatFree(c) ? '' : 'checked'}> Momspligtig</label></div>
+    ${c.billTo && cust(c.billTo) ? `<p class="small">💳 Faktureres via <b>${esc(cust(c.billTo).name)}</b> – fakturaen går til betalerens adresse, og betalerens kundekort afgør, om der er moms på.</p>` : ''}
     <label><span>Fakturaadresse</span><select name="billMode"><option value="">Samme som vaskeadressen</option><option value="other" ${S.billingText(c.billing) ? 'selected' : ''}>Anden adresse</option></select></label>
     <div id="billBox" ${S.billingText(c.billing) ? '' : 'hidden'}><label><span>Navn på fakturaen (kun hvis det ikke er kunden)</span><input name="billName" value="${esc(c.billing?.name && c.billing.name !== c.name ? c.billing.name : '')}" placeholder="${esc(c.name || 'fx boligforening, administrator')}"></label>
       ${addrField({ name: 'billStreet', label: 'Fakturaadresse (vej nr, postnr by)', value: S.billingText(c.billing), required: false })}</div>
@@ -442,8 +446,8 @@ function priceDialog(preset) {
 }
 function priceSmsDialog(rows, from) {
   const byC = new Map(); for (const r of rows) if (D.normalizePhone(r.c.phone)) byC.set(r.c.id, [...(byC.get(r.c.id) || []), r]);
-  ui._smsList = [...byC.values()].map((rs) => { const c = rs[0].c; const pr = rs.map((r) => `${r.a.service}: ${kr(Math.round(r.new * 125) / 100)}`).join(', ');
-    return { c, text: `Hej ${c.name.split(' ')[0]}. Fra ${fmt(from)} ${from.slice(0, 4)} er prisen ${pr} inkl. moms. Har du spørgsmål, så ring endelig. Mvh. Sindal Vinduespolering` }; });
+  ui._smsList = [...byC.values()].map((rs) => { const c = rs[0].c; const pr = rs.map((r) => `${r.a.service}: ${kr(withVat(c.id, r.new))}`).join(', '); const vatTxt = D.isVatFree(S.payerOf(db, c)) ? '' : ' inkl. moms';
+    return { c, text: `Hej ${c.name.split(' ')[0]}. Fra ${fmt(from)} ${from.slice(0, 4)} er prisen ${pr}${vatTxt}. Har du spørgsmål, så ring endelig. Mvh. Sindal Vinduespolering` }; });
   if (!ui._smsList.length) return;
   openDlg(`<h2>Giv kunderne besked (${ui._smsList.length})</h2><p class="small mute">Tryk på hver kunde – telefonens SMS-app åbner med teksten. Ret teksten i SMS-appen, hvis du vil.</p>
     ${ui._smsList.map((x, i) => `<div class="row" style="border-bottom:1px solid var(--line);padding:6px 0"><div class="sp"><b>${esc(x.c.name)}</b><div class="small mute">${esc(x.text)}</div></div><a class="btn pri" data-smsi="${i}" href="${smsLink(D.normalizePhone(x.c.phone), x.text)}">📱 Send</a></div>`).join('')}`, null, 'Luk');
@@ -526,7 +530,7 @@ function econ(vs) {
   // kørsel = andel af dagenes samlede tur (Google hvis beregnet, ellers skøn) – samme tal som "Dagen …" i kalenderen
   const dr = driveOf(live); const drive = dr.min; const total = (min + drive) / 60; // timer i alt = arbejde + kørsel
   const wp = live.reduce((t2, v) => t2 + D.visitTotal(v) * wageRate(v.routeId), 0);
-  return { n: live.length, sum, min, km: dr.km, drive, google: !dr.est && !!db.settings.googleKey && live.length > 0, gWait: false, prov, perHour: total ? sum / total : 0, wage: total ? wp / total : 0 };
+  return { n: live.length, sum, gross: live.reduce((t2, v) => t2 + visitGross(v), 0), min, km: dr.km, drive, google: !dr.est && !!db.settings.googleKey && live.length > 0, gWait: false, prov, perHour: total ? sum / total : 0, wage: total ? wp / total : 0 };
 }
 /** Kalenderens tidsskala tilpasses, så alle adresser i hver ruteblok kan stå inden for blokkens tidshøjde (blokkene passer i længden). */
 function fitTimeline() {
@@ -607,7 +611,7 @@ function kalender() {
           ${gv.map((v) => `<div class="vline ${v.status} ${ui.visSel?.has(v.id) ? 'vsel' : ''}" draggable="${v.status === 'planlagt' || v.status === 'udsat'}" data-visit="${v.id}" title="${esc(cust(v.customerId)?.name)} – ${esc(addr(v.addressId)?.street || '')}">${esc((addr(v.addressId)?.street || '').split(',')[0] || cust(v.customerId)?.name)}</div>`).join('')}</div>`; }).join('')}</div>`; }).join('')}</div></div>
     <aside class="econ"><h3>${ui.calPick ? `${esc(route(pick[0]).name)} · ${fmt(pick[1])}` : ui.calDay ? `Total for ${fmt(ui.calDay)}` : `Total for uge ${D.isoWeek(ws)}`}</h3>${ui.calPick || ui.calDay ? `<p class="small"><a href="#" data-act="calWeek">← Vis hele ugen</a>${ui.calDay ? ` · <a href="#" data-act="dayPlan" data-d="${ui.calDay}">🗺 Dagsplan</a>` : ''}</p>` : ''}
       ${ui.calPick ? `<div class="sidemenu">${routeMenuButtons(pick[0], pick[1])}</div>` : ''}
-      <dl><dt>Antal besøg</dt><dd>${e.n}</dd><dt>Planlagt omsætning</dt><dd>${kr(Math.round(e.sum))}</dd><dt>Inkl. moms</dt><dd>${kr(Math.round(e.sum * 1.25))}</dd>
+      <dl><dt>Antal besøg</dt><dd>${e.n}</dd><dt>Planlagt omsætning</dt><dd>${kr(Math.round(e.sum))}</dd><dt>Inkl. moms</dt><dd>${kr(Math.round(e.gross))}</dd>
       <dt>Tidsforbrug</dt><dd>${D.hm(e.min)} t</dd><dt>Forventet kørsel</dt><dd>${e.google ? '' : '≈ '}${D.hm(e.drive)} t (${e.km} km)</dd><dt>Provision</dt><dd>${kr(Math.round(e.prov))}</dd>
       <dt title="Omsætning delt med arbejde + kørsel">Oms. pr. time</dt><dd>${kr(Math.round(e.perHour))}</dd><dt title="${WAGE_TIP}">Beregnet timeløn</dt><dd>${kr(Math.round(e.wage))}</dd></dl>
       <h3>Fakturering</h3><dl>${ecoReal() ? (() => { const od = overdueLinks(); return `<dt><a href="#" data-tab="faktura">Ikke betalt til tiden</a></dt><dd${od.length ? ' style="color:var(--bad)"' : ''}>${od.length} · ${kr(Math.round(od.reduce((s2, l) => s2 + D.invoiceRemainder(l), 0)))}</dd>`; })()
@@ -902,7 +906,7 @@ function invoiceHtml(v) {
       <div class="inv-meta"><h2>Faktura</h2><div class="small">Fakturanr.: <i>tildeles i e-conomic</i><br>Dato: ${fmt(v.plannedDate)} ${v.plannedDate.slice(0, 4)}<br>Kundenr.: ${esc(payer.customerNo || '')}<br>Forfald: ${fmt(due)} ${due.slice(0, 4)} (d.d. + ${days} dage)</div></div></div>
     <div class="inv-to"><b>${esc(to.name)}</b><br>${esc(to.address || '')}<br>${esc([to.zip, to.city].filter(Boolean).join(' '))}${delivery ? `<br><span class="small">Leveringssted: ${esc(delivery)}</span>` : ''}</div>
     <table><tr><th>Beskrivelse</th><th style="text-align:right">Beløb</th></tr>${lines.map((l) => `<tr><td>${esc(l.description)}</td><td style="text-align:right">${kr(l.unitNetPrice)}</td></tr>`).join('')}
-      <tr><td style="text-align:right">I alt ekskl. moms</td><td style="text-align:right">${kr(net)}</td></tr><tr><td style="text-align:right">Moms 25 %</td><td style="text-align:right">${kr(vat)}</td></tr>
+      <tr><td style="text-align:right">I alt ekskl. moms</td><td style="text-align:right">${kr(net)}</td></tr><tr><td style="text-align:right">${vat ? 'Moms 25 %' : 'Momsfri'}</td><td style="text-align:right">${kr(vat)}</td></tr>
       <tr><td style="text-align:right"><b>At betale</b></td><td style="text-align:right"><b>${kr(gross)}</b></td></tr></table>
     <p class="small">Betaling: ${f.bank ? 'Bank reg./konto ' + esc(f.bank) : ''}${f.mobilepay ? ' · MobilePay ' + esc(f.mobilepay) : ''}${!f.bank && !f.mobilepay ? '<i>Udfyld bank/MobilePay under Admin → Firma</i>' : ''}. Angiv kundenr. ved betaling.</p></div>`;
 }
@@ -1257,7 +1261,7 @@ function applyDecisions(pairs) {
   for (const { v, d } of pairs) {
     const split = d.split ?? defaultSplit(v); const extras = (d.extras || []).filter((x) => x.text);
     if (d.result === 'udfoert') ent.push({ visitId: v.id, result: 'udfoert', service: d.service, split, extras });
-    else if (d.result === 'kontant') ent.push({ visitId: v.id, result: 'udfoert', service: d.service, split, extras, cashAmount: d.cashAmount ?? Math.round(D.visitTotal({ ...v, extras }) * 125) / 100, payMethod: 'kontant' });
+    else if (d.result === 'kontant') ent.push({ visitId: v.id, result: 'udfoert', service: d.service, split, extras, cashAmount: d.cashAmount ?? visitGross({ ...v, extras }), payMethod: 'kontant' });
     else if ((d.skip || 'skip') === 'skip') ent.push({ visitId: v.id, result: 'aflyst', note: 'Sprunget over' });
     else if (d.skip === 'forgaeves') ent.push({ visitId: v.id, result: 'forgaeves', note: 'Forgæves besøg' });
     else { const m = S.moveBulk(db, ui.user, [v], { date: d.skip === 'reinsert' ? D.nextWorkday(D.addDays(v.plannedDate, 1), db.closedDays) : d.moveDate, mode: d.skip === 'shift' ? 'shift' : 'keep' }); if (m.failed.length) bad.push(...m.failed); else { moved++; keep.set(v.id, S.keepDraft(d)); } }
@@ -1334,7 +1338,7 @@ function ruter() {
   const day = ui.day; const key = r.id + '|' + day;
   const stops = routeStops(r.id, day); const pts = stops.map((v) => addr(v.addressId));
   const sug = suggestOrder(pts); const cur = routeKm(pts);
-  const live = stops.filter((v) => v.status !== 'aflyst'); const total = live.reduce((s, v) => s + D.visitTotal(v), 0);
+  const live = stops.filter((v) => v.status !== 'aflyst'); const total = live.reduce((s, v) => s + D.visitTotal(v), 0); const totalGross = live.reduce((s, v) => s + visitGross(v), 0);
   const dr = vdraft();
   const mode = ui.routeMode || 'fm';
   const head = `<div class="card row noprint"><button data-act="routesAll">← Alle ruter</button><select id="rsel">${db.routes.map((x) => `<option value="${x.id}" ${x.id === r.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
@@ -1351,7 +1355,7 @@ function ruter() {
   const mapBlock = `<div class="noprint">${ui.hideRouteMap ? '' : '<div id="routeMap" class="map"></div>'}<div class="row small"><button class="link" data-act="toggleRouteMap">${ui.hideRouteMap ? '🗺 Vis kort' : 'Skjul kort'}</button><span class="sp"></span>${gmLinks.map((u, k) => `<a class="btn small" target="_blank" rel="noopener" href="${u}">Navigér i Google Maps${gmLinks.length > 1 ? ` (del ${k + 1})` : ''} ↗</a>`).join('')}</div></div>`;
   const fixedIds = fixedRouteOrder(r, stops).map((v) => v.id); const isDiff = stops.length > 1 && fixedIds.join() !== stops.map((v) => v.id).join();
   const dayDiff = isDiff && isAdmin() ? `<div class="row noprint small" style="margin-top:8px"><span class="pill warn">Dagens rækkefølge afviger fra rutens faste</span><button class="small" data-act="rdFix">Gør til rutens faste rækkefølge</button><button class="small" data-act="rdReset">↺ Brug den faste</button></div>` : '';
-  const stats = `<div class="row small" style="margin:6px 0"><span>${stops.length} besøg</span><span>Oms.: <b>${kr(total)}</b> (${kr(total * 1.25)} inkl. moms)</span><span>Tid: <b>${D.hm(mins(stops))}</b></span><span>${rsum ? `Kørsel <b>${D.hm(Math.round(rsum.sec / 60))}</b> (${Math.round(rsum.m / 1000)} km, Google)` : `Kørsel ca. <b>${Math.round(cur * 1.3)} km</b>${db.settings.googleKey && !rg0?.error ? ' <span class="mute">(henter Google …)</span>' : ''}`}</span><span>Provision ca. <b>${kr(Math.round(est))}</b></span>${mins(live) ? (() => { const dm = rsum ? Math.round(rsum.sec / 60) : Math.round(cur * 1.3 / 50 * 60); return `<span title="Omsætning delt med arbejde + kørsel">Oms./time: <b>${kr(Math.round(total / ((mins(live) + dm) / 60)))}</b></span>`; })() : ''}</div>`;
+  const stats = `<div class="row small" style="margin:6px 0"><span>${stops.length} besøg</span><span>Oms.: <b>${kr(total)}</b> (${kr(totalGross)} inkl. moms)</span><span>Tid: <b>${D.hm(mins(stops))}</b></span><span>${rsum ? `Kørsel <b>${D.hm(Math.round(rsum.sec / 60))}</b> (${Math.round(rsum.m / 1000)} km, Google)` : `Kørsel ca. <b>${Math.round(cur * 1.3)} km</b>${db.settings.googleKey && !rg0?.error ? ' <span class="mute">(henter Google …)</span>' : ''}`}</span><span>Provision ca. <b>${kr(Math.round(est))}</b></span>${mins(live) ? (() => { const dm = rsum ? Math.round(rsum.sec / 60) : Math.round(cur * 1.3 / 50 * 60); return `<span title="Omsætning delt med arbejde + kørsel">Oms./time: <b>${kr(Math.round(total / ((mins(live) + dm) / 60)))}</b></span>`; })() : ''}</div>`;
   if (mode === 'order') return routeOrderView(r, head);
   if (mode === 'fm') {
     $view.innerHTML = head + `<div class="card"><h2>Færdigmelding – ${esc(r.name)} <span class="mute">${fmt(day)} ${day.slice(0, 4)}</span></h2>${stats}${mapBlock}
@@ -1367,11 +1371,11 @@ function ruter() {
           ${(a.photos || []).length ? `<div class="thumbs">${a.photos.map((ph) => `<img src="${ph.src}" data-act="photo" data-src="${ph.id}" data-a="${a.id}" alt="">`).join('')}</div>` : ''}
           <div class="noprint">${extrasHtml(v, d, done)}</div></td>
         <td>${done ? `<span class="pill ${v.status === 'udfoert' || v.status === 'delvis' ? 'ok' : 'warn'}">${esc(doneLabel(v))}</span>${canUndo(v) ? ` <button type="button" class="link small noprint" data-act="undoReg" data-id="${v.id}">↩ Fortryd</button>` : ''}` : statusSeg(v, res)}
-          ${!done && res === 'kontant' ? `<div class="sub"><input type="number" min="0" step="1" class="cash" data-cash="${v.id}" value="${d.cashAmount ?? ''}" placeholder="${kr(Math.round(D.visitTotal({ ...v, extras: d.extras }) * 1.25))}"> <span class="small mute">kontant</span></div>` : ''}
+          ${!done && res === 'kontant' ? `<div class="sub"><input type="number" min="0" step="1" class="cash" data-cash="${v.id}" value="${d.cashAmount ?? ''}" placeholder="${kr(Math.round(visitGross({ ...v, extras: d.extras })))}"> <span class="small mute">kontant</span></div>` : ''}
           ${!done && res === 'spring' ? `<div class="sub"><select data-skip="${v.id}">${skipOptions(v, d)}</select>${d.skip === 'move' || d.skip === 'shift' ? `<input type="date" data-mdate="${v.id}" value="${d.moveDate || ''}">` : ''}</div>` : ''}</td>
         <td class="hide-m">${done ? `<span class="small">${esc(v.service)} · ${kr(D.visitTotal(v))}</span>` : `<select data-svc="${v.id}">${[...new Set([d.service || v.service, ...custServices(v)])].map((x) => `<option value="${esc(x)}" ${x === (d.service || v.service) ? 'selected' : ''}>${esc(x)}</option>`).join('')}<option value="__extra">+ Opret ekstra opgave …</option></select><div class="small mute">${kr(v.price)} · ${D.hm(v.durationMin ?? 15)}</div><div class="small">🧾 Faktura: ${esc(S.invoiceTextFor(db, { ...v, service: d.service || v.service }))}</div>`}</td>
         <td class="hide-m small"><a href="#" data-act="fmSplitOne" data-id="${v.id}">${splitTxt(sp)}</a></td></tr>`; }).join('')}</tbody></table>${dayDiff}
-    <div class="toolbar" style="margin-top:12px"><div class="cashbox">💰 Kontant i alt <b>${kr(stops.reduce((s, v) => { const d = dr[v.id] || {}; return s + (v.completion?.cashAmount || (d.result === 'kontant' ? (d.cashAmount ?? Math.round(D.visitTotal({ ...v, extras: d.extras }) * 125) / 100) : 0)); }, 0))}</b></div><span class="sp"></span>
+    <div class="toolbar" style="margin-top:12px"><div class="cashbox">💰 Kontant i alt <b>${kr(stops.reduce((s, v) => { const d = dr[v.id] || {}; return s + (v.completion?.cashAmount || (d.result === 'kontant' ? (d.cashAmount ?? visitGross({ ...v, extras: d.extras })) : 0)); }, 0))}</b></div><span class="sp"></span>
       <button data-act="fmSave">Gem til senere</button><button class="pri" data-act="fmCommit">✓ Gem og færdigmeld</button></div>
     <p class="small mute">Vælg Udført, Betalt (kontant) eller Udsæt for hver kunde. Kunder uden valg forbliver åbne. Ekstra opgaver kommer med på fakturaen.</p>` : '<p class="mute">Ingen besøg på ruten denne dag.</p>'}</div>`;
   } else {
@@ -1419,7 +1423,7 @@ function ruteOversigt() {
     const g = shareMin ? { legs: [{ sec: shareMin * 60, m: (DL.km || 0) * 1000 * Math.min(1, myW / DL.work) }], est: !DL.google } : null;
     const nvs = next ? routeStops(r.id, next).filter((v) => v.status !== 'aflyst' && v.status !== 'forgaeves') : []; const nRev = nvs.reduce((t2, v) => t2 + D.visitTotal(v), 0);
     const nRate = wageRate(r.id);
-    return { r, nRev, nRate, n: new Set(ags.map((a) => a.customerId)).size, year: ags.reduce((s, a) => s + D.annualRevenue(a), 0), min: mins(nvs), next, gk, ids, gErr: g0?.error, drive: g ? DP.sumLegs(g.legs) : null }; });
+    return { r, nRev, nRate, n: new Set(ags.map((a) => a.customerId)).size, year: ags.reduce((s, a) => s + D.annualRevenue(a), 0), yearVat: yearGross(ags), min: mins(nvs), next, gk, ids, gErr: g0?.error, drive: g ? DP.sumLegs(g.legs) : null }; });
   ui._ovKeys = rows.filter((x) => x.ids.length).map((x) => ({ k: x.gk, ids: x.ids, day: x.next }));
   const tot = rows.reduce((s, x) => s + x.year, 0);
   $view.innerHTML = kTabs() + `<div class="card"><div class="row"><h2 class="sp">Faste ruter (${db.routes.length})</h2><button data-act="optOpen">✨ Optimér alle ruter (forsøg)</button><button data-act="rebuildRoutes">🧩 Byg ruter ud fra kalenderen</button><button data-act="addRoute">+ Opret rute</button></div>
@@ -1428,8 +1432,8 @@ function ruteOversigt() {
     <p class="small mute">Belastning pr. dag de næste 12 måneder (mørkere = flere besøg).</p></div>
   <div class="card">${db.settings.googleKey ? `<div class="row small" style="margin-bottom:6px"><span class="sp mute">Kørsel = rutens andel af dagens samlede tur næste gang den kører (fordelt efter arbejdstid, Google hvis beregnet) – så små ruter får en fair timeløn.</span><button class="small" data-act="routesRegoogle">🔄 Genberegn alle køretider</button></div>` : '<p class="small mute">Sæt en Google-nøgle under Admin for at se rigtige køretider.</p>'}
     <table class="clickable stack"><tr><th>Rutenavn</th><th>Medarbejder</th><th>Rytme</th><th>Størrelse</th><th>Næste</th><th style="text-align:right">Oms./år</th><th style="text-align:right">Inkl. moms</th><th>Arbejde</th><th>Kørsel</th><th>I alt</th><th style="text-align:right" title="Omsætning næste gang / (arbejde + kørsel)">Oms./time</th><th style="text-align:right" title="${WAGE_TIP}">Timeløn</th></tr>
-    ${rows.map((x) => `<tr data-routemaster="${x.r.id}"><td><b>${esc(x.r.name)}</b></td><td>${esc(emp(x.r.employeeId)?.name)}</td><td>hver ${x.r.intervalWeeks}. uge</td><td>${x.n} kunder</td><td>${(() => { const op = openPastDay(x.r); return op ? `<span style="color:var(--bad)">${fmt(op)} ${op.slice(0, 4)} – åbne besøg</span><br>` : ''; })()}${x.r.anchorUnknown ? '<span style="color:var(--bad)">ukendt – sæt dato under Admin</span>' : x.next ? fmt(x.next) + ' ' + x.next.slice(0, 4) : '–'}</td><td style="text-align:right">${kr(Math.round(x.year))}</td><td style="text-align:right">${kr(Math.round(x.year * 1.25))}</td><td>${D.hm(x.min)}</td><td>${x.drive ? `${D.hm(Math.round(x.drive.sec / 60))} <span class="small mute">${Math.round(x.drive.m / 1000)} km</span>` : x.gErr ? '<span class="warn-t small">fejl</span>' : x.ids.length && db.settings.googleKey ? '<span class="mute small">henter …</span>' : '–'}</td><td><b>${x.drive ? D.hm(x.min + Math.round(x.drive.sec / 60)) : D.hm(x.min)}</b></td>${(() => { const h = (x.min + (x.drive ? x.drive.sec / 60 : 0)) / 60; return `<td style="text-align:right">${h && x.nRev ? kr(Math.round(x.nRev / h)) : '–'}</td><td style="text-align:right">${h && x.nRev ? kr(Math.round(x.nRev * x.nRate / h)) : '–'}</td>`; })()}</tr>`).join('')}
-    <tr><td colspan="5"><b>Total</b></td><td style="text-align:right"><b>${kr(Math.round(tot))}</b></td><td style="text-align:right"><b>${kr(Math.round(tot * 1.25))}</b></td><td colspan="5"></td></tr></table>
+    ${rows.map((x) => `<tr data-routemaster="${x.r.id}"><td><b>${esc(x.r.name)}</b></td><td>${esc(emp(x.r.employeeId)?.name)}</td><td>hver ${x.r.intervalWeeks}. uge</td><td>${x.n} kunder</td><td>${(() => { const op = openPastDay(x.r); return op ? `<span style="color:var(--bad)">${fmt(op)} ${op.slice(0, 4)} – åbne besøg</span><br>` : ''; })()}${x.r.anchorUnknown ? '<span style="color:var(--bad)">ukendt – sæt dato under Admin</span>' : x.next ? fmt(x.next) + ' ' + x.next.slice(0, 4) : '–'}</td><td style="text-align:right">${kr(Math.round(x.year))}</td><td style="text-align:right">${kr(Math.round(x.yearVat))}</td><td>${D.hm(x.min)}</td><td>${x.drive ? `${D.hm(Math.round(x.drive.sec / 60))} <span class="small mute">${Math.round(x.drive.m / 1000)} km</span>` : x.gErr ? '<span class="warn-t small">fejl</span>' : x.ids.length && db.settings.googleKey ? '<span class="mute small">henter …</span>' : '–'}</td><td><b>${x.drive ? D.hm(x.min + Math.round(x.drive.sec / 60)) : D.hm(x.min)}</b></td>${(() => { const h = (x.min + (x.drive ? x.drive.sec / 60 : 0)) / 60; return `<td style="text-align:right">${h && x.nRev ? kr(Math.round(x.nRev / h)) : '–'}</td><td style="text-align:right">${h && x.nRev ? kr(Math.round(x.nRev * x.nRate / h)) : '–'}</td>`; })()}</tr>`).join('')}
+    <tr><td colspan="5"><b>Total</b></td><td style="text-align:right"><b>${kr(Math.round(tot))}</b></td><td style="text-align:right"><b>${kr(Math.round(rows.reduce((t, x) => t + x.yearVat, 0)))}</b></td><td colspan="5"></td></tr></table>
     <p class="small mute">Oms./år er beregnet ud fra aftalernes pris, interval og sæson.</p></div>`;
 }
 
@@ -1629,7 +1633,7 @@ function mobileStatus(id, val, asAdmin = false) {
     const r = applyDecisions([{ v, d: dd }]); toast(r.conflicts.length ? 'Konflikt: ' + r.conflicts[0] : `${cust(v.customerId).name}: ${STLABEL[dd.result]}`); save(); render();
     setTimeout(() => document.getElementById('nextStop')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50); };
   if (val === 'udfoert') return go(d);
-  if (val === 'kontant') return openDlg(`<h2>💵 Betalt kontant – ${esc(cust(v.customerId).name)}</h2><label><span>Modtaget beløb (inkl. moms)</span><input name="amount" type="number" min="0" step="1" value="${Math.round(D.visitTotal({ ...v, extras: d.extras }) * 1.25)}" required></label>
+  if (val === 'kontant') return openDlg(`<h2>💵 Betalt kontant – ${esc(cust(v.customerId).name)}</h2><label><span>Modtaget beløb (inkl. moms)</span><input name="amount" type="number" min="0" step="1" value="${Math.round(visitGross({ ...v, extras: d.extras }))}" required></label>
     <p class="small mute">Betaler kunden med MobilePay eller kort, så tryk "Udført" – kunden får fakturaen på mail med betalingsknap.</p>`, (f) => go({ ...d, cashAmount: Number(f.amount) || 0, payMethod: 'kontant' }));
   return openDlg(`<h2>⏭ Udsæt – ${esc(cust(v.customerId).name)}</h2><label><span>Hvad skal der ske?</span><select name="skip">${skipOptions(v, {})}</select></label><label><span>Ny dato (kun ved "Skub til ny dato")</span><input type="date" name="moveDate"></label>`,
     (f) => { if ((f.skip === 'move' || f.skip === 'shift') && !f.moveDate) return 'Vælg ny dato'; go({ ...d, skip: f.skip, moveDate: f.moveDate }); });
@@ -2820,10 +2824,11 @@ async function ecoCard() {
     return;
   }
   const need = ['layout', 'paymentTerms', 'vatZone', 'customerGroup', 'product'];
-  const missing = need.filter((k) => !cfg[k]);
+  const missing = need.filter((k) => !cfg[k]); const freeC = db.customers.filter((c) => !c.deleted && D.isVatFree(c)); const freeOk = cfg.vatZoneFree && String(cfg.vatZoneFree) !== String(cfg.vatZone);
   el.innerHTML = head + `<p class="small">✓ Forbundet til <b>${esc(info.company || '')}</b> (aftale ${esc(info.agreementNumber)})</p>
-    <div class="grid">${sel('customerGroup', opts.customerGroups, 'Kundegruppe for nye kunder')}${sel('paymentTerms', opts.paymentTerms, 'Betalingsbetingelse')}${sel('vatZone', opts.vatZones, 'Momszone')}
+    <div class="grid">${sel('customerGroup', opts.customerGroups, 'Kundegruppe for nye kunder')}${sel('paymentTerms', opts.paymentTerms, 'Betalingsbetingelse')}${sel('vatZone', opts.vatZones, 'Momszone')}${freeC.length || cfg.vatZoneFree ? sel('vatZoneFree', opts.vatZones, 'Momszone til momsfri kunder') : ''}
     ${sel('layout', opts.layouts, 'Fakturalayout')}${sel('product', opts.products, 'Vare på fakturalinjer', (x) => `${x.id} · ${x.name}`)}</div>
+    ${freeC.length ? `<p class="${freeOk ? 'small mute' : 'warnbox small'}">${freeC.length} momsfri ${freeC.length === 1 ? 'kunde' : 'kunder'}: ${freeC.slice(0, 20).map((c) => `<a href="#" data-cust="${c.id}">${esc(c.name)}</a>`).join(', ')}${freeC.length > 20 ? ' …' : ''}. ${freeOk ? 'De faktureres med momszonen til momsfri kunder.' : '<b>De kan ikke faktureres, før du har valgt en momszone uden moms til dem.</b>'} Skal en kunde have moms på, så sæt flueben ved "Momspligtig" på kundekortet.</p>` : ''}
     ${(() => { const cnt = {}; for (const c of db.customers) if (!c.deleted) { const d = String(c.paymentDays ?? 8); cnt[d] = (cnt[d] || 0) + 1; }
       const ds = Object.keys(cnt).sort((a, b) => a - b); if (ds.length < 2 && !cfg.termByDays) return '';
       return `<h3>Betalingsbetingelse pr. kunde</h3><p class="small mute">Kunderne har forskellige betalingsfrister (fra SkvizBiz / kundekortet). Vælg hvilken betingelse i e-conomic hver frist svarer til – ellers bruges standard ovenfor. Opret de manglende betingelser i e-conomic (Indstillinger → Betalingsbetingelser) og tryk "Genindlæs lister".</p>
