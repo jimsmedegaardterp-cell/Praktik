@@ -1559,13 +1559,24 @@ optLoadUndo();
 /** Korte dage de næste uger, som kan samles på en tidligere dag – kun denne gang. Jim godkender hver enkelt. */
 const COLLECT_WEEKS = 6;
 const collectOpts = (o) => { const f = D.addDays(todayIso(), 1); return { fromIso: f, toIso: D.addDays(f, COLLECT_WEEKS * 7 - 1), minDay: optMinH(o) * 60, capMin: S.hardCapMin(o.maxH), back: o.back, measure: { start: startPoint(), factor: db.settings.driveFactor || 1, stopMin: Number(db.settings.stopMin) || 0, isOther } }; };
+/** Forslagene regnes i en Web Worker. Funktioner kan ikke sendes dertil, så besøg, der køres af andre, sorteres fra her. */
+function collectRun(co) {
+  const { isOther: other, ...measure } = co.measure; const data = { kind: 'collect', db: { addresses: db.addresses, agreements: db.agreements, routes: db.routes, visits: db.visits.filter((v) => v.plannedDate >= co.fromIso && v.plannedDate <= co.toIso && !other(v)), closedDays: db.closedDays }, opts: { ...co, measure } };
+  let w; try { w = new Worker(new URL('./optworker.js?v=' + (new URL(import.meta.url).searchParams.get('v') || ''), import.meta.url), { type: 'module' }); } catch { return Promise.resolve(S.shortDayProposals(db, co)); }
+  const snap = structuredClone(data); ui._collectStop = () => w.terminate(); // kopi nu: svaret hører til de data, nøglen er lavet af
+  return new Promise((res, rej) => { w.onerror = (e) => { w.terminate(); rej(new Error(e.message || 'beregningen fejlede')); };
+    w.onmessage = (e) => { if (e.data.ready) return w.postMessage(snap); w.terminate(); e.data.ok ? res(e.data.res) : rej(new Error(e.data.error)); }; });
+}
 function collectCard(o) {
   const co = collectOpts(o); // beregnes kun igen, når noget på dagene er ændret
   const key = JSON.stringify([co, db.closedDays, db.visits.filter((v) => v.plannedDate >= co.fromIso && v.plannedDate <= co.toIso).map((v) => [v.id, v.plannedDate, v.status, v.durationMin, v.extras?.length, v.manual, !!v.flag, v.routeId, v.addressId, v.history?.length]), db.addresses.reduce((t, x) => t + (x.lat || 0) + (x.lng || 0), 0)]);
-  if (ui._collectKey !== key) { // tager et øjeblik: siden vises først, og der regnes ikke, mens en optimering er i gang
-    clearTimeout(ui._collectT); if (!o.busy) ui._collectT = setTimeout(() => { if (ui.tab !== 'kunder' || ui.kView !== 'opt' || o.busy || o.res) return; ui._collect = S.shortDayProposals(db, co); ui._collectKey = key; softRender(); }, 50);
-    return `<div class="card"><h3>Korte dage, der kan samles</h3><p class="small mute">${o.busy ? 'Vises, når beregningen er færdig.' : 'Beregner …'}</p></div>`; }
-  const ps = ui._collect; const told = new Set(db.smsMessages.filter((m) => m.clientRef?.startsWith('varsel:')).map((m) => m.clientRef.slice(7))); const h = (m) => D.hm(Math.round(m)); const u = ui._collectUndo?.at(-1);
+  const u = ui._collectUndo?.at(-1);
+  if (ui._collectKey !== key) { // regnes i baggrunden, så siden aldrig låser (fx når "dage før" ændres med pilene); kun det seneste spørgsmål tæller
+    if (!o.busy && ui._collectWant !== key) { ui._collectWant = key; clearTimeout(ui._collectT); ui._collectStop?.();
+      ui._collectT = setTimeout(() => collectRun(co).then((ps) => { if (ui._collectWant !== key) return; ui._collect = ps; ui._collectKey = key; ui._collectWant = null; if (ui.tab === 'kunder' && ui.kView === 'opt' && !o.res) softRender(); })
+        .catch((e) => { if (ui._collectWant !== key) return; ui._collectWant = null; const el = document.getElementById('collectMsg'); if (el) el.textContent = 'Kunne ikke beregnes: ' + e.message; }), 300); }
+    return `<div class="card"><h3>Korte dage, der kan samles</h3><p class="small mute" id="collectMsg">${o.busy ? 'Vises, når beregningen er færdig.' : 'Beregner …'}</p>${u ? `<p class="small">✓ ${fmt(u.date)} er samlet. <button class="small" data-act="collectUndo">↩ Fortryd</button></p>` : ''}</div>`; }
+  const ps = ui._collect; const told = new Set(db.smsMessages.filter((m) => m.clientRef?.startsWith('varsel:')).map((m) => m.clientRef.slice(7))); const h = (m) => D.hm(Math.round(m));
   return `<div class="card"><h3>Korte dage, der kan samles</h3><p class="small mute">De næste ${COLLECT_WEEKS} uger: dage under ${optMinH(o)} t, der kan lægges ind på tidligere dage <b>kun denne gang</b>. Kunden kommer højst ${o.back} dage før, ingen dag går over ${D.hm(S.hardCapMin(o.maxH))}, og rytmen ændres ikke. Vil du også optimere, så gør det først: besøg, der er samlet her, ligger fast bagefter.</p>
     ${u ? `<p class="small">✓ ${fmt(u.date)} er samlet. <button class="small" data-act="collectUndo">↩ Fortryd</button></p>` : ''}
     ${ps.map((p, i) => { const ids = p.parts.flatMap((q) => q.ids), n = ids.filter((x) => told.has(x)).length;
