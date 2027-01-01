@@ -71,6 +71,7 @@ Kilder: [restdocs.e-conomic.com](https://restdocs.e-conomic.com/), [choosing-you
 
 ### Valg B: låsen mod dobbeltfakturering (7a og 7b)
 - **Reservation:** `createInvoiceDraft` reserverer alle gruppens besøg i én transaktion (`invoice_reserve`), slår referencen op i e-conomic og opretter først derefter kladden. Et besøg kan kun høre til én reference pr. (firma, aftalenummer). Et overlap giver `conflict`, og intet oprettes.
+- **Fundet eller oprettet:** svaret har `found` (#118 punkt 15). Er `found` sand, og har besøget været fortrudt, bliver fakturaen uafklaret og bogføres først, når admin har kontrolleret den. En ældre serverfunktion sender ikke feltet; så afslører kun et andet beløb det. App og serverfunktion kan opdateres i vilkårlig rækkefølge.
 - **Tidslås:** kun ét kald ad gangen pr. reference. Ved kendt udfald slippes den straks. Ved timeout/5xx udløber den efter 10 min; hvert kald til e-conomic afbrydes efter 60 s, så handlingen er altid slut før låsen. Reservationen af besøgene udløber **ikke**.
 - **Frigivelse:** kun gennem `releaseReference`, som spærrer referencen, kontrollerer e-conomic (hverken kladde eller faktura, eller en bogført faktura, som Jim har markeret som krediteret) og frigiver besøgene. En frigivet reference kan aldrig bruges igen, så et forsinket kald ikke kan genoplive den. Derfor kan "Fakturér besøgene igen" ikke fortrydes.
 - **Rettigheder:** tabellerne kan kun læses af firmaets admin og kun skrives gennem funktionerne (admin med to-trinslogin). De indeholder kun id'er. Ingen service_role.
