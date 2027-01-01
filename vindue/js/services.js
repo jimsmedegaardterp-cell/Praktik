@@ -978,7 +978,8 @@ export function freshShiftFrom(db, todayIso) {
 
 /** Kunden med kundenr. (ellers entydigt navn), eller null ved tvivl. */
 function findByNo(live, no, name) { const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
-  const byNo = no ? live.filter((c) => c.customerNo === no || c.skvizbizId === no) : []; const byName = name ? live.filter((c) => norm(c.name) === norm(name)) : [];
+  const byNo = no ? live.filter((c) => [c.customerNo, c.skvizbizId].some((x) => x && String(x) === String(no))) : []; // flere med nummeret: kun navnet på en af dem kan afgøre det
+  const byName = name ? (byNo.length > 1 ? byNo : live).filter((c) => norm(c.name) === norm(name)) : [];
   return byNo.length === 1 ? byNo[0] : byName.length === 1 ? byName[0] : null; }
 
 /**
@@ -1014,21 +1015,24 @@ export function resolveStranded(db, user, visitId, how) {
 /** Fakturakøen uden arbejde, der mangler admins afgørelse (se strandedWork). */
 export function billableQueue(db) { const q = D.invoiceQueue(db.visits, db.invoiceLinks); const s = new Set(strandedWork(db).map((x) => x.visit.id)); return s.size ? q.filter((v) => !s.has(v.id)) : q; }
 
-/** Efter import: kobl gemte noter og OBS (clearCustomerData) på de nye kunder – kundenr. først, ellers entydigt navn. */
+/** Efter import: kobl gemte noter og OBS (clearCustomerData) på de nye kunder – på kundenr.; kun noter uden nummer kobles på et entydigt navn. */
 export function relinkCarriedNotes(db) {
   const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim(); let n = 0;
   const live = db.customers.filter((c) => !c.deleted);
-  const find = (no, name) => findByNo(live, no, name);
+  // har noten et nummer, er det nummeret, der gælder (samme regel som looseNotes i erase.js): navnet bruges kun uden nummer, eller når flere kunder deler nummeret.
+  // En tvetydig note (unsure) kobles aldrig på navnet, og kun på nummeret, hvis det er entydigt
+  const known = (no) => live.some((c) => [c.customerNo, c.skvizbizId].some((x) => x && String(x) === String(no)));
+  const match = (x, no, name) => (x.unsure === 'nr' || (no && !known(no)) ? null : findByNo(live, no, x.unsure ? null : name));
   const addrOf = (c, street) => { const st = norm(String(street || '').split(',')[0]); return st ? db.addresses.find((a) => a.customerId === c.id && norm(a.street.split(',')[0]) === st) : null; };
   for (const x of db.customerNotes || []) {
     if (x.customerId || !x.carryName) continue;
-    const c = find(x.carryNo, x.unsure ? null : x.carryName); if (!c) continue; // unsure: kun på kundenummer, aldrig på navnet
+    const c = match(x, x.carryNo, x.carryName); if (!c) continue;
     x.customerId = c.id; x.addressId = addrOf(c, x.carryStreet)?.id || null;
     delete x.carryNo; delete x.carryName; delete x.carryStreet; delete x.unsure; n++;
   }
   const left = [];
   for (const x of db.settings.carryObs || []) {
-    const c = find(x.no, x.unsure ? null : x.name); const a = c && (x.street ? addrOf(c, x.street) || db.addresses.find((y) => y.customerId === c.id) : null);
+    const c = match(x, x.no, x.name); const a = c && (x.street ? addrOf(c, x.street) || db.addresses.find((y) => y.customerId === c.id) : null);
     if (!c || (x.obs && !a)) { left.push(x); continue; }
     if (x.obs && !String(a.obs || '').includes(x.obs)) a.obs = [a.obs, x.obs].filter(Boolean).join(' · ');
     if (x.rememberNext && !String(c.rememberNext || '').includes(x.rememberNext)) c.rememberNext = [c.rememberNext, x.rememberNext].filter(Boolean).join(' · ');
