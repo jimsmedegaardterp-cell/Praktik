@@ -1892,8 +1892,8 @@ async function ecoPushDialog(customerId) {
 /** Arbejde fra en enhed, der var offline, da kundedata blev ryddet – afklares her, før det kan faktureres. */
 function undoneCard() {
   const xs = isAdmin() ? D.undoneInvoiced(db.visits, db.invoiceLinks) : []; if (!xs.length) return '';
-  return `<div class="card" style="border-color:var(--bad)"><h2>⚠️ Fortrudt, men på en faktura (${xs.length})</h2><p class="small">Fakturaen gælder den gamle registrering, også hvis besøget er registreret igen. Slet kladden, eller lav en kreditnota i e-conomic.</p>
-    ${xs.map((v) => `<div><a href="#" data-cust="${v.customerId}">${esc(cust(v.customerId)?.name)}</a> · ${fmt(v.plannedDate)} · ${esc(v.service)}</div>`).join('')}</div>`;
+  return `<div class="card" style="border-color:var(--bad)"><h2>⚠️ Fortrudt, men på en faktura (${xs.length})</h2><p class="small">Fakturaen kan gælde den gamle registrering, også hvis besøget er registreret igen. Sammenlign beløb og dato i e-conomic. Er den forkert, så slet kladden, eller lav en kreditnota.</p>
+    ${xs.map((v) => `<div><a href="#" data-cust="${v.customerId}">${esc(cust(v.customerId)?.name)}</a> · ${fmt(v.plannedDate)} · ${esc(v.service)}${D.isBillable(v) ? ` · nu ${kr(D.visitTotal(v))} ekskl. moms, udført ${fmt(v.completion.at.slice(0, 10))} <button class="small" data-act="invConfirm" data-id="${v.id}">Fakturaen er rigtig</button>` : ''}</div>`).join('')}</div>`;
 }
 function strandedCard() {
   const xs = isAdmin() ? S.strandedWork(db) : []; if (!xs.length) return '';
@@ -2323,6 +2323,7 @@ document.addEventListener('click', async (e) => {
       case 'credited': if (!confirm('Har du lavet en kreditnota for hele fakturaen i e-conomic? Appen laver den ikke.')) return; await S.markCredited(db, ui.user, id); break;
       case 'creditRelease': if (!confirm('Læg besøgene i faktureringskøen igen? De faktureres kun, når du selv trykker – ret først prisen, hvis den var forkert. Kan ikke fortrydes.')) return; await S.markCredited(db, ui.user, id, { release: true, economic: ecoApi() }); break;
       case 'creditUndo': S.undoCredited(db, ui.user, id); break;
+      case 'invConfirm': if (!confirm('Har du kontrolleret i e-conomic, at fakturaens beløb og dato er rigtige?')) return; S.confirmInvoice(db, ui.user, id); break;
       case 'draftGone': if (!confirm('Er kladden slettet i e-conomic og IKKE bogført? Så lægges besøgene i køen igen (faktureres kun i hånden).')) return; await S.releaseDraft(db, ui.user, id, ecoApi()); break;
       case 'book': b.disabled = true; await S.bookInvoice(db, ui.user, id, ecoApi()); break;
       case 'autoHere': if (!confirm('Lad denne enhed stå for automatisk fakturering? Den starter om 10 minutter, så en anden enhed når at stoppe.')) return; S.moveAutoRunner(db.settings, thisDevice()); await save(); doSync(); break; // gemt og sendt med det samme

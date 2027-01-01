@@ -141,6 +141,7 @@ test('Gammel registrering faktureret, besøget registreret igen til en anden pri
 test('Samme forløb, men enheden med den nye registrering fakturerer selv før synk: den finder den gamle kladde og advarer', async () => {
   const t = await late(); done(t.a, t.v, { opId: 'ny', at: AT, price: t.old + 50 }); const [l] = await t.bill(t.a, t.A); assert.equal(t.docs(), 1); assert.equal(l.total, t.old, 'kladdens eget beløb'); assert.deepEqual(warn(t.a), [t.v.id]);
   for (const [x, y] of [[t.l, l], [l, t.l]]) { const m = SY.resolveConflict({ kind: 'invoice', id: l.id, data: clone(x) }, { data: clone(y) }); const w = m.take === 'server' ? y : m.data; assert.deepEqual(D.undoneInvoiced(t.a.visits, [w]).map((v) => v.id), [t.v.id], 'også efter synk'); }
+  const g = await late(); done(g.a, g.v, { opId: 'ny', at: AT, price: g.old * 1.25 }); g.rest.book(Object.keys(g.rest.st.drafts)[0]); const [y] = await g.bill(g.a, g.A); assert.deepEqual([y.status, y.total, warn(g.a)], ['bogført', g.old, [g.v.id]], 'ny netto = gammel brutto');
   const k = await late(); done(k.a, k.v, { opId: 'ny', at: AT, price: k.old + 50 }); k.rest.book(Object.keys(k.rest.st.drafts)[0]); await k.bill(k.a, k.A); assert.deepEqual(warn(k.a), [k.v.id], 'allerede bogført');
 });
 
@@ -150,4 +151,22 @@ test('Ingen falsk alarm: almindelig ny kladde, samme pris og dag igen, tabt svar
   const e = await late(); done(e.a, e.v, { opId: 'ny', at: AT }); assert.deepEqual(warn(join(e)), [e.v.id], 'samme pris, men fakturaen har den gamle dato');
   const r = two(); r.rest.st.lose['POST/invoices/drafts'] = 1; const [f] = await r.bill(r.a, r.A); assert.equal(f.status, 'fejl'); r.rest.st.now += 601e3; await S.retryInvoice(r.a, admin, f.id, r.A); assert.equal(f.status, 'kladde'); assert.deepEqual(warn(r.a), []);
   delete f.billed; assert.deepEqual(warn(r.a), []);
+});
+
+test('Fundet dokument efter en fortrydelse er uafklaret, også ved samme beløb – uanset hvordan det findes – til admin har kontrolleret det', async () => {
+  for (const booked of [false, true]) { const t = await late(); done(t.a, t.v, { opId: 'ny', at: AT }); if (booked) t.rest.book(Object.keys(t.rest.st.drafts)[0]); const [l] = await t.bill(t.a, t.A); assert.deepEqual([l.status, l.total, warn(t.a)], [booked ? 'bogført' : 'kladde', t.old, [t.v.id]], 'samme pris, anden dato');
+    if (!booked) { await S.bookInvoice(t.a, admin, l.id, t.A); assert.equal(l.status, 'kladde'); }
+    assert.throws(() => S.confirmInvoice(t.a, { id: 'u2', role: 'medarbejder', employeeId: 'e2' }, t.v.id)); S.confirmInvoice(t.a, admin, t.v.id); assert.deepEqual(warn(t.a), []); assert.ok(t.a.audit.some((x) => x.action === 'invoice.confirmed'));
+    if (!booked) { await S.bookInvoice(t.a, admin, l.id, t.A); assert.equal(l.status, 'bogført'); assert.deepEqual(warn(t.a), []); } }
+  // fundet under afstemning af et fejlet link (ikke ved selve oprettelsen)
+  const t = await late(); done(t.a, t.v, { opId: 'ny', at: AT }); const w = t.a.visits.find((x) => x.status === 'planlagt' && x.customerId === t.v.customerId && x.id !== t.v.id); done(t.a, w); t.a.invoiceLinks.push({ ...clone(t.l), status: 'fejl', draftNumber: null, billed: { [t.v.id]: D.billedAs(t.get(t.a)) } });
+  await S.approveInvoices(t.a, admin, [t.v.id, w.id], t.A, { perCustomer: true }); assert.deepEqual(warn(t.a), [t.v.id]);
+  // et besøg, der er planlagt igen, kan ikke bekræftes
+  const p = await late(); const d = join(p); assert.throws(() => S.confirmInvoice(d, admin, p.v.id), /ikke registreret/);
+});
+
+test('Den gamle registrering faktureres i samme øjeblik, som den nye er ved at blive det: kladdens beløb gælder, og der advares', async () => {
+  const t = two(); const old = D.visitTotal(t.get(t.a)); await t.undo(t.a, t.A, async () => false); t.rest.st.now += 601e3; done(t.a, t.v, { opId: 'ny', at: AT, price: old + 50 });
+  const create = t.A.createDraftInvoice.bind(t.A); t.A.createDraftInvoice = async (p) => { t.A.createDraftInvoice = create; await t.bill(t.b, t.B); return create(p); };
+  const [l] = await t.bill(t.a, t.A); assert.deepEqual([t.docs(), l.status, l.total, warn(t.a)], [1, 'kladde', old, [t.v.id]]);
 });

@@ -184,7 +184,7 @@ export const undoes = (a, b) => !!a && !!b?.completion && (a.history || []).some
 export const billedAs = (v) => [round2(visitTotal(v)), v.completion?.at?.slice(0, 10) ?? null];
 /** Gælder fakturaen en anden registrering end den, besøget har nu? (fortrudt, eller fortrudt og registreret igen med andet beløb eller anden dato) */
 export const staleOnInvoice = (v, l) => { if (!(v.history || []).some((h) => h.action === 'fortrudt')) return false; if (!isBillable(v)) return true;
-  const b = l.billed?.[v.id], n = billedAs(v); return !!b && (b[0] !== n[0] || b[1] !== n[1]); };
+  const b = l.billed?.[v.id], n = billedAs(v); return b === null || (!!b && (b[0] !== n[0] || b[1] !== n[1])); }; // null = uafklaret, undefined = link fra før #147
 /** Fortrudte besøg, hvis gamle registrering alligevel er på en faktura. Vises, til kladden er slettet eller fakturaen krediteret – også efter en ny registrering. */
 export const undoneInvoiced = (visits, invoiceLinks) => { const held = new Map(); for (const l of invoiceLinks) if (linkHoldsVisits(l)) for (const id of l.visitIds) held.set(id, [...(held.get(id) || []), l]);
   return visits.filter((v) => held.get(v.id)?.some((l) => staleOnInvoice(v, l))); };

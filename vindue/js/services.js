@@ -267,6 +267,21 @@ function applyReleased(db, user, l, reason) {
   audit(db, user.id, reason === 'erstattet' ? 'invoice.replaced' : 'invoice.released', l.id, { visitIds: l.visitIds, reason });
 }
 
+/**
+ * Et dokument, denne enhed ikke selv lige har oprettet, kan gælde en tidligere, fortrudt registrering af samme besøg (samme reference), og e-conomics
+ * svar viser ikke hvilken – heller ikke når beløbet passer. De fortrudte besøg markeres derfor uafklaret, og linket får dokumentets eget beløb.
+ */
+function adopt(db, link, { net, gross }) {
+  const ids = db.visits.filter((v) => link.visitIds.includes(v.id) && (v.history || []).some((h) => h.action === 'fortrudt')).map((v) => v.id); if (!ids.length) return;
+  link.billed = { ...link.billed, ...Object.fromEntries(ids.map((id) => [id, null])) }; if (net != null) link.total = net; else if (gross != null) link.total = D.round2(gross / 1.25);
+}
+const unproven = (link) => Object.values(link.billed || {}).includes(null);
+/** Admin har kontrolleret i e-conomic, at fakturaen passer til den registrering, besøget har nu → advarslen og spærren for bogføring ophæves. */
+export function confirmInvoice(db, user, visitId) {
+  require_(user, 'invoice.approve'); const v = db.visits.find((x) => x.id === visitId); if (!v || !D.isBillable(v)) throw new Error('Besøget er ikke registreret – slet kladden, eller lav en kreditnota');
+  for (const l of db.invoiceLinks) if (l.visitIds.includes(visitId) && D.linkHoldsVisits(l) && D.staleOnInvoice(v, l)) { l.billed = { ...l.billed, [visitId]: D.billedAs(v) }; l.error = null; audit(db, user.id, 'invoice.confirmed', l.id, { visit: visitId, billed: l.billed[visitId] }); }
+}
+
 /** Findes linket allerede i e-conomic (bogført eller som kladde) via referencen SV-<id>? Opdaterer linket. Flere fund → fejl (intet gæt).
  *  strict: kan kladder ikke slås op (ældre serverfunktion), er fravær ikke bevist → fejl (#117 R2), så reservationen bevares. */
 async function lookupExisting(db, user, link, economic, { strict = false } = {}) {
@@ -275,14 +290,14 @@ async function lookupExisting(db, user, link, economic, { strict = false } = {})
     const f = economic.findBooked && await economic.findBooked(ref);
     if (f?.ambiguous) throw new Error(`${f.ambiguous} bogførte fakturaer har referencen ${ref} – kontrollér i e-conomic`);
     if (!f?.invoiceNumber) return false;
-    Object.assign(link, { status: 'bogført', invoiceNumber: f.invoiceNumber, gross: f.gross, payment: 'åben', error: null }); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return { gross: f.gross };
+    const known = link.status === 'kladde'; Object.assign(link, { status: 'bogført', invoiceNumber: f.invoiceNumber, gross: f.gross, payment: 'åben', error: null }); if (!known) adopt(db, link, f); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return true;
   };
-  const b = await booked(); if (b) return b;
+  if (await booked()) return true;
   if (economic.findDraft) {
     const d = await economic.findDraft(ref);
     if (d?.unsupported) { if (strict) throw new Error('kladder kan ikke slås op – læg den nye serverfunktion "economic" i Supabase'); return false; }
     if (d?.ambiguous) throw new Error(`${d.ambiguous} kladder har referencen ${ref} – slet de overskydende i e-conomic`);
-    if (d?.draftNumber) { const isNew = link.status !== 'kladde' || link.draftNumber !== d.draftNumber; Object.assign(link, { status: 'kladde', draftNumber: d.draftNumber, error: null, ...(d.gross ? { gross: d.gross } : {}) }); if (isNew) audit(db, user.id, 'invoice.draftFound', link.id, { draftNumber: d.draftNumber }); return { net: d.net, gross: d.gross }; }
+    if (d?.draftNumber) { const isNew = link.status !== 'kladde' || link.draftNumber !== d.draftNumber; Object.assign(link, { status: 'kladde', draftNumber: d.draftNumber, error: null, ...(d.gross ? { gross: d.gross } : {}) }); if (isNew) { adopt(db, link, d); audit(db, user.id, 'invoice.draftFound', link.id, { draftNumber: d.draftNumber }); } return true; }
   }
   return strict ? booked() : false; // strict: bogført mellem de to opslag?
 }
@@ -357,11 +372,8 @@ async function pushDraft(db, user, link, economic) {
         ...(v.extras || []).filter((x) => x.text).map((x) => ({ description: `Ekstra: ${x.text} – ${a?.street ?? ''}`, quantity: 1, unitNetPrice: Number(x.price) || 0 }))]; }).flat();
     const total = D.round2(lines.reduce((s, l) => s + l.unitNetPrice * (l.quantity || 1), 0));
     link.billed = Object.fromEntries(link.visitIds.map((id) => [id, D.billedAs(db.visits.find((x) => x.id === id))]));
-    // et dokument, der fandtes i forvejen, kan gælde en tidligere, fortrudt registrering: passer beløbet ikke, er det dokumentets eget beløb, der gælder
-    const settle = ({ net, gross } = {}) => { const tol = 0.01 * lines.length + 0.005; const off = net != null ? Math.abs(net - total) > tol : gross != null && Math.abs(gross - total * 1.25) > tol && Math.abs(gross - total) > tol;
-      if (off) for (const id of link.visitIds) link.billed[id] = [null, null]; link.total = off ? net ?? D.round2(gross / 1.25) : total; };
     // #111 HUL 3: findes fakturaen allerede (bogført eller som kladde, fx efter et tabt svar), bruges den – ingen ny kladde
-    const old = await lookupExisting(db, user, link, economic); if (old) { settle(old); return link; }
+    if (await lookupExisting(db, user, link, economic)) { if (!unproven(link)) link.total = total; return link; }
     await ensureCustomer(db, user, c, economic, addr);
     const dates = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at?.slice(0, 10)).filter(Boolean).sort();
     const create = () => economic.createDraftInvoice({ idempotencyKey: link.id, visitIds: link.visitIds, customerExternalId: c.economicNumber, lines,
@@ -378,9 +390,10 @@ async function pushDraft(db, user, link, economic) {
     }
     if (res.state === 'released') { applyReleased(db, user, link, res.reason); return link; }
     if (res.state) throw new Error(res.state === 'busy' ? BUSY : res.state === 'conflict' ? `Besøgene er allerede reserveret af en anden faktura (${res.refs.join(', ')}) – synkronisér og prøv igen` : 'Referencen bruges af andre besøg – kontakt support');
-    if (res.invoiceNumber) { Object.assign(link, { status: 'bogført', invoiceNumber: res.invoiceNumber, gross: res.gross, payment: 'åben', error: null }); settle(res); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: res.invoiceNumber }); return link; }
-    const { draftNumber, gross } = res; settle(res);
-    Object.assign(link, { status: 'kladde', draftNumber, error: null, ...(gross ? { gross } : {}) });
+    if (res.invoiceNumber) { Object.assign(link, { status: 'bogført', invoiceNumber: res.invoiceNumber, gross: res.gross, total, payment: 'åben', error: null }); adopt(db, link, res); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: res.invoiceNumber }); return link; }
+    const { draftNumber, gross, net } = res;
+    Object.assign(link, { status: 'kladde', draftNumber, error: null, total, ...(gross ? { gross } : {}) });
+    if (net != null && Math.abs(net - total) > 0.005 * lines.length + 0.005) adopt(db, link, res); // en anden enhed nåede det lige før: beløbet er ikke denne registrerings
     audit(db, user.id, 'invoice.draft', link.id, { draftNumber });
   } catch (e) {
     if (e instanceof CouplingNeeded) { Object.assign(link, { status: 'kobling', error: e.message }); audit(db, user.id, 'invoice.coupling', link.id, {}); return link; }
@@ -549,7 +562,7 @@ export async function bookInvoice(db, user, linkId, economic) {
   if (draftsOnly(db, economic)) throw new Error('"Kun kladder" er slået til – bogfør kladden i e-conomic');
   if (link.booking) return link; // lås mod dobbeltklik
   // gælder kladden en registrering, der er fortrudt, bogføres den aldrig (kan ikke fortrydes) – heller ikke automatisk
-  if (db.visits.some((v) => link.visitIds.includes(v.id) && D.staleOnInvoice(v, link))) { link.error = 'Kladden gælder en registrering, der er fortrudt. Slet kladden i e-conomic, og læg derefter besøgene i køen igen.'; return link; }
+  if (db.visits.some((v) => link.visitIds.includes(v.id) && D.staleOnInvoice(v, link))) { link.error = 'Kladden kan gælde en registrering, der er fortrudt. Se advarslen øverst under Fakturering.'; return link; }
   link.booking = true;
   try {
     const c = db.customers.find((x) => x.id === link.customerId); const sendBy = db.settings.economic?.sendEmail === false ? 'none' : sendByFor(c);
