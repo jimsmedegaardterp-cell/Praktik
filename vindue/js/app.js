@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-01 #155';
+export const VERSION = '2027-01-01 #156';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -1562,7 +1562,10 @@ const collectOpts = (o) => { const f = D.addDays(todayIso(), 1); return { fromIs
 function collectCard(o) {
   const co = collectOpts(o); // beregnes kun igen, når noget på dagene er ændret
   const key = JSON.stringify([co, db.closedDays, db.visits.filter((v) => v.plannedDate >= co.fromIso && v.plannedDate <= co.toIso).map((v) => [v.id, v.plannedDate, v.status, v.durationMin, v.extras?.length, v.manual, !!v.flag, v.routeId, v.addressId, v.history?.length]), db.addresses.reduce((t, x) => t + (x.lat || 0) + (x.lng || 0), 0)]);
-  if (ui._collectKey !== key) { ui._collect = S.shortDayProposals(db, co); ui._collectKey = key; } const ps = ui._collect; const told = new Set(db.smsMessages.filter((m) => m.clientRef?.startsWith('varsel:')).map((m) => m.clientRef.slice(7))); const h = (m) => D.hm(Math.round(m)); const u = ui._collectUndo?.at(-1);
+  if (ui._collectKey !== key) { // tager et øjeblik: siden vises først, og der regnes ikke, mens en optimering er i gang
+    clearTimeout(ui._collectT); if (!o.busy) ui._collectT = setTimeout(() => { if (ui.tab !== 'kunder' || ui.kView !== 'opt' || o.busy || o.res) return; ui._collect = S.shortDayProposals(db, co); ui._collectKey = key; softRender(); }, 50);
+    return `<div class="card"><h3>Korte dage, der kan samles</h3><p class="small mute">${o.busy ? 'Vises, når beregningen er færdig.' : 'Beregner …'}</p></div>`; }
+  const ps = ui._collect; const told = new Set(db.smsMessages.filter((m) => m.clientRef?.startsWith('varsel:')).map((m) => m.clientRef.slice(7))); const h = (m) => D.hm(Math.round(m)); const u = ui._collectUndo?.at(-1);
   return `<div class="card"><h3>Korte dage, der kan samles</h3><p class="small mute">De næste ${COLLECT_WEEKS} uger: dage under ${optMinH(o)} t, der kan lægges ind på tidligere dage <b>kun denne gang</b>. Kunden kommer højst ${o.back} dage før, ingen dag går over ${D.hm(S.hardCapMin(o.maxH))}, og rytmen ændres ikke. Vil du også optimere, så gør det først: besøg, der er samlet her, ligger fast bagefter.</p>
     ${u ? `<p class="small">✓ ${fmt(u.date)} er samlet. <button class="small" data-act="collectUndo">↩ Fortryd</button></p>` : ''}
     ${ps.map((p, i) => { const ids = p.parts.flatMap((q) => q.ids), n = ids.filter((x) => told.has(x)).length;
@@ -2273,6 +2276,7 @@ document.addEventListener('click', async (e) => {
         if (stale()) return alert(staleMsg);
         const fm = O.finalMoves(o.P, sel); const nR = o.routeMoves.filter((m) => !o.routeOff.has(m.key)).length;
         if (!confirm(`${o.free ? `Flyt ${fm.moves.length} kunder til nye dage permanent fra ${fmt(o.start)}? Bagefter bygges nye ruter ud fra kalenderen.` : `Flyt ${nR} hele ruter og ${sel.length} enkeltkunder permanent (${fm.moves.length} kunder i alt) fra ${fmt(o.start)}?`}\n\nDet kan fortrydes bagefter med "Fortryd optimering", og backup-filen kan altid gendannes.`)) return;
+        toast('Kontrollerer hele kalenderen – det kan tage lidt tid …'); await new Promise((r) => setTimeout(r, 60)); // beskeden når at blive vist, før kontrollen optager siden
         // tjek igen lige før (dialogerne kan have stået åbne); herfra ingen await mellem tjek, kapacitetskontrol, kopi og ændring
         if (stale()) return alert(staleMsg);
         // #107: kapacitetskontrollen kører LIGE FØR ændringen på de data, der er nu, og måler hele den færdige kalender

@@ -1401,18 +1401,21 @@ const looseOn = (db) => { const ags = new Set(db.agreements.map((a) => a.id)); r
  */
 export function shortDayProposals(db, { fromIso, toIso, minDay = 360, capMin = 540, back = 4, measure = {} }) {
   const closed = db.closedDays || []; const by = liveDays(db, fromIso, toIso, measure);
-  const T = (vs, d) => dayTotals({ ...db, visits: vs.map((v) => (v.plannedDate === d ? v : { ...v, plannedDate: d })) }, d, d, measure)[d]?.total || 0;
+  // køretiden er det dyre: samme dag med de samme besøg regnes kun én gang, og kan arbejdet alene ikke være på dagen, regnes den slet ikke
+  const near = { ...db, routes: db.routes, addresses: [] }, used = new Map(db.addresses.map((a) => [a.id, a])), memo = new Map(), stop = measure.stopMin || 0;
+  const T = (vs, d) => { const k = d + '|' + vs.map((v) => v.id).join(); if (!memo.has(k)) memo.set(k, dayTotals({ ...near, addresses: [...new Set(vs.map((v) => v.addressId))].map((id) => used.get(id)).filter(Boolean), visits: vs.map((v) => (v.plannedDate === d ? v : { ...v, plannedDate: d })) }, d, d, measure)[d]?.total || 0); return memo.get(k); };
+  const fits = (vs, d) => Math.round(vs.reduce((s, v) => s + D.visitMin(v), 0) + new Set(vs.map((v) => v.addressId)).size * stop) <= capMin ? T(vs, d) : Infinity;
   const loose = looseOn(db);
   const out = [];
   for (const d of [...by.keys()].sort()) { // stigende dato: en modtagerdag er altid behandlet før og tømmes derfor ikke selv bagefter
     const vs = by.get(d); const total = T(vs, d); if (total >= minDay || !vs.every(loose)) continue;
     const to = [...by.keys()].filter((t) => t < d && D.diffDays(t, d) <= back && !D.isClosedDay(t, closed)).sort(); if (!to.length) continue;
     const was = new Map(to.map((t) => [t, T(by.get(t), t)])); let plan = null;
-    for (const t of to) { const after = T([...by.get(t), ...vs], t); if (after <= capMin && (!plan || after - was.get(t) < plan.cost)) plan = { cost: after - was.get(t), days: new Map([[t, vs]]) }; }
+    for (const t of to) { const after = fits([...by.get(t), ...vs], t); if (after <= capMin && (!plan || after - was.get(t) < plan.cost)) plan = { cost: after - was.get(t), days: new Map([[t, vs]]) }; }
     if (!plan) { // del dagen: den længste adresse først, hver på den dag, hvor den koster mindst
       const grp = new Map(); for (const v of vs) grp.set(v.addressId, [...(grp.get(v.addressId) || []), v]); const days = new Map(); let ok = true, cost = 0; const w = (g) => g.reduce((s, v) => s + D.visitMin(v), 0);
       for (const g of [...grp.values()].sort((a, b) => w(b) - w(a))) { let best = null;
-        for (const t of to) { const now = [...by.get(t), ...(days.get(t) || [])]; const b = T(now, t), a = T([...now, ...g], t); if (a <= capMin && (!best || a - b < best.c)) best = { t, c: a - b }; }
+        for (const t of to) { const now = [...by.get(t), ...(days.get(t) || [])]; const b = T(now, t), a = fits([...now, ...g], t); if (a <= capMin && (!best || a - b < best.c)) best = { t, c: a - b }; }
         if (!best) { ok = false; break; } days.set(best.t, [...(days.get(best.t) || []), ...g]); cost += best.c; }
       if (ok) plan = { cost, days };
     }
