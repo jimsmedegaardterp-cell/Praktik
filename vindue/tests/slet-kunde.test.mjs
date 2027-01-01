@@ -99,3 +99,8 @@ test('OBS, der er koblet på igen, kommer ikke tilbage på ventelisten fra en an
   a.settings.carryObs = [{ no: c.customerNo, name: c.name, street: a.addresses.find((x) => x.customerId === c.id).street, obs: 'Løs hund' }]; await A.sync(a); await B.sync(b); S.relinkCarriedNotes(a); await A.sync(a); await B.sync(b); b.settings.stopMin = 3; await B.sync(b); await A.sync(a);
   assert.deepEqual([a.settings.carryObs, b.settings.carryObs], [[], []]);
 });
+
+test('Spærret, når en fortrudt registrering stadig er på en bogført faktura: advarslen må ikke forsvinde med kunden', () => {
+  const { db, id, v } = setup(); S.undoRegistration(db, admin, v.id); bill(db, v); assert.match(E.deleteCheck(db, id).block.join(), /fortrudt besøg er stadig på en faktura/); assert.throws(() => S.deleteCustomer(db, admin, id));
+  reg(db, db.visits.find((x) => x.id === v.id), { opId: 'ny' }); const l = db.invoiceLinks.at(-1); l.billed = { [v.id]: null }; assert.equal(E.deleteCheck(db, id).block.length, 1); S.confirmInvoice(db, admin, v.id); S.deleteCustomer(db, admin, id); clean(db); assert.deepEqual(D.undoneInvoiced(db.visits, db.invoiceLinks), [], 'bekræftelsen gælder også efter sletningen');
+});

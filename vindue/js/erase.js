@@ -2,7 +2,7 @@
 // Princip: det, der skal bestå af hensyn til løn, omsætning og bogføring, er opregnet her (hvidliste); alt andet fjernes – så et nyt felt på
 // en kunde eller adresse ikke bliver glemt. Alle funktioner er gentagelige: kørt to gange giver det samme, og synk kan derfor køre dem igen,
 // hvis en enhed, der var offline, sender noget om en slettet kunde.
-import { invoiceQueue, releasedVisits } from './domain.js';
+import { invoiceQueue, releasedVisits, undoneInvoiced } from './domain.js';
 
 export const ERASED_NAME = 'Slettet kunde';
 const WORK = 'Udført arbejde', EXTRA = 'Ekstraopgave', GONE = '[slettet]';
@@ -105,6 +105,8 @@ export function deleteCheck(db, id) {
   if (todo) block.push(`${n(todo, 'udført besøg er', 'udførte besøg er')} ikke faktureret. Fakturér dem, eller fortryd registreringen.`);
   const busy = links.filter((l) => ['afventer', 'kladde', 'fejl', 'kobling'].includes(l.status)).length;
   if (busy) block.push(`${n(busy, 'faktura er', 'fakturaer er')} ikke færdig (kladde, fejl eller under oprettelse). Afslut dem under Fakturering.`);
+  // ellers forsvandt advarslen sammen med besøget, og den forkerte faktura blev aldrig krediteret
+  const undone = undoneInvoiced(db.visits, links).filter((v) => own.has(v.id)).length; if (undone) block.push(`${n(undone, 'fortrudt besøg er', 'fortrudte besøg er')} stadig på en faktura. Se advarslen øverst under Fakturering.`);
   const kids = db.customers.filter((c) => c.billTo === id && !c.deleted);
   if (kids.length) warn.push(`Kunden betaler for ${kids.slice(0, 5).map((c) => c.name).join(', ')}${kids.length > 5 ? ` og ${kids.length - 5} flere` : ''}. De får selv fakturaen fremover.`);
   const due = links.filter((l) => l.status === 'bogført' && l.payment !== 'betalt').length; if (due) warn.push(`${n(due, 'faktura står', 'fakturaer står')} som ubetalt. Du kan ikke sende påmindelser fra appen bagefter.`);
