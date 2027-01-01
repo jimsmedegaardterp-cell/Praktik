@@ -291,7 +291,9 @@ async function approveInvoicesNow(db, user, visitIds, economic, { perCustomer } 
   // en slettet kunde har hverken navn eller adresse at fakturere til (arbejdet kom ind fra en offline enhed efter sletningen)
   const queue = picked.filter((v) => !gone.has(v.customerId) && !gone.has(payerOf(v)));
   if (picked.length && !queue.length) throw new Error('Kunden er slettet og kan ikke faktureres fra appen. Fakturér i e-conomic, eller fortryd registreringen.');
-  const groups = D.groupForInvoicing(queue.map((v) => ({ ...v, customerId: payerOf(v), deliveryCustomerId: v.customerId })), { perCustomer: perCustomer ?? db.settings.perCustomerInvoice });
+  const items = queue.map((v) => ({ ...v, customerId: payerOf(v), deliveryCustomerId: v.customerId }));
+  const joint = new Set(db.customers.filter((c) => c.invoiceInterval === 'betaler').map((c) => c.id)); // "saml, til betalerens egen adresse er taget" er altid én faktura
+  const groups = [...D.groupForInvoicing(items.filter((v) => !joint.has(v.customerId)), { perCustomer: perCustomer ?? db.settings.perCustomerInvoice }), ...D.groupForInvoicing(items.filter((v) => joint.has(v.customerId)))];
   const results = [];
   const byKey = (key) => db.invoiceLinks.find((l) => l.idempotencyKey === key && !l.archived && l.status !== 'erstattet' && !D.isReleased(l));
   for (let g of groups) {
@@ -559,13 +561,23 @@ export function moveAutoRunner(settings, device, nowMs = Date.now()) { Object.as
 export function mayRunAuto(settings, device, nowMs = Date.now()) {
   const e = settings?.economic; return !!(e && device?.id && e.autoDevice === device.id && nowMs - (Date.parse(e.autoDeviceAt) || 0) >= AUTO_SETTLE_MS);
 }
+/**
+ * "Saml, til betalerens egen adresse er taget" (betalerens fakturainterval = 'betaler'): besøget venter, til betalerens egen adresse er færdigmeldt samme dag
+ * eller senere, og den dag er slut – så kommer huse fra samme dag med, uanset rækkefølgen. Huse, der tages på en senere dag, venter til næste gang.
+ * → (besøg) => betaleren, der ventes på, eller null
+ */
+export function payerWait(db, nowMs = Date.now()) {
+  const today = new Date(nowMs).toISOString().slice(0, 10); const byId = new Map(db.customers.map((c) => [c.id, c])); const last = new Map();
+  for (const v of db.visits) if (byId.get(v.customerId)?.invoiceInterval === 'betaler' && D.isBillable(v) && v.completion?.at) { const d = v.completion.at.slice(0, 10); if (d < today && d > (last.get(v.customerId) || '')) last.set(v.customerId, d); }
+  return (v) => { const p = payerOf(db, byId.get(v.customerId)); return p?.invoiceInterval === 'betaler' && v.completion.at.slice(0, 10) > (last.get(p.id) || '') ? p : null; };
+}
 /** Besøg, som automatikken burde have faktureret for mere end `hours` timer siden (fx fordi den valgte enhed ikke har været åben). */
 export function autoBacklog(db, { nowMs = Date.now(), hours = 2, graceMin = 5 } = {}) {
   const from = db.settings.economic?.autoFrom; if (!from) return 0;
   const month = new Date(nowMs).toISOString().slice(0, 7);
   const payer = (v) => db.customers.find((c) => c.id === (db.customers.find((x) => x.id === v.customerId)?.billTo || v.customerId));
-  const manual = D.releasedVisits(db.invoiceLinks);
-  return billableQueue(db).filter((v) => !manual.has(v.id) && v.completion.at >= from && Date.parse(v.completion.at) <= nowMs - hours * 3600e3 - graceMin * 60000
+  const manual = D.releasedVisits(db.invoiceLinks); const waits = payerWait(db, nowMs);
+  return billableQueue(db).filter((v) => !manual.has(v.id) && !waits(v) && v.completion.at >= from && Date.parse(v.completion.at) <= nowMs - hours * 3600e3 - graceMin * 60000
     && (payer(v)?.invoiceInterval !== 'maaned' || v.completion.at.slice(0, 7) < month)).length;
 }
 
@@ -582,7 +594,8 @@ export async function autoInvoice(db, user, economic, { nowMs = Date.now(), grac
   const cooling = new Set(db.invoiceLinks.filter((l) => l.status === 'fejl' && !l.archived && ((l.lastTry && nowMs - l.lastTry <= 600000) || (l.attempts || 0) >= 6)).flatMap((l) => l.visitIds));
   // krediteret/slettet kladde: kun i hånden, så prisen kan nå at blive rettet. Besøg fra et tidligere regnskabs fakturaer: også kun i hånden
   const manual = new Set([...D.releasedVisits(db.invoiceLinks), ...db.invoiceLinks.filter((l) => l.archived).flatMap((l) => l.visitIds)]);
-  const q = billableQueue(db).filter((v) => !manual.has(v.id) && Date.parse(v.completion.at) <= cutoff && v.completion.at >= from && !cooling.has(v.id));
+  const waits = payerWait(db, nowMs);
+  const q = billableQueue(db).filter((v) => !manual.has(v.id) && !waits(v) && Date.parse(v.completion.at) <= cutoff && v.completion.at >= from && !cooling.has(v.id));
   const monthly = q.filter((v) => payer(v)?.invoiceInterval === 'maaned');
   const each = q.filter((v) => payer(v)?.invoiceInterval !== 'maaned').map((v) => v.id);
   const dueMonthly = monthly.filter((v) => v.completion.at.slice(0, 7) < month).map((v) => v.id);
