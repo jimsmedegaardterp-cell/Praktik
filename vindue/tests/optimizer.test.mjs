@@ -457,3 +457,12 @@ test('fri optimering: en kunde trækkes ikke frem til en dyrere dag blot for at 
   assert.deepEqual(run({}), [], 'standard: X bliver på den billigste dag');
   assert.deepEqual(run({ early: 0.06 }), [-3], 'kontrast: den gamle vægt trak X frem trods mere kørsel');
 });
+
+test('fri optimering: korte dage samles, selv om det koster lidt mere kørsel, og 9 t er 9 t uden luft (Jims valg 1/1-2027)', () => {
+  // mandag 3 t i nord, tirsdag 3 t i syd: kørslen er omtrent den samme, om de køres hver for sig eller på én dag
+  const db = freeDb([0, 1, 2, 3, 4, 5].map((i) => ({ id: i, lat: i < 3 ? 57.60 : 57.53, lng: 10.2 + (i % 3) * 0.002, dur: 50, anchor: i < 3 ? '2027-03-01' : '2027-03-02' })));
+  const days = (extra) => { const r = O.optimizeAll(db, { ...fopts, margin: undefined, saMs: 300, timeMs: 300, ...extra }); return Object.values(r.after.perDate).map((x) => x.work + x.drive); };
+  const now = days({}); assert.ok(now.every((m) => m >= 300), `korte dage: ${now}`); assert.equal(now.length, 12);
+  const P = O.problemFor(db, { ...fopts, margin: undefined }); assert.deepEqual([P.opts.maxDay, P.opts.minDay, P.opts.underW], [540, 360, 0.5]); assert.equal(O.problemFor(db, { ...fopts, minDay: 240 }).opts.minDay, 240, 'feltet i appen gælder');
+  assert.equal(O.dayPenalty(300, P.opts) - O.dayPenalty(360, P.opts), 30); assert.equal(O.dayPenalty(0, P.opts), 0, 'en fridag koster intet'); assert.equal(O.dayPenalty(540, P.opts), O.dayPenalty(400, P.opts));
+});
