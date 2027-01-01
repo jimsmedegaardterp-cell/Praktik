@@ -326,7 +326,7 @@ function customerForm(c, preset = null) {
       if (!m) return 'Skriv fakturaadressen med postnr. og by (fx Vej 1, 9800 Hjørring) – eller vælg den fra listen';
       billing = { ...(f.billName.trim() ? { name: f.billName.trim() } : {}), address: m[1].trim(), zipCity: `${m[2]} ${m[3].trim()}` }; }
     if (isNew && !(Number(f.price) >= 0)) return 'Ugyldig pris';
-    if (!isNew) { c = cust(c.id); if (!c || c.deleted) return 'Kunden er slettet på en anden enhed'; } // synk kan have udskiftet posten, mens dialogen var åben
+    if (!isNew) { const nu = cust(c.id); if (!nu || nu.deleted) return 'Kunden er slettet på en anden enhed'; c = nu; } // synk kan have udskiftet posten, mens dialogen var åben
     const dup = db.customers.find((x) => x !== c && !x.deleted && D.normalizePhone(x.phone) === D.normalizePhone(f.phone));
     if (dup && !confirm(`${dup.name} har samme nummer. Gem alligevel?`)) return false;
     const contact = () => JSON.stringify([c.name, c.phone, c.landline, c.email, c.cvr, S.billingText(c.billing)]); const before = contact();
