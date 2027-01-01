@@ -141,3 +141,44 @@ test('Slettet med en ældre version: første synk ændrer hverken løn, omsætni
     const sums = () => clone([D.commission(db.visits, { from: '2026-01-01', to: '2027-12-31' }), db.visits.filter((x) => x.status === 'udfoert').map((x) => [x.id, D.visitTotal(x), x.durationMin, x.completion.at, x.completion.by, x.split]), db.invoiceLinks, D.invoiceQueue(db.visits, db.invoiceLinks).map((x) => x.id)]);
     const before = sums(); const e = new SY.SyncEngine({ backend: new SY.MemoryBackend().as('admin'), state: { orgId: 'o' }, role: 'admin' }); await e.sync(db); assert.deepEqual(sums(), before); assert.equal(db.customers.find((x) => x.id === id).cvr, undefined); }
 });
+
+/** To opdaterede enheder med løse noter om X (slettes på A) og Y (kobles på B, mens B er offline). Urene er rigtige, og B handler sidst. */
+async function looseTwo() {
+  const server = new SY.MemoryBackend(); const eng = () => new SY.SyncEngine({ backend: server.as('admin'), state: { orgId: 'o' }, role: 'admin', onConflict: (db, c) => S.auditSyncConflict(db, 'u1', c) });
+  const { db: a, id, v, c } = setup(); bill(a, v); const y = a.customers.find((x) => x.id !== id); const street = (d, k) => d.addresses.find((x) => x.customerId === k).street;
+  a.settings.carryObs = [{ no: c.customerNo, name: c.name, obs: 'hemmelig', street: 'ukendt' }, { no: y.customerNo, name: y.name, street: street(a, y.id), obs: 'Y-obs' }, { no: '999', name: 'Ukendt', obs: 'Z-obs' }]; a.settings.flagOk = [`f:${c.customerNo}|hemmelig`, 'f:Anden|x'];
+  const A = eng(), B = eng(); const b = freshDb(); await A.sync(a); await B.sync(b); const wait = () => new Promise((r) => setTimeout(r, 5));
+  return { server, eng, a, b, A, B, id, y, wait };
+}
+const obsOf = (d) => d.settings.carryObs.map((x) => x.obs).sort();
+
+test('Løs note om Y kobles på en offline enhed efter sletningen af X: X kommer ikke tilbage, og Y bliver ikke glemt – begge synkretninger', async () => {
+  for (const order of ['A først', 'B først']) {
+    const { server, eng, a, b, A, B, id, y, wait } = await looseTwo();
+    S.deleteCustomer(a, admin, id); if (order === 'A først') await A.sync(a); await wait();
+    b.customers.find((x) => x.id === id).customerNo = 'skiftet'; b.customers.find((x) => x.id === id).name = 'Hemmelig Nyt'; // X's note kan ikke kobles på B, så den står der stadig
+    S.relinkCarriedNotes(b); assert.deepEqual(obsOf(b), ['Z-obs', 'hemmelig']); b.settings.flagOk.push('f:Ny|x');
+    for (const [e, d] of order === 'A først' ? [[B, b], [A, a], [B, b]] : [[B, b], [A, a], [B, b], [A, a]]) await e.sync(d);
+    const c = freshDb(); await eng().sync(c); // ny indlæsning fra serveren
+    for (const [d, n] of [[a, 'A'], [b, 'B'], [c, 'ny enhed'], [A.s.conflicts, 'konflikter A'], [B.s.conflicts, 'konflikter B'], [await server.as('admin').pull('o', null), 'server']]) clean(d, `${order}, ${n}`);
+    for (const d of [a, b, c]) { assert.deepEqual(obsOf(d), ['Z-obs'], order); assert.deepEqual([...d.settings.flagOk].sort(), ['f:Anden|x', 'f:Ny|x'], order); assert.match(d.addresses.find((x) => x.customerId === y.id).obs, /Y-obs/, order); }
+    for (const [e, d] of [[A, a], [B, b]]) assert.deepEqual(await e.sync(d), { pushed: 0, pulled: 0 }, 'falder til ro');
+  }
+});
+
+test('Flueben, der er sat på en offline enhed, går ikke tabt, når en kunde slettes imens; kontrolsummen indeholder ingen tekst', async () => {
+  const { a, b, A, B, id } = await looseTwo(); b.settings.flagOk.push('f:Ny|x'); b.settings.dblOk = ['s:Ny|x']; await new Promise((r) => setTimeout(r, 5)); S.deleteCustomer(a, admin, id); await A.sync(a); await B.sync(b); await A.sync(a); await B.sync(b);
+  for (const d of [a, b]) { assert.deepEqual([...d.settings.flagOk].sort(), ['f:Anden|x', 'f:Ny|x']); assert.deepEqual(d.settings.dblOk, ['s:Ny|x']); assert.ok(d.settings.looseGone.length >= 2 && d.settings.looseGone.every((h) => /^[0-9a-z]{1,7}$/.test(h))); clean(d); }
+});
+
+test('Backup gendannes, efter at Y er koblet på: Y venter igen og overlever næste synk, X gør ikke, og Z står kun én gang', async () => {
+  const { a, b, A, B, id } = await looseTwo(); const backup = clone(a); S.relinkCarriedNotes(a); S.deleteCustomer(a, admin, id); await A.sync(a); await B.sync(b);
+  const r = restoreBackup(a, backup).db; b.settings.stopMin = 7; await B.sync(b); await A.sync(r); await B.sync(b); await A.sync(r);
+  for (const d of [r, b]) { assert.deepEqual(obsOf(d), ['Y-obs', 'Z-obs']); clean(d); }
+});
+
+test('Samme OBS gemt igen ved en ny rydning forveksles ikke med den, der tidligere blev koblet på', async () => {
+  const { a, b, A, B, y } = await looseTwo(); a.settings.carryObs = []; const adr = a.addresses.find((x) => x.customerId === y.id); adr.obs = 'Y-obs'; a.addresses.filter((x) => x !== adr).forEach((x) => { x.obs = ''; }); a.customers.forEach((x) => { x.rememberNext = ''; });
+  const before = clone([a.customers, a.addresses]); S.clearCustomerData(a, admin); [a.customers, a.addresses] = clone(before); S.relinkCarriedNotes(a); assert.deepEqual(a.settings.carryObs, []); S.clearCustomerData(a, admin);
+  b.settings.stopMin = 7; await B.sync(b); await A.sync(a); await B.sync(b); for (const d of [a, b]) assert.ok(obsOf(d).includes('Y-obs'));
+});

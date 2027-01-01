@@ -3,7 +3,7 @@
 import * as D from './domain.js';
 import { localOptimal, km, routeOrderBest } from './dayplan.js';
 import { sameName } from './adapters.js';
-import { deleteCheck, eraseCustomer, eraseDeleted, eraseConflicts } from './erase.js';
+import { deleteCheck, eraseCustomer, eraseDeleted, eraseConflicts, setLoose } from './erase.js';
 
 export const uid = (p = 'id') => p + '_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 const now = () => new Date().toISOString();
@@ -638,7 +638,7 @@ export function markDelivered(db, providerId, status) {
 }
 
 /* --------- GDPR --------- */
-export { exportCustomer, deleteCheck } from './erase.js';
+export { exportCustomer, deleteCheck, setLoose } from './erase.js';
 /** Sletning: persondata fjernes; registreret arbejde og fakturalinks bevares anonymiseret (løn og bogføringsloven – fakturaen ligger i e-conomic). */
 export function deleteCustomer(db, user, customerId, { conflicts } = {}) {
   require_(user, 'customer.edit');
@@ -953,9 +953,9 @@ export function clearCustomerData(db, user) {
     carryNo: cust.get(x.customerId).customerNo || cust.get(x.customerId).skvizbizId || null, carryName: cust.get(x.customerId).name, carryStreet: street.get(x.addressId) || null }));
   // OBS (særlig opmærksomhed) og "husk næste gang" findes heller ikke i SkvizBiz
   const no = (c) => c.customerNo || c.skvizbizId || null;
-  const obs = [...db.addresses.filter((a) => a.obs && cust.has(a.customerId)).map((a) => ({ no: no(cust.get(a.customerId)), name: cust.get(a.customerId).name, street: a.street, obs: a.obs })),
-    ...db.customers.filter((c) => c.rememberNext).map((c) => ({ no: no(c), name: c.name, rememberNext: c.rememberNext }))];
-  db.settings.carryObs = [...(db.settings.carryObs || []), ...obs]; db.settings.looseAt = now();
+  const obs = [...db.addresses.filter((a) => a.obs && cust.has(a.customerId)).map((a) => ({ id: uid('o'), no: no(cust.get(a.customerId)), name: cust.get(a.customerId).name, street: a.street, obs: a.obs })),
+    ...db.customers.filter((c) => c.rememberNext).map((c) => ({ id: uid('o'), no: no(c), name: c.name, rememberNext: c.rememberNext }))];
+  db.settings.carryObs = [...(db.settings.carryObs || []), ...obs]; // id: samme note kan gemmes igen senere, selv om en tidligere er koblet på (setLoose)
   const n = { customers: db.customers.length, visits: db.visits.length, routes: db.routes.length, notes: notes.length, obs: obs.length };
   // hvem de gamle kunde-id'er var (kundenr., ellers navn): kommer der senere arbejde ind fra en enhed, der var offline, kan det genkendes
   const cleared = [...(db.imports || []).filter((b) => b.kind === 'ryddet'), { batchId: uid('ryd'), at: now(), kind: 'ryddet', done: [], old: Object.fromEntries(db.customers.map((c) => [c.id, no(c) ? [no(c)] : [null, c.name]])) }];
@@ -1034,8 +1034,7 @@ export function relinkCarriedNotes(db) {
     if (x.rememberNext && !String(c.rememberNext || '').includes(x.rememberNext)) c.rememberNext = [c.rememberNext, x.rememberNext].filter(Boolean).join(' · ');
     n++;
   }
-  if (left.length !== (db.settings.carryObs || []).length) db.settings.looseAt = now();
-  if (db.settings.carryObs) db.settings.carryObs = left; // tom liste, ikke delete: indstillinger flettes ved synk, så en fjernet nøgle kommer igen fra de andre enheder
+  if (db.settings.carryObs) setLoose(db.settings, 'carryObs', left); // tom liste, ikke delete: indstillinger flettes ved synk, så en fjernet nøgle kommer igen fra de andre enheder
   return n;
 }
 

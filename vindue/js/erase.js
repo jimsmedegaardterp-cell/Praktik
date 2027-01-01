@@ -11,6 +11,27 @@ const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o[k] !== undefin
 /** Ens uanset nøglerækkefølge (databasen bytter rundt på nøglerne). */
 const flat = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x));
 const same = (a, b) => a === b || flat(a) === flat(b);
+
+/**
+ * Løse noter (carryObs) og flueben ligger i indstillingerne, som er én fælles post. Hver fjernet linje huskes derfor enkeltvis i settings.looseGone – kun som
+ * en kort kontrolsum, aldrig teksten. Ved synk lægges listerne sammen minus det fjernede, så hverken ure eller rækkefølge kan hente en slettet kundes linjer
+ * tilbage, og en note eller et flueben, der er tilføjet på en anden enhed, heller ikke går tabt.
+ */
+const LOOSE = ['carryObs', 'flagOk', 'dblOk'];
+const mark = (k, x) => { let h = 0x811c9dc5; for (const ch of k + flat(x)) h = Math.imul(h ^ ch.codePointAt(0), 0x01000193); return (h >>> 0).toString(36); };
+/** Sæt en liste til `next`, og husk det, der blev fjernet. */
+export function setLoose(s, k, next) { const now = new Set(next.map((x) => mark(k, x))); const gone = (s[k] || []).map((x) => mark(k, x)).filter((h) => !now.has(h)); s[k] = next; if (gone.length) s.looseGone = [...new Set([...(s.looseGone || []), ...gone])].sort(); }
+/** Gendannelse: noter, der venter igen, men er koblet på siden backuppen, får et nyt id, så de ikke forveksles med de fjernede og forsvinder ved næste synk. */
+export function reviveLoose(s, cur) {
+  const { looseGone } = mergeLoose(s, cur); if (!looseGone) return; s.looseGone = looseGone; const t = Date.now().toString(36);
+  if (s.carryObs) s.carryObs = s.carryObs.map((x, i) => (looseGone.includes(mark('carryObs', x)) ? { ...x, id: `o_${t}_${i}` } : x));
+}
+/** Listerne fra to udgaver af indstillingerne lagt sammen, minus alt, der er fjernet på en af dem. */
+export function mergeLoose(a = {}, b = {}) {
+  const out = {}; const gone = new Set([...(a.looseGone || []), ...(b.looseGone || [])]); if (gone.size) out.looseGone = [...gone].sort();
+  for (const k of LOOSE) { if (!a[k] && !b[k]) continue; const seen = new Set(gone); out[k] = [...(a[k] || []), ...(b[k] || [])].filter((x) => { const h = mark(k, x); return !seen.has(h) && seen.add(h); }); }
+  return out;
+}
 const nos = (c) => [c.customerNo, c.skvizbizId].filter(Boolean).map(String);
 const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
 const digits = (s) => String(s || '').replace(/\D/g, '').replace(/^(00)?45(?=\d{8}$)/, '');
@@ -104,11 +125,10 @@ export function eraseCustomer(db, id, ident = identityOf(db, id)) {
   each('invoiceLinks', (l) => !!l.error, (l) => ({ ...l, error: redact(l.error) }));
   each('audit', () => true, (a) => bareAudit(a, owns, redact));
   each('imports', () => true, (b) => { const o = b.old?.[id]; if (!o && !(b.issues && ident.texts.length)) return b; return { ...b, ...(b.issues ? { issues: redact(b.issues) } : {}), ...(o ? { old: { ...b.old, [id]: [null, ERASED_NAME] } } : {}) }; });
-  const s = db.settings || {}; const n0 = n;
-  if (s.carryObs?.some(carried)) { s.carryObs = s.carryObs.filter((x) => !carried(x)); n++; }
+  const s = db.settings || {};
+  if (s.carryObs?.some(carried)) { setLoose(s, 'carryObs', s.carryObs.filter((x) => !carried(x))); n++; }
   const keys = [...ident.nos, ident.name].filter(Boolean); const key = (k) => keys.some((x) => norm(k).startsWith(`f:${norm(x)}|`) || norm(k).startsWith(`s:${norm(x)}|`));
-  for (const k of ['flagOk', 'dblOk']) if (s[k]?.some(key)) { s[k] = s[k].filter((x) => !key(x)); n++; }
-  if (n > n0 && db.settings) s.looseAt = new Date().toISOString(); // den nyeste udgave vinder ved synk (sync.resolveConflict), så en enhed, der var offline, ikke sender det tilbage
+  for (const k of ['flagOk', 'dblOk']) if (s[k]?.some(key)) { setLoose(s, k, s[k].filter((x) => !key(x))); n++; }
   return n > 0;
 }
 /** Kør sletningen igen for alle slettede kunder (efter synk, gendannelse og fortrydelse). Returnerer true, hvis noget blev ændret. */
