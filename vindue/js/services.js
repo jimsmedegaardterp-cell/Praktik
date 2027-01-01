@@ -67,7 +67,8 @@ export function registerVisit(db, user, visitId, payload) {
   if (r.changed) {
     db.visits[i] = r.visit; audit(db, user.id, 'visit.' + payload.result, visitId, { opId: payload.opId, price: r.visit.price });
     const c = db.customers.find((x) => x.id === v.customerId); // "Husk næste gang" er engangsnote – den er først brugt, når arbejdet er udført (ikke ved aflyst/sprunget over/forgæves)
-    if (c?.rememberNext && D.isBillable(r.visit)) { r.visit.history.push({ at: payload.at || now(), action: 'husk', note: c.rememberNext }); c.rememberNext = ''; }
+    if (c?.rememberNext && D.isBillable(r.visit) && !v.oneOff) { // en enkelt opgave (addTask) bruger ikke noten til næste vask
+      r.visit.history.push({ at: payload.at || now(), action: 'husk', note: c.rememberNext }); c.rememberNext = ''; }
     for (const x of twice) r.visit.history.push(takenEntry(r.visit, x));
     if (NOT_DONE.has(payload.result) && db.vdraft) delete db.vdraft[visitId];
   }
@@ -135,6 +136,26 @@ export function forgetMissed(db, user, rid) {
   if (ref) audit(db, user.id, 'visit.extraForget', ref); return !!ref;
 }
 
+/**
+ * Enkelt opgave på en kunde ("+ Ny opgave"): udført (klar til fakturering) eller planlagt. Gemmes som en aftale uden interval med ét besøg, så fakturering,
+ * flytning, fortryd og løn virker som for alle andre besøg. Alt kontrolleres, før noget ændres. → besøget
+ * task: { customerId, addressId, text, price, date, durationMin, routeId, done, employeeId (får provision; ellers ingen), pct }
+ */
+export function addTask(db, user, { customerId, addressId, text, price, date, durationMin = 60, routeId = null, done = false, employeeId = null, pct = 0 }, { nowIso = now() } = {}) {
+  require_(user, 'agreement.edit'); const today = D.dkDate(nowIso); const service = String(text || '').trim(); const p = D.round2(Number(price));
+  if (!db.customers.some((c) => c.id === customerId && !c.deleted)) throw new Error('Kunden findes ikke længere');
+  if (!db.addresses.some((a) => a.id === addressId && a.customerId === customerId)) throw new Error('Vælg en adresse');
+  if (!service) throw new Error('Skriv, hvad opgaven er'); if (price === '' || price == null || !(p >= 0)) throw new Error('Skriv en pris');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) throw new Error('Vælg en dato');
+  const at = date === today ? nowIso : `${date}T11:00:00.000Z`; const from = db.settings.economic?.enabled ? db.settings.economic.invoiceFrom : null;
+  if (done && date > today) throw new Error('En udført opgave kan ikke ligge i fremtiden – vælg "Skal laves"');
+  if (done && from && at < from) throw new Error(`Datoen er før, e-conomic blev taget i brug (${D.dkDate(from)}). Arbejdet faktureres i SkvizBiz`);
+  const ag = { id: uid('ag'), customerId, addressId, routeId: routeId || null, service, invoiceText: '', price: p, intervalWeeks: 0, durationMin: Math.max(1, Math.round(Number(durationMin)) || 60), anchorDate: date, seasonMonths: [], active: true, oneOff: true };
+  const v = { ...D.manualVisit(ag, date), oneOff: true }; db.agreements.push(ag); db.visits.push(v); audit(db, user.id, 'task.add', v.id, { price: p, date, done });
+  // split med 0 % = udtrykkeligt ingen provision (en tom fordeling ville give den, der registrerer, sin sats)
+  if (done) registerVisit(db, user, v.id, { result: 'udfoert', opId: uid('op'), at, split: [{ employeeId: employeeId || user.employeeId || user.id, pct: employeeId ? pct : 0 }] });
+  return db.visits.find((x) => x.id === v.id);
+}
 /** Som registerVisit, men en fejl (fx besøget er fjernet på en anden enhed) bliver til en konflikt, så resten af en samlet handling fortsætter. */
 export function tryRegister(db, user, visitId, payload) { try { return registerVisit(db, user, visitId, payload); } catch (e) { return { changed: false, conflict: e.message }; } }
 
@@ -563,12 +584,12 @@ export function mayRunAuto(settings, device, nowMs = Date.now()) {
 }
 /**
  * "Saml, til betalerens egen adresse er taget" (betalerens fakturainterval = 'betaler'): besøget venter, til betalerens egen adresse er færdigmeldt samme dag
- * eller senere, og den dag er slut – så kommer huse fra samme dag med, uanset rækkefølgen. Huse, der tages på en senere dag, venter til næste gang.
+ * eller senere (en enkelt opgave, addTask, tæller ikke), og den dag er slut – så kommer huse fra samme dag med, uanset rækkefølgen. Huse, der tages på en senere dag, venter til næste gang.
  * → (besøg) => betaleren, der ventes på, eller null
  */
 export function payerWait(db, nowMs = Date.now()) {
   const today = D.dkDate(nowMs); const byId = new Map(db.customers.map((c) => [c.id, c])); const last = new Map();
-  for (const v of db.visits) if (byId.get(v.customerId)?.invoiceInterval === 'betaler' && D.isBillable(v) && v.completion?.at) { const d = D.dkDate(v.completion.at); if (d < today && d > (last.get(v.customerId) || '')) last.set(v.customerId, d); }
+  for (const v of db.visits) if (!v.oneOff && byId.get(v.customerId)?.invoiceInterval === 'betaler' && D.isBillable(v) && v.completion?.at) { const d = D.dkDate(v.completion.at); if (d < today && d > (last.get(v.customerId) || '')) last.set(v.customerId, d); }
   return (v) => { const p = payerOf(db, byId.get(v.customerId)); return p?.invoiceInterval === 'betaler' && D.dkDate(v.completion.at) > (last.get(p.id) || '') ? p : null; };
 }
 /** Ældre apps kender ikke "saml" og ville fakturere husene enkeltvis. Valget åbnes derfor først, når serverfunktionen har oplyst, at den afviser dem (ping → minApp). */

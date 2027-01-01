@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-02 #165';
+export const VERSION = '2027-01-02 #166';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -250,13 +250,13 @@ function kunder() {
 }
 function kundekort(c) {
   const adrs = db.addresses.filter((a) => a.customerId === c.id && !a.archived);
-  const ags = db.agreements.filter((a) => a.customerId === c.id);
+  const ags = db.agreements.filter((a) => a.customerId === c.id && (!a.oneOff || nextOpen(a.id))); // en udført enkeltopgave står kun under Besøg
   const vs = db.visits.filter((v) => v.customerId === c.id).sort((a, b) => b.plannedDate.localeCompare(a.plannedDate));
   const t = todayIso();
   const msgs = db.smsMessages.filter((m) => m.customerId === c.id).sort((a, b) => a.at.localeCompare(b.at));
   msgs.forEach((m) => (m.read = true));
   const invs = liveLinks().filter((l) => l.customerId === c.id);
-  $view.innerHTML = `<div class="row" style="margin-bottom:10px"><button data-act="back">← Kunder</button><span class="sp"></span><button data-act="editCustomer" data-id="${c.id}">Rediger</button><button data-act="exportCustomer" data-id="${c.id}">Hent data (GDPR)</button><button class="bad" data-act="deleteCustomer" data-id="${c.id}">Slet</button></div>
+  $view.innerHTML = `<div class="row" style="margin-bottom:10px"><button data-act="back">← Kunder</button><span class="sp"></span>${isAdmin() ? `<button class="pri" data-act="newTask" data-id="${c.id}">+ Ny opgave</button>` : ''}<button data-act="editCustomer" data-id="${c.id}">Rediger</button><button data-act="exportCustomer" data-id="${c.id}">Hent data (GDPR)</button><button class="bad" data-act="deleteCustomer" data-id="${c.id}">Slet</button></div>
   <div class="grid">
     <div class="card"><h2>${esc(c.name)} ${c.customerNo || c.skvizbizId ? `<span class="small mute">#${esc(c.customerNo || c.skvizbizId)}</span>` : ''}</h2>
       <div>📞 <a href="tel:${esc(D.normalizePhone(c.phone) || '')}">${esc(c.phone)}</a></div>
@@ -655,6 +655,39 @@ function visitDialog(id) {
     ${isAdmin() ? `<div class="row"><button type="button" data-act="obsEdit" data-a="${v.addressId}" data-c="${c.id}">✏ Beskrivelse og OBS</button><button type="button" data-act="moveFromDlg" data-id="${id}">Flyt…</button><button type="button" data-act="cancelVisit" data-id="${id}" class="bad">Aflys</button><button type="button" data-cust="${c.id}">Kundekort</button></div>` : ''}${isFlagged(v) ? `<p class="warn-t small">🔔 Meldt udsat af ${esc(v.flag.byName || '')}${v.flag.note ? ': ' + esc(v.flag.note) : ''}</p>` : ''}
     ${canUndo(v) ? `<p><button type="button" data-act="undoReg" data-id="${id}">↩ Fortryd registrering</button></p>` : ''}
     <h3>Historik</h3>${v.history.map((h) => `<div class="small">${esc(h.at?.slice?.(0, 16) ?? '')} · ${esc(h.action)} ${h.from ? esc(h.from) + ' → ' + esc(h.to) : ''} ${esc(h.note ?? '')}</div>`).join('') || '<div class="small mute">Ingen</div>'}`, null, 'Luk');
+}
+/** "+ Ny opgave" på kundekortet: skriv opgave og pris, og fakturér med det samme, læg i køen, eller planlæg den. */
+function taskDialog(customerId) {
+  const c = cust(customerId); const adrs = db.addresses.filter((a) => a.customerId === customerId && !a.archived); if (!adrs.length) return toast('Kunden mangler en adresse – tryk "+ Adresse" først');
+  const real = ecoReal(); const drafts = onlyDrafts(); const payer = S.payerOf(db, c);
+  openDlg(`<h2>Ny opgave – ${esc(c.name)}</h2>
+    <label style="display:block"><span>Opgave (står på fakturaen)</span><input name="text" required placeholder="Fx rens af tagrender" style="width:100%;box-sizing:border-box"></label>
+    <div class="row"><label><span>Pris ekskl. moms</span><input name="price" type="number" min="0" step="any" required style="width:120px"></label><span class="small mute" id="tGross"></span>
+      <label><span>Dato</span><input name="date" type="date" required value="${todayIso()}"></label></div>
+    ${adrs.length > 1 ? `<label><span>Adresse</span><select name="addressId">${adrs.map((a) => `<option value="${a.id}">${esc(a.street)}</option>`).join('')}</select></label>` : ''}
+    <div><label><input type="radio" name="how" value="now" checked> <b>Udført</b> – ${real ? (drafts ? 'lav en kladde i e-conomic nu' : 'lav fakturaen nu') : 'lav en kladde nu (øve-udgave)'}</label>
+      <label><input type="radio" name="how" value="queue"> <b>Udført</b> – læg den i fakturakøen</label>
+      <label><input type="radio" name="how" value="plan"> <b>Skal laves</b> – sæt den i kalenderen</label></div>
+    <div class="row" id="tDone"><label><span>Provision til</span><select name="employeeId"><option value="">Ingen</option>${db.employees.filter((e) => e.active !== false).map((e) => `<option value="${e.id}">${esc(e.name)}</option>`).join('')}</select></label></div>
+    <div class="row" id="tPlan" hidden><label><span>Rute (valgfri)</span><select name="routeId"><option value="">Ingen</option>${db.routes.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join('')}</select></label>
+      <label><span>Tid (minutter)</span><input name="durationMin" type="number" min="1" value="60" style="width:80px"></label></div>
+    ${payer !== c ? `<p class="small">💳 Fakturaen går til <b>${esc(payer.name)}</b>.</p>` : ''}`,
+  async (f) => {
+    const go = f.how === 'now'; const done = go || f.how === 'queue';
+    if (go && !(Number(f.price) > 0)) return 'Skriv en pris';
+    if (go && real && S.economicLeftovers(db)) return 'Der ligger data fra en tidligere e-conomic-opsætning. Ryd dem først under Admin → e-conomic.';
+    if (go && real && !drafts && !confirm(`Lav fakturaen til ${payer.name} nu? Den bogføres${db.settings.economic.sendEmail === false ? '' : ' og sendes'} med det samme.`)) return false;
+    const pct = Math.round((emp(f.employeeId)?.commissionRate ?? db.settings.commissionRate) * 1000) / 10;
+    const v = S.addTask(db, ui.user, { customerId, addressId: f.addressId || adrs[0].id, text: f.text, price: f.price, date: f.date, durationMin: f.durationMin, routeId: done ? null : f.routeId, done, employeeId: f.employeeId || null, pct });
+    await save(); if (!go) return void toast(done ? 'Opgaven ligger i fakturakøen' : `Opgaven er sat i kalenderen ${fmt(f.date)}`);
+    // opgaven er gemt: går fakturaen galt, ligger den under Fakturering med fejlen og kan prøves igen – den må ikke blive oprettet to gange herfra
+    ui.customer = null; ui.tab = 'faktura';
+    try { const [l] = await S.approveAndBook(db, ui.user, [v.id], ecoApi(), { book: real }); await save();
+      toast(l?.status === 'kladde' ? `Kladde ${l.draftNumber ?? ''} er oprettet` : l?.status === 'bogført' ? `Faktura ${l.invoiceNumber} er lavet` : l?.status === 'kobling' ? 'Vælg, hvilken kunde i e-conomic det er' : `Ikke faktureret: ${l?.error || 'se listen'}`); }
+    catch (e) { toast('Opgaven ligger i fakturakøen. ' + e.message); }
+  });
+  const body = document.getElementById('dlgBody'); const upd = () => { const p = Number(body.elements.price.value); const plan = body.elements.how.value === 'plan'; document.getElementById('tGross').textContent = p > 0 ? `= ${kr(S.grossOf(db, c, p))} ${D.isVatFree(payer) ? '(momsfri)' : 'inkl. moms'}` : '';
+    document.getElementById('tPlan').hidden = !plan; document.getElementById('tDone').hidden = plan; }; body.oninput = upd; upd();
 }
 /** Kunde trukket over i en anden rute: kun denne gang eller fremover på den rute. */
 function routeDropDialog(id, rid, day) {
@@ -2397,6 +2430,7 @@ document.addEventListener('click', async (e) => {
       case 'fitPick': { const { np, dur, res } = ui._fit; const x = res[+b.dataset.i]; const after = x.pos > 0 ? x.seq[x.pos - 1] : null;
         document.getElementById('dlg').close(); return customerForm(null, { street: np.street, lat: np.lat, lng: np.lng, routeId: x.r.id, afterAddressId: after?.id || null, afterName: after ? cust(after.customerId)?.name : null, durationMin: dur }); }
       case 'editCustomer': return customerForm(cust(id));
+      case 'newTask': return taskDialog(id);
       case 'addAddress': return openDlg(`<h2>Ny adresse</h2>${addrField({})}<label><span>Adgangsforhold</span><input name="access"></label>`, async (f) => {
         const a = { id: S.uid('adr'), customerId: id, street: f.street.trim(), access: f.access, lat: num(f.lat), lng: num(f.lng) }; await geoIfMissing(a); db.addresses.push(a); S.audit(db, ui.user.id, 'address.add', a.id); });
       case 'editAddress': return addressDialog(b.dataset.a);
