@@ -168,14 +168,17 @@ export function moveBulk(db, user, visits, { mode, date, note = '' }) {
 }
 
 /** Ret en aftale: planlagte besøg følger med. Ved ændret rytme/sæson/aktiv genplanlægges de; ellers får de ny opgave, pris og tid – og ny rute,
- * medmindre besøget "kun denne gang" er lagt på en anden rute. */
-export function updateAgreement(db, a, vals, todayIso) {
+ * medmindre besøget "kun denne gang" er lagt på en anden rute.
+ * vals.price er prisen i dag. Er den ændret (eller vals.dropNext sat), gælder den fra nu af, og kommende reguleringer bortfalder; ellers består de. */
+export function updateAgreement(db, a, { price, dropNext, ...vals }, todayIso) {
+  const cur = D.priceAt(a, todayIso); const newPrice = price != null && price !== cur;
+  if (newPrice || dropNext) { a.price = newPrice ? price : cur; if (a.priceHistory) a.priceHistory = a.priceHistory.filter((h) => h.from <= todayIso); } delete vals.priceHistory;
   const oldRoute = a.routeId || null; const same = (k) => JSON.stringify(a[k]) === JSON.stringify(vals[k]);
   const rhythmChanged = !['intervalWeeks', 'anchorDate', 'seasonMonths'].every(same) || a.active !== vals.active;
   Object.assign(a, vals);
   const open = (v) => v.agreementId === a.id && v.status === 'planlagt' && v.plannedDate >= todayIso;
   if (rhythmChanged) { a.idPrefix = `${a.id}~${a.anchorDate}~${a.intervalWeeks}`; db.visits = db.visits.filter((v) => !(open(v) && !v.manual)); }
-  else for (const v of db.visits) if (open(v)) Object.assign(v, { price: a.price, service: a.service, durationMin: a.durationMin }, (v.routeId || null) === oldRoute ? { routeId: a.routeId } : {});
+  else for (const v of db.visits) if (open(v)) Object.assign(v, { price: D.priceAt(a, v.plannedDate), service: a.service, durationMin: a.durationMin }, (v.routeId || null) === oldRoute ? { routeId: a.routeId } : {});
   return rhythmChanged;
 }
 
@@ -653,7 +656,7 @@ export function deleteCustomer(db, user, customerId, { conflicts } = {}) {
 /**
  * Beregn (og evt. gennemfør) en prisregulering af aktive aftaler.
  *   mode 'pct' (fx 3 = +3 %) eller 'kr' (fx 10 = +10 kr), filter { type: 'all'|'group'|'route', value }, from (dato), round 1|5|0 (0 = ingen afrunding)
- * Ved apply: aftalens pris ændres, historik gemmes, og planlagte besøg fra datoen får den nye pris.
+ * Ved apply: aftalens pris ændres fra datoen (D.priceAt), og planlagte besøg fra datoen får den nye pris. Der regnes fra prisen på datoen; reguleringer, der allerede er aftalt til senere, reguleres med.
  */
 export function priceAdjust(db, user, { mode = 'pct', value = 0, filter = { type: 'all' }, from, round = 1, apply = false }) {
   if (apply) require_(user, 'agreement.edit');
@@ -661,20 +664,30 @@ export function priceAdjust(db, user, { mode = 'pct', value = 0, filter = { type
   const hit = db.agreements.filter((a) => a.active !== false && custOf(a) && !custOf(a).deleted
     && (filter.type === 'all' || (filter.type === 'customers' && (filter.ids || []).includes(a.customerId)) || (filter.type === 'group' && (custOf(a).group || 'Privat kunder') === filter.value) || (filter.type === 'route' && a.routeId === filter.value)));
   const rnd = (x) => (round ? Math.round(x / round) * round : Math.round(x * 100) / 100);
-  const rows = hit.map((a) => { const nw = Math.max(0, rnd(mode === 'pct' ? a.price * (1 + value / 100) : a.price + value)); return { a, c: custOf(a), old: a.price, new: nw }; }).filter((r) => r.new !== r.old);
+  const adj = (p) => Math.max(0, rnd(mode === 'pct' ? p * (1 + value / 100) : p + value));
+  const rows = hit.map((a) => { const old = D.priceAt(a, from); return { a, c: custOf(a), old, new: adj(old) }; }).filter((r) => r.new !== r.old);
   const yearly = (r, p) => D.annualRevenue({ ...r.a, price: p });
   const sum = { n: rows.length, oldYear: rows.reduce((s, r) => s + yearly(r, r.old), 0), newYear: rows.reduce((s, r) => s + yearly(r, r.new), 0) };
   if (apply) {
     let visits = 0;
     for (const r of rows) {
-      (r.a.priceHistory ||= []).push({ from, old: r.old, new: r.new, at: now(), by: user.id });
-      r.a.price = r.new;
-      for (const v of db.visits) if (v.agreementId === r.a.id && v.status === 'planlagt' && v.plannedDate >= from && v.price === r.old) { v.price = r.new; visits++; }
+      const was = { price: r.a.price, priceHistory: r.a.priceHistory || [] };
+      r.a.priceHistory = [...was.priceHistory.map((h) => (h.from > from ? { ...h, old: adj(h.old), new: adj(h.new) } : h)), { from, old: r.old, new: r.new, at: now(), by: user.id }];
+      r.a.price = adj(r.a.price);
+      for (const v of db.visits) if (v.agreementId === r.a.id && v.status === 'planlagt' && v.plannedDate >= from && v.price === D.priceAt(was, v.plannedDate)) { v.price = D.priceAt(r.a, v.plannedDate); visits++; }
     }
     audit(db, user.id, 'price.adjust', '-', { mode, value, filter, from, n: rows.length, visits });
     sum.visits = visits;
   }
   return { rows, sum };
+}
+
+/** Planlagte besøg, der er flyttet hen over en regulerings dato (i hånden, af helligdage eller optimering), får prisen for deres nye dato. Besøg med en særlig pris røres ikke. */
+export function alignPrices(db, todayIso) {
+  const ags = new Map(db.agreements.filter((a) => a.priceHistory?.length).map((a) => [a.id, a])); let n = 0; if (!ags.size) return 0;
+  for (const v of db.visits) { const a = ags.get(v.agreementId); if (!a || v.status !== 'planlagt' || v.plannedDate < todayIso) continue; const p = D.priceAt(a, v.plannedDate);
+    if (v.price !== p && (v.price === a.price || a.priceHistory.some((h) => h.old === v.price || h.new === v.price))) { v.price = p; n++; } }
+  return n;
 }
 
 /* --------- Flyt aftaler til en anden rute --------- */
@@ -878,7 +891,7 @@ export function undoDelta(db, delta, todayIso, out = { reverted: 0, restored: 0,
   const inDelta = new Set(delta.visits.map((e) => e.id));
   for (const v of db.visits) { const pre = agPrefix.get(v.agreementId); if (!pre || drop.has(v.id) || inDelta.has(v.id) || !v.id.startsWith(pre + '#')) continue;
     const a = ags.get(v.agreementId); const gen = new Set(['id', 'agreementId', 'customerId', 'addressId', 'routeId', 'seriesIndex', 'rhythmDate', 'plannedDate', 'status', 'price', 'service', 'durationMin', 'completion', 'history', 'lvl']);
-    const pristine = v.status === 'planlagt' && !v.manual && !v.completion && !(v.history || []).length && Object.keys(v).every((k) => gen.has(k)) && v.price === a?.price && v.service === a?.service && v.durationMin === (a?.durationMin ?? 15);
+    const pristine = v.status === 'planlagt' && !v.manual && !v.completion && !(v.history || []).length && Object.keys(v).every((k) => gen.has(k)) && a && v.price === D.priceAt(a, v.plannedDate) && v.service === a.service && v.durationMin === (a.durationMin ?? 15);
     if (pristine) { drop.add(v.id); out.removed++; } else conflict('besøg', v.id, 'dannet efter optimeringen og ændret siden');
   }
   // vinduet, som besøg dannet BAGEFTER i operationens rytme (fx "Planlæg mere") dækker for hver aftale – fyldes nedenfor i den gamle rytme.
