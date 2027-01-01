@@ -270,8 +270,11 @@ export const isReleased = (l) => (l.status === 'krediteret' || l.status === 'ann
 /** Besøg, der er frigivet fra en krediteret faktura eller en slettet kladde: faktureres kun i hånden, aldrig automatisk. */
 export const releasedVisits = (invoiceLinks) => new Set(invoiceLinks.filter(isReleased).flatMap((l) => l.visitIds));
 export const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+/** Momsfri kun, når det udtrykkeligt er valgt på kunden. Det er betaleren, der afgør momsen (se services.payerOf). */
+export const isVatFree = (c) => c?.vatLiable === false;
+export const addVat = (net, vatFree) => round2(net * (vatFree ? 1 : 1.25));
 /** Beløb inkl. moms: altid e-conomics eget tal, når det kendes; ellers et skøn (kun øve-udgave og gamle links). */
-export const invoiceGross = (l) => l.gross ?? round2((l.total || 0) * 1.25);
+export const invoiceGross = (l) => l.gross ?? addVat(l.total || 0, l.vatFree);
 export const invoiceRemainder = (l) => l.remainder ?? invoiceGross(l);
 export function invoiceQueue(visits, invoiceLinks) {
   const linked = new Set(invoiceLinks.filter(linkHoldsVisits).flatMap((l) => l.visitIds));

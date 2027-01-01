@@ -283,7 +283,7 @@ function applyReleased(db, user, l, reason) {
  */
 function adopt(db, link, { net, gross }) {
   const ids = db.visits.filter((v) => link.visitIds.includes(v.id) && (v.history || []).some((h) => h.action === 'fortrudt')).map((v) => v.id); if (!ids.length) return;
-  link.billed = { ...link.billed, ...Object.fromEntries(ids.map((id) => [id, null])) }; if (net != null) link.total = net; else if (gross != null) link.total = D.round2(gross / 1.25);
+  link.billed = { ...link.billed, ...Object.fromEntries(ids.map((id) => [id, null])) }; if (net != null) link.total = net; else if (gross != null) link.total = link.vatFree ? gross : D.round2(gross / 1.25);
 }
 const unproven = (link) => Object.values(link.billed || {}).includes(null);
 /** Admin har kontrolleret i e-conomic, at fakturaen passer til den registrering, besøget har nu → advarslen og spærren for bogføring ophæves. */
@@ -371,6 +371,12 @@ export async function pushCustomer(db, user, customerId, economic) {
   const { name, ...address } = billingAddress(db, c); await economic.updateCustomer(c, { address }); delete c.economicDirty; audit(db, user.id, 'economic.customerUpdated', c.id, {});
 }
 
+/** Den, der får fakturaen for en kunde. Betaleren afgør også momsen. */
+export const payerOf = (db, c) => (c?.billTo && db.customers.find((x) => x.id === c.billTo)) || c;
+/** Det, kunden skal betale for et beløb ekskl. moms. */
+export const grossOf = (db, c, net) => D.addVat(net, D.isVatFree(payerOf(db, c)));
+/** Er kladden uden moms? e-conomics eget beløb afgør det, når det kendes. */
+const draftVatFree = (l) => (l.gross != null && l.total ? Math.abs(l.gross) < Math.abs(l.total) * 1.1 : !!l.vatFree);
 /** Et besøgs linjer på betalerens faktura – de samme i e-conomic og på A4-fakturaen. Et besøg, der ikke er udført endnu, står med sin planlagte dato. */
 function invoiceLines(db, v, payer) {
   const street = db.addresses.find((x) => x.id === v.addressId)?.street ?? ''; const who = v.customerId !== payer.id ? db.customers.find((x) => x.id === v.customerId)?.name + ', ' : '';
@@ -379,9 +385,9 @@ function invoiceLines(db, v, payer) {
 }
 /** Indholdet af en A4-faktura for et besøg: samme modtager, linjer og beløb som i e-conomic. `delivery` = vaskeadressen, når fakturaen sendes et andet sted hen. */
 export function paperInvoice(db, v) {
-  const c = db.customers.find((x) => x.id === v.customerId); const payer = (c.billTo && db.customers.find((x) => x.id === c.billTo)) || c;
+  const c = db.customers.find((x) => x.id === v.customerId); const payer = payerOf(db, c);
   const { name, ...addr } = billingAddress(db, payer); const a = db.addresses.find((x) => x.id === v.addressId); const to = { name: name || payer.name, ...addr };
-  const lines = invoiceLines(db, v, payer); const net = D.round2(lines.reduce((s, l) => s + l.unitNetPrice, 0)); const gross = D.round2(net * 1.25);
+  const lines = invoiceLines(db, v, payer); const net = D.round2(lines.reduce((s, l) => s + l.unitNetPrice, 0)); const gross = grossOf(db, c, net);
   const other = payer !== c || JSON.stringify(addr) !== JSON.stringify(splitAddr(a));
   return { payer, to, delivery: other && a?.street ? `${c.name}, ${a.street}` : null, lines, net, vat: D.round2(gross - net), gross, days: payer.paymentDays ?? 8 };
 }
@@ -397,6 +403,7 @@ async function pushDraft(db, user, link, economic) {
     // #111 HUL 3: findes fakturaen allerede (bogført eller som kladde, fx efter et tabt svar), bruges den – ingen ny kladde
     if (await lookupExisting(db, user, link, economic)) { if (!unproven(link)) link.total = total; return link; }
     if (c.deleted) throw new Error('Kunden er slettet. Fakturér i hånden i e-conomic, hvis arbejdet skal betales');
+    link.vatFree = D.isVatFree(c); // efter opslaget: en kladde, der allerede findes, beholder sin egen moms
     await ensureCustomer(db, user, c, economic, addr);
     const dates = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at?.slice(0, 10)).filter(Boolean).sort();
     const create = () => economic.createDraftInvoice({ idempotencyKey: link.id, visitIds: link.visitIds, customerExternalId: c.economicNumber, lines,
@@ -593,6 +600,10 @@ export async function bookInvoice(db, user, linkId, economic) {
     if (economic.findBooked) { const f = await economic.findBooked('SV-' + link.id);
       if (f?.ambiguous) throw new Error(`${f.ambiguous} bogførte fakturaer har referencen SV-${link.id} – kontrollér i e-conomic`);
       if (f?.invoiceNumber) { Object.assign(link, { status: 'bogført', invoiceNumber: f.invoiceNumber, gross: f.gross, payment: 'åben', error: null }); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return link; } }
+    // kladdens moms skal passe til kunden. Passer den ikke, læses kladden igen: den kan være rettet i e-conomic
+    const free = D.isVatFree(c);
+    if (draftVatFree(link) !== free && economic.findDraft) { const d = await economic.findDraft('SV-' + link.id); if (d?.draftNumber === link.draftNumber && d.gross != null) link.gross = d.gross; }
+    if (draftVatFree(link) !== free) throw new Error(free ? 'Kunden er momsfri, men kladden er med moms. Ret momszonen på kladden i e-conomic (eller på kunden her), og prøv igen' : 'Kunden er momspligtig, men kladden er uden moms. Ret momszonen på kladden i e-conomic (eller på kunden her), og prøv igen');
     const { invoiceNumber, gross } = await economic.bookInvoice(link.draftNumber, { sendBy, reference: 'SV-' + link.id });
     Object.assign(link, { status: 'bogført', invoiceNumber, payment: 'åben', sentBy: sendBy, error: null, ...(gross ? { gross } : {}) });
     audit(db, user.id, 'invoice.booked', link.id, { invoiceNumber, sendBy });
@@ -1498,7 +1509,7 @@ export function switchEconomicAgreement(db, user, agreementNumber) {
   let links = 0, custs = 0;
   for (const l of db.invoiceLinks) if (!l.archived) { l.archived = true; l.archivedFrom = old; links++; }
   for (const c of db.customers) if (c.economicNumber || c.economicSynced) { delete c.economicNumber; delete c.economicSynced; delete c.economicDirty; custs++; }
-  for (const k of ['layout', 'paymentTerms', 'vatZone', 'customerGroup', 'product', 'journal', 'cashAccount', 'autoFrom', 'invoiceFrom', 'termByDays']) cfg[k] = null;
+  for (const k of ['layout', 'paymentTerms', 'vatZone', 'vatZoneFree', 'customerGroup', 'product', 'journal', 'cashAccount', 'autoFrom', 'invoiceFrom', 'termByDays']) cfg[k] = null;
   cfg.enabled = false; cfg.autoBook = false; cfg.agreementNumber = String(agreementNumber); cfg.setInvoiceFrom = true;
   audit(db, user.id, 'economic.switchAgreement', String(agreementNumber), { from: old, links, customers: custs });
   return { links, customers: custs };
