@@ -36,3 +36,16 @@ test('ben: samme nøgle begge veje, aldrig under skønnet, og tillægget på um�
   assert.deepEqual(O.legBias(mk(9, 2), 1), [0, 0, 0]); assert.ok(Math.abs(O.legBias(mk(10, 2), 1)[2] - 2) < 1e-6); assert.equal(O.legBias(mk(10, -2), 1)[2], 0);
   const t = setup(); const P = O.problemFor(t.db, t.opts); const low = O.problemFor(t.db, { ...t.opts, legs: new Proxy({}, { get: () => 0 }) }); assert.equal(O.evaluate(low, []).drive, O.evaluate(P, []).drive);
 });
+
+test('kvittering: følger det valgte forslag – fravalg kræver ny måling, og genvalg bruger de gamle målinger', async () => {
+  const t = setup(); const r = await O.refine(await t.solve({}), t); const A = new Map(t.db.addresses.map((a) => [a.id, a])), V = new Map(t.db.visits.map((v) => [v.id, v]));
+  const id = (stops) => [...new Set(stops.map((x) => O.ptKey(A.get(x.addressId || V.get(x.visitId).addressId))))].sort().join(); const mem = new Map(); // som appens hukommelse: dagens stop → minutter
+  const check = async (moves) => { for (const [d, x] of O.stopsByDate(r.P, moves)) if (d <= r.P.end) mem.set(id(x), (await t.measure(x)).min); };
+  const receipt = (moves) => { const at = O.stopsByDate(r.P, moves); return O.googleReceipt(r.P, O.evaluate(r.P, moves), (d) => mem.get(id(at.get(d)))); };
+  await check(r.moves); const full = receipt(r.moves); assert.deepEqual([full.missing, full.over], [0, 0]);
+  const less = r.moves.slice(0, Math.floor(r.moves.length / 2)); const before = receipt(less); assert.ok(before.missing > 0, 'ændrede dage er ikke målt'); assert.ok(before.missing < before.days, 'uændrede dage beholder deres måling');
+  await check(less); const at = O.stopsByDate(r.P, less); let over = 0; for (const [d, x] of Object.entries(O.evaluate(r.P, less).perDate)) if (d <= r.P.end && x.work + (await t.measure(at.get(d))).min > r.P.opts.maxDay + 0.5) over++;
+  const after = receipt(less); assert.equal(after.missing, 0); assert.equal(after.over, over); assert.deepEqual(receipt(r.moves), full);
+  const E = O.evaluate(r.P, r.moves), m = O.stopsByDate(r.P, r.moves), tot = Object.entries(E.perDate).filter(([d]) => d <= r.P.end).map(([d, x]) => x.work + mem.get(id(m.get(d)))).sort((a, b) => b - a); const lim = (tot[2] + tot[3]) / 2;
+  assert.equal(O.googleReceipt({ ...r.P, opts: { ...r.P.opts, maxDay: lim - 0.5 } }, E, (d) => mem.get(id(m.get(d)))).over, tot.filter((x) => x > lim).length, 'dage over maks. tælles');
+});

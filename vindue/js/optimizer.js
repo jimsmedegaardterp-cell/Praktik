@@ -438,6 +438,12 @@ export function evaluate(P, moves) {
   return summary(S, o);
 }
 
+/** Kvittering for det forslag, der er valgt lige nu: hvor mange dage er målt med Google, og hvor mange er over maks.? googleMin(dato) → minutter eller null (ikke målt). */
+export function googleReceipt(P, ev, googleMin) {
+  const out = { days: 0, missing: 0, over: 0, drive: 0 };
+  for (const [d, x] of Object.entries(ev.perDate)) { if (d > P.end) continue; out.days++; const g = googleMin(d); if (g == null) { out.missing++; continue; } out.drive += g; if (x.work + g > P.opts.maxDay + 0.5) out.over++; }
+  return out;
+}
 /** Alle dages stop på én gang: dato → stop (som dayStops). */
 export function stopsByDate(P, moves) {
   const chosen = new Map(moves.map((m) => [m.key, m])); const out = new Map(); const add = (d, x) => { if (!out.has(d)) out.set(d, []); out.get(d).push(x); };
