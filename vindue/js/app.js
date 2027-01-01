@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-01 #154';
+export const VERSION = '2027-01-01 #155';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -1559,10 +1559,26 @@ optLoadUndo();
 /** Korte dage de næste uger, som kan samles på en tidligere dag – kun denne gang. Jim godkender hver enkelt. */
 const COLLECT_WEEKS = 6;
 const collectOpts = (o) => { const f = D.addDays(todayIso(), 1); return { fromIso: f, toIso: D.addDays(f, COLLECT_WEEKS * 7 - 1), minDay: optMinH(o) * 60, capMin: S.hardCapMin(o.maxH), back: o.back, measure: { start: startPoint(), factor: db.settings.driveFactor || 1, stopMin: Number(db.settings.stopMin) || 0, isOther } }; };
+/** Forslagene regnes i en Web Worker. Funktioner kan ikke sendes dertil, så besøg, der køres af andre, sorteres fra her. */
+function collectSnap(co) {
+  const { isOther: other, ...measure } = co.measure; return structuredClone({ kind: 'collect', db: { addresses: db.addresses, agreements: db.agreements, routes: db.routes, visits: db.visits.filter((v) => v.plannedDate >= co.fromIso && v.plannedDate <= co.toIso && !other(v)), closedDays: db.closedDays }, opts: { ...co, measure } });
+}
+function collectRun(data) {
+  let w; try { w = new Worker(new URL('./optworker.js?v=' + (new URL(import.meta.url).searchParams.get('v') || ''), import.meta.url), { type: 'module' }); } catch { return Promise.resolve(S.shortDayProposals(data.db, data.opts)); }
+  ui._collectStop = () => w.terminate();
+  return new Promise((res, rej) => { w.onerror = (e) => { w.terminate(); rej(new Error(e.message || 'beregningen fejlede')); };
+    w.onmessage = (e) => { if (e.data.ready) return w.postMessage(data); w.terminate(); e.data.ok ? res(e.data.res) : rej(new Error(e.data.error)); }; });
+}
 function collectCard(o) {
   const co = collectOpts(o); // beregnes kun igen, når noget på dagene er ændret
-  const key = JSON.stringify([co, db.closedDays, db.visits.filter((v) => v.plannedDate >= co.fromIso && v.plannedDate <= co.toIso).map((v) => [v.id, v.plannedDate, v.status, v.durationMin, v.extras?.length, v.manual, !!v.flag, v.routeId, v.addressId, v.history?.length]), db.addresses.reduce((t, x) => t + (x.lat || 0) + (x.lng || 0), 0)]);
-  if (ui._collectKey !== key) { ui._collect = S.shortDayProposals(db, co); ui._collectKey = key; } const ps = ui._collect; const told = new Set(db.smsMessages.filter((m) => m.clientRef?.startsWith('varsel:')).map((m) => m.clientRef.slice(7))); const h = (m) => D.hm(Math.round(m)); const u = ui._collectUndo?.at(-1);
+  const key = JSON.stringify([co, db.closedDays, db.visits.filter((v) => v.plannedDate >= co.fromIso && v.plannedDate <= co.toIso).map((v) => [v.id, v.plannedDate, v.status, D.visitMin(v), v.manual, !!v.flag, v.routeId, v.addressId, v.history?.length]), db.routes.filter(S.freeRoute).map((r) => r.id), db.agreements.map((a) => a.id), db.addresses.map((a) => [a.id, a.lat, a.lng])]);
+  const u = ui._collectUndo?.at(-1);
+  if (ui._collectKey !== key) { // regnes i baggrunden, så siden aldrig låser (fx når "dage før" ændres med pilene); kun det seneste spørgsmål tæller
+    if (!o.busy && ui._collectWant !== key) { ui._collectWant = key; clearTimeout(ui._collectT); ui._collectStop?.(); const data = collectSnap(co); // taget samtidig med nøglen
+      ui._collectT = setTimeout(() => collectRun(data).then((ps) => { if (ui._collectWant !== key) return; ui._collect = ps; ui._collectKey = key; ui._collectWant = null; if (ui.tab === 'kunder' && ui.kView === 'opt' && !o.res) softRender(); })
+        .catch((e) => { if (ui._collectWant !== key) return; ui._collectWant = null; const el = document.getElementById('collectMsg'); if (el) el.textContent = 'Kunne ikke beregnes: ' + e.message; }), 300); }
+    return `<div class="card"><h3>Korte dage, der kan samles</h3><p class="small mute" id="collectMsg">${o.busy ? 'Vises, når beregningen er færdig.' : 'Beregner …'}</p>${u ? `<p class="small">✓ ${fmt(u.date)} er samlet. <button class="small" data-act="collectUndo">↩ Fortryd</button></p>` : ''}</div>`; }
+  const ps = ui._collect; const told = new Set(db.smsMessages.filter((m) => m.clientRef?.startsWith('varsel:')).map((m) => m.clientRef.slice(7))); const h = (m) => D.hm(Math.round(m));
   return `<div class="card"><h3>Korte dage, der kan samles</h3><p class="small mute">De næste ${COLLECT_WEEKS} uger: dage under ${optMinH(o)} t, der kan lægges ind på tidligere dage <b>kun denne gang</b>. Kunden kommer højst ${o.back} dage før, ingen dag går over ${D.hm(S.hardCapMin(o.maxH))}, og rytmen ændres ikke. Vil du også optimere, så gør det først: besøg, der er samlet her, ligger fast bagefter.</p>
     ${u ? `<p class="small">✓ ${fmt(u.date)} er samlet. <button class="small" data-act="collectUndo">↩ Fortryd</button></p>` : ''}
     ${ps.map((p, i) => { const ids = p.parts.flatMap((q) => q.ids), n = ids.filter((x) => told.has(x)).length;
@@ -2265,7 +2281,7 @@ document.addEventListener('click', async (e) => {
         try { for (const [i, d] of ds.entries()) { const k = d + '|' + o.evalFor; if (o.g[k] != null) continue; o.busy = `Google: dag ${i + 1}/${ds.length} …`; render(); o.g[k] = await optGoogleDay(O.dayStops(o.P, sel, d)); } }
         catch (er) { toast(er.message); } finally { o.busy = null; }
         S.audit(db, ui.user.id, 'google.routes', 'optimize', { days: ds.length }); break; }
-      case 'optApply': { const o = optState(); const sel = o.res.moves.filter((m) => !o.off?.has(m.key));
+      case 'optApply': { const o = optState(); if (!o.res || o.applying) return; const sel = o.res.moves.filter((m) => !o.off?.has(m.key));
         if (!o.backupOk) return toast('Kontrollér backup først');
         const strip = ({ saMs, timeMs, seed, ...x }) => JSON.stringify(x);
         const stale = () => strip(optOpts()) !== strip(o.wOpts) || o.fp !== O.problemHash(O.problemFor(db, o.wOpts, { routeShifts: o.wShifts }));
@@ -2273,6 +2289,10 @@ document.addEventListener('click', async (e) => {
         if (stale()) return alert(staleMsg);
         const fm = O.finalMoves(o.P, sel); const nR = o.routeMoves.filter((m) => !o.routeOff.has(m.key)).length;
         if (!confirm(`${o.free ? `Flyt ${fm.moves.length} kunder til nye dage permanent fra ${fmt(o.start)}? Bagefter bygges nye ruter ud fra kalenderen.` : `Flyt ${nR} hele ruter og ${sel.length} enkeltkunder permanent (${fm.moves.length} kunder i alt) fra ${fmt(o.start)}?`}\n\nDet kan fortrydes bagefter med "Fortryd optimering", og backup-filen kan altid gendannes.`)) return;
+        // beskeden skal nå at blive vist, før kontrollen optager siden. Imens er Gennemfør låst, og det, der blev bekræftet, skal stadig være det valgte
+        const resNow = o.res; const chosen = () => JSON.stringify([[...(o.off || [])].sort(), [...o.routeOff].sort()]); const chosenNow = chosen();
+        toast('Kontrollerer hele kalenderen – det kan tage lidt tid …'); o.applying = true; try { await new Promise((r) => setTimeout(r, 60)); } finally { o.applying = false; }
+        if (o.res !== resNow || chosen() !== chosenNow) return alert('Forslaget eller valgene blev ændret, mens kalenderen skulle kontrolleres. Intet er gennemført – tryk Gennemfør igen.');
         // tjek igen lige før (dialogerne kan have stået åbne); herfra ingen await mellem tjek, kapacitetskontrol, kopi og ændring
         if (stale()) return alert(staleMsg);
         // #107: kapacitetskontrollen kører LIGE FØR ændringen på de data, der er nu, og måler hele den færdige kalender
@@ -2292,7 +2312,8 @@ document.addEventListener('click', async (e) => {
         const r = S.applyRouteMoves(db, ui.user, fm.moves, o.start, until, fm.routeAnchors);
         for (const d of new Set(fm.moves.flatMap((m) => [...m.fromDates, ...m.toDates]).map((x) => D.plannedFor(x, db.closedDays)))) if (db.dayPlans?.[d]) delete db.dayPlans[d];
         const delta = S.planDelta(before, db); // synkront lige efter ændringen – før enhver await (synk kan ikke nå at blande sig)
-        await optSaveOp('optimering', delta); o.res = null; o.backupOk = false; ui._google = {}; KV.set('vindue-gcache', {}).catch(() => {});
+        o.res = null; o.backupOk = false; await optSaveOp('optimering', delta); // nulstilles før ventetiden, så et tryk mere ikke gør noget
+        ui._google = {}; KV.set('vindue-gcache', {}).catch(() => {});
         toast(`${r.moved} kunder flyttet (${r.visits} besøg planlagt)`); render();
         // kunderne har stadig deres gamle rutenavn på de nye dage → byg ruter, så hver dag bliver én rute
         return rebuildDialog(true); }
