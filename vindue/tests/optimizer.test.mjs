@@ -478,5 +478,13 @@ test('fri optimering: fredag er kalenderens fredag, og ønsket stopper ved førs
   D.setHolidayShift(null); assert.deepEqual(O.buildProblem(db, { ...opts, mode: undefined }).fri, [], 'kun rutefri');
 });
 test('bedste af flere beregninger: laveste samlede pris, hvor også flytningerne tæller', () => {
-  const r = (objective, n) => ({ after: { objective }, moves: Array(n), P: { opts: { moveCost: 2 } } }); assert.ok(O.score(r(100, 10)) < O.score(r(100, 11))); assert.ok(O.score(r(90, 10)) < O.score(r(100, 0) ) + 11);
+  const r = (objective, n, shift = 0) => ({ after: { objective }, moves: Array.from({ length: n }, () => ({ shift })), P: { opts: { moveCost: 2, earlierW: 1, laterW: 2 } } }); assert.deepEqual([O.score(r(100, 1, -3)), O.score(r(100, 1, 3))], [105, 108]); assert.ok(O.score(r(100, 10)) < O.score(r(100, 11))); assert.ok(O.score(r(90, 10)) < O.score(r(100, 0) ) + 11);
+});
+
+test('fri optimering: kunden holdes tæt på sit næste besøg, og hellere før end efter – men ikke for enhver pris', () => {
+  // X ligger onsdag. Faste dage med arbejde (samme sted): to lige gode pladser, én tæt på og én langt fra
+  const run = (fixed, extra = {}) => { const db = freeDb([{ id: 'X', anchor: '2027-03-03', dur: 30, lat: 57.57 }, ...fixed.map((d, i) => ({ id: 'F' + i, anchor: d, dur: 200, lat: 57.57, routeId: 'F' + i }))]); fixed.forEach((d, i) => db.routes.push({ id: 'F' + i, name: 'Fast' + i, intervalWeeks: 4, anchorDate: d, order: [] }));
+    return O.optimizeAll(db, { ...fopts, excludeRouteIds: fixed.map((_, i) => 'F' + i), timeMs: 200, saMs: 150, ...extra }).moves.map((m) => m.shift); };
+  assert.deepEqual(run(['2027-03-04', '2027-03-10']), [1], 'én dag efter frem for syv'); assert.deepEqual(run(['2027-03-02', '2027-03-04']), [-1], 'dagen før frem for dagen efter');
+  assert.deepEqual(run(['2027-03-10']), [7], 'sparer det en hel dag, flyttes kunden stadig langt'); assert.deepEqual(run(['2027-03-10'], { laterW: 1e5 }), [], 'kontrast: vægten styrer det');
 });
