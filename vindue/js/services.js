@@ -3,7 +3,7 @@
 import * as D from './domain.js';
 import { localOptimal, km, routeOrderBest } from './dayplan.js';
 import { sameName } from './adapters.js';
-import { deleteCheck, eraseCustomer, eraseDeleted } from './erase.js';
+import { deleteCheck, eraseCustomer, eraseDeleted, eraseConflicts } from './erase.js';
 
 export const uid = (p = 'id') => p + '_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 const now = () => new Date().toISOString();
@@ -379,6 +379,7 @@ async function pushDraft(db, user, link, economic) {
     link.billed = Object.fromEntries(link.visitIds.map((id) => [id, D.billedAs(db.visits.find((x) => x.id === id))]));
     // #111 HUL 3: findes fakturaen allerede (bogført eller som kladde, fx efter et tabt svar), bruges den – ingen ny kladde
     if (await lookupExisting(db, user, link, economic)) { if (!unproven(link)) link.total = total; return link; }
+    if (c.deleted) throw new Error('Kunden er slettet. Fakturér i hånden i e-conomic, hvis arbejdet skal betales');
     await ensureCustomer(db, user, c, economic, addr);
     const dates = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at?.slice(0, 10)).filter(Boolean).sort();
     const create = () => economic.createDraftInvoice({ idempotencyKey: link.id, visitIds: link.visitIds, customerExternalId: c.economicNumber, lines,
@@ -639,12 +640,12 @@ export function markDelivered(db, providerId, status) {
 /* --------- GDPR --------- */
 export { exportCustomer, deleteCheck } from './erase.js';
 /** Sletning: persondata fjernes; registreret arbejde og fakturalinks bevares anonymiseret (løn og bogføringsloven – fakturaen ligger i e-conomic). */
-export function deleteCustomer(db, user, customerId) {
+export function deleteCustomer(db, user, customerId, { conflicts } = {}) {
   require_(user, 'customer.edit');
   const c = db.customers.find((x) => x.id === customerId); if (!c) throw new Error('Kunden findes ikke længere'); if (c.deleted) return;
   const { block } = deleteCheck(db, customerId); if (block.length) throw new Error('Kunden kan ikke slettes endnu: ' + block.join(' '));
   for (const x of db.customers) if (x.billTo === customerId) { delete x.billTo; delete x.billingSkvizId; } // står som advarsel i dialogen: de betaler selv fremover
-  eraseCustomer(db, customerId);
+  eraseCustomer(db, customerId); if (conflicts) eraseConflicts(conflicts, db); // enhedens egen konfliktliste
   audit(db, user.id, 'customer.delete', customerId);
 }
 
@@ -954,7 +955,7 @@ export function clearCustomerData(db, user) {
   const no = (c) => c.customerNo || c.skvizbizId || null;
   const obs = [...db.addresses.filter((a) => a.obs && cust.has(a.customerId)).map((a) => ({ no: no(cust.get(a.customerId)), name: cust.get(a.customerId).name, street: a.street, obs: a.obs })),
     ...db.customers.filter((c) => c.rememberNext).map((c) => ({ no: no(c), name: c.name, rememberNext: c.rememberNext }))];
-  db.settings.carryObs = [...(db.settings.carryObs || []), ...obs];
+  db.settings.carryObs = [...(db.settings.carryObs || []), ...obs]; db.settings.looseAt = now();
   const n = { customers: db.customers.length, visits: db.visits.length, routes: db.routes.length, notes: notes.length, obs: obs.length };
   // hvem de gamle kunde-id'er var (kundenr., ellers navn): kommer der senere arbejde ind fra en enhed, der var offline, kan det genkendes
   const cleared = [...(db.imports || []).filter((b) => b.kind === 'ryddet'), { batchId: uid('ryd'), at: now(), kind: 'ryddet', done: [], old: Object.fromEntries(db.customers.map((c) => [c.id, no(c) ? [no(c)] : [null, c.name]])) }];
@@ -1033,6 +1034,7 @@ export function relinkCarriedNotes(db) {
     if (x.rememberNext && !String(c.rememberNext || '').includes(x.rememberNext)) c.rememberNext = [c.rememberNext, x.rememberNext].filter(Boolean).join(' · ');
     n++;
   }
+  if (left.length !== (db.settings.carryObs || []).length) db.settings.looseAt = now();
   if (db.settings.carryObs) db.settings.carryObs = left; // tom liste, ikke delete: indstillinger flettes ved synk, så en fjernet nøgle kommer igen fra de andre enheder
   return n;
 }

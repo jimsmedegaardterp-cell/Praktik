@@ -4,7 +4,7 @@
 // serveren imens, flettes den efter faste regler (fx: en faktisk udførelse overskrives aldrig af planlægning eller udsættelse),
 // og konflikten logges med begge versioner (state.conflicts på enheden; appen skriver dem også i auditloggen på serveren).
 import { undoes } from './domain.js';
-import { eraseDeleted, eraseConflicts } from './erase.js';
+import { eraseDeleted, eraseConflicts, isErasedText, ERASED_NAME } from './erase.js';
 
 // Samlinger der er lister med id
 const LISTS = { customers: 'customer', addresses: 'address', agreements: 'agreement', routes: 'route', employees: 'employee', visits: 'visit',
@@ -132,6 +132,7 @@ function mergeInvoice(L, Sv) {
   const note = (rl === rs ? `begge "${L.status}" – enhedens ændring vinder` : `faktura: "${win.status}" vinder over "${other.status}"`) + (alt.length ? ` – FLERE FAKTURANUMRE: ${[d.invoiceNumber, ...alt].join(', ')}` : '');
   return canon(d) === canon(Sv) ? { take: 'server', note } : { take: canon(d) === canon(L) ? 'local' : 'merge', data: d, deleted: false, note };
 }
+const looseAt = (d) => String(d?.settings?.looseAt || '');
 export function resolveConflict(local, server) {
   const L = local.deleted ? null : local.data; const Sv = !server || server.deleted ? null : server.data;
   if (!Sv && !L) return { take: 'server', note: 'slettet begge steder' };
@@ -153,8 +154,16 @@ export function resolveConflict(local, server) {
   if (!L) return { take: 'server', note: 'ændret på en anden enhed – ikke slettet' };
   if (local.kind === 'invoice' && Sv) return mergeInvoice(L, Sv);
   // indstillingerne er én post: et nyere skift af automatik-enhed må ikke rulles tilbage af en anden ændring på den gamle enhed (#117 R4)
-  if (local.kind === 'settings' && autoAt(Sv) > autoAt(L)) { const { autoDevice, autoDeviceName, autoDeviceAt } = Sv.settings.economic;
-    return { take: 'merge', data: { ...L, settings: { ...L.settings, economic: { ...L.settings?.economic, autoDevice, autoDeviceName, autoDeviceAt } } }, deleted: false, note: 'ændret begge steder – enhedens ændring vinder, men det nyeste valg af automatik-enhed er beholdt' }; }
+  if (local.kind === 'settings' && Sv) { const settings = { ...L.settings }; const kept = [];
+    if (autoAt(Sv) > autoAt(L)) { const { autoDevice, autoDeviceName, autoDeviceAt } = Sv.settings.economic; settings.economic = { ...settings.economic, autoDevice, autoDeviceName, autoDeviceAt }; kept.push('det nyeste valg af automatik-enhed'); }
+    // løse noter og flueben (kan nævne en slettet kunde): den nyeste udgave vinder, så en enhed, der var offline, ikke sender dem tilbage
+    if (looseAt(Sv) > looseAt(L)) { for (const k of ['carryObs', 'flagOk', 'dblOk', 'looseAt']) if (Sv.settings[k] !== undefined) settings[k] = Sv.settings[k]; else delete settings[k]; kept.push('den nyeste liste over løse noter'); }
+    if (kept.length) return { take: 'merge', data: { ...L, settings }, deleted: false, note: `ændret begge steder – enhedens ændring vinder, men ${kept.join(' og ')} er beholdt` }; }
+  // det, der er fjernet om en slettet kunde i en import, kommer ikke igen fra den anden side
+  if (local.kind === 'import' && Sv) { const d = { ...L };
+    if (L.issues?.length && L.issues.length === Sv.issues?.length) d.issues = L.issues.map((x, k) => (isErasedText(Sv.issues[k].msg) && !isErasedText(x.msg) ? { ...x, line: Sv.issues[k].line, msg: Sv.issues[k].msg } : x));
+    if (L.old && Sv.old) d.old = Object.fromEntries(Object.entries(L.old).map(([k, x]) => [k, Sv.old[k]?.[1] === ERASED_NAME ? Sv.old[k] : x]));
+    if (canon(d) !== canon(L)) return { take: 'merge', data: d, deleted: false, note: 'ændret begge steder – enhedens ændring vinder, men slettede persondata er ikke hentet tilbage' }; }
   return { take: 'local', data: L, deleted: false, note: Sv ? 'ændret begge steder – enhedens ændring vinder' : 'slettet på en anden enhed – genskabt' };
 }
 const dayNo = (iso) => Math.round(Date.parse(iso + 'T00:00:00Z') / 864e5);

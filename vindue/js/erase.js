@@ -6,6 +6,7 @@ import { invoiceQueue, releasedVisits, undoneInvoiced } from './domain.js';
 
 export const ERASED_NAME = 'Slettet kunde';
 const WORK = 'Udført arbejde', EXTRA = 'Ekstraopgave', GONE = '[slettet]';
+export const isErasedText = (s) => String(s ?? '').includes(GONE);
 const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o[k] !== undefined).map((k) => [k, o[k]]));
 /** Ens uanset nøglerækkefølge (databasen bytter rundt på nøglerne). */
 const flat = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x));
@@ -14,8 +15,8 @@ const nos = (c) => [c.customerNo, c.skvizbizId].filter(Boolean).map(String);
 const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
 const digits = (s) => String(s || '').replace(/\D/g, '').replace(/^(00)?45(?=\d{8}$)/, '');
 
-/** Kunden i bogføringen (e-conomic) kan stadig findes; ellers er der intet tilbage, der peger på personen. */
-const bareCustomer = (c) => ({ id: c.id, name: ERASED_NAME, phone: '', email: '', notes: '', deleted: true, ...pick(c, ['economicNumber', 'economicSynced', 'vatLiable', 'group']) });
+/** Intet tilbage, der peger på personen – heller ikke kundenummeret i e-conomic. En bogført faktura findes på sit fakturanummer. */
+const bareCustomer = (c) => ({ id: c.id, name: ERASED_NAME, phone: '', email: '', notes: '', deleted: true, ...pick(c, ['vatLiable', 'group']) });
 const bareAddress = (a) => ({ id: a.id, customerId: a.customerId, street: 'Slettet', access: '', lat: null, lng: null, archived: true });
 const bareAgreement = (a) => ({ ...pick(a, ['id', 'idPrefix', 'customerId', 'addressId', 'routeId', 'price', 'intervalWeeks', 'durationMin', 'anchorDate', 'seasonMonths']), service: WORK, active: false });
 const bareHistory = (hs) => { const seen = new Set(); return (hs || []).filter((h) => h.action !== 'husk').map((h) => { const { note, ...x } = h; return x; }).filter((h) => { const k = JSON.stringify(h); return !seen.has(k) && seen.add(k); }); };
@@ -44,6 +45,19 @@ function redactor(texts) {
   return go;
 }
 
+/**
+ * Løse noter/OBS fra før en ny import har kun et kundenummer og/eller et navn. Nummeret afgør, når der er et; navnet bruges kun uden nummer, og kun når
+ * ingen anden kunde hedder det samme. `unsure`: samme navn, men kan ikke henføres sikkert – hverken slettet eller udleveret, kun nævnt.
+ */
+function looseNotes(db, id, { nos, name }) {
+  const others = (db.customers || []).filter((c) => c.id !== id && !c.deleted); const taken = new Set(others.flatMap((c) => [c.customerNo, c.skvizbizId]).filter(Boolean).map(String));
+  const unique = !others.some((c) => norm(c.name) === name); const named = (m) => !!name && norm(m) === name; const has = (no) => no != null && no !== '';
+  const mine = (no, m) => (has(no) ? nos.includes(String(no)) && (!taken.has(String(no)) || named(m)) : named(m) && unique);
+  return { mine, unsure: (no, m) => named(m) && !mine(no, m) && !(has(no) && taken.has(String(no))) };
+}
+const looseOf = (db) => [...(db.customerNotes || []).filter((x) => !x.customerId && x.carryName).map((x) => [x.carryNo, x.carryName]), ...(db.settings?.carryObs || []).map((x) => [x.no, x.name])];
+const unsureLoose = (db, id) => { const { unsure } = looseNotes(db, id, identityOf(db, id)); return looseOf(db).filter(([no, m]) => unsure(no, m)).length; };
+
 /** Hører en post (type + id + evt. indhold) til kunden? */
 function owner(db, id) {
   const ids = (col) => new Set((db[col] || []).filter((x) => x.customerId === id).map((x) => x.id));
@@ -53,7 +67,11 @@ function owner(db, id) {
 }
 /** Den tabende/vindende version i en synk-konflikt. Registreret arbejde bevares uden persondata (det kan være det eneste spor af arbejdet). */
 const bareSide = (kind, d) => (!d ? d : kind === 'visit' ? (open(d) ? null : bareVisit(d)) : kind === 'customer' ? bareCustomer(d) : null);
+/** Indstillinger og importer kan nævne kunder (løse noter, flueben, importadvarsler). Det hører ikke hjemme i en konfliktlog, hvor det ikke kan findes igen. */
+const slimSide = (kind, d) => { if (!d) return d; if (kind === 'import') { const { issues, old, ...x } = d; return x; } const { carryObs, flagOk, dblOk, ...settings } = d.settings || {}; return { ...d, settings }; };
+function slimConflict(c, kind) { const y = { ...c, local: slimSide(kind, c.local) ?? null, server: slimSide(kind, c.server) ?? null }; return same(y, c) ? c : y; }
 function bareConflict(c, kind, ref, owns) {
+  if (kind === 'settings' || kind === 'import') return slimConflict(c, kind);
   if (!['customer', 'address', 'agreement', 'visit', 'vdraft', 'sms', 'note'].includes(kind) || !(owns(ref, c.local) || owns(ref, c.server))) return c;
   const y = { ...c, local: bareSide(kind, c.local) ?? null, server: bareSide(kind, c.server) ?? null }; return same(y, c) ? c : y;
 }
@@ -78,7 +96,7 @@ export function eraseCustomer(db, id, ident = identityOf(db, id)) {
   each('visits', mine, (v) => (open(v) ? null : bareVisit(v)));
   const c = db.customers[i], bare = bareCustomer(c); if (!same(bare, c)) { for (const k of Object.keys(c)) delete c[k]; Object.assign(c, bare); n++; }
   each('addresses', mine, bareAddress); each('agreements', mine, bareAgreement);
-  const carried = (x) => (x.no != null && ident.nos.includes(String(x.no))) || (!!ident.name && norm(x.name) === ident.name);
+  const loose = looseNotes(db, id, ident); const carried = (x) => loose.mine(x.no, x.name);
   const adr = new Set((db.addresses || []).filter(mine).map((a) => a.id));
   each('customerNotes', (x) => mine(x) || (x.addressId && adr.has(x.addressId)) || (!x.customerId && x.carryName && carried({ no: x.carryNo, name: x.carryName })), drop);
   const shared = ident.phone && db.customers.some((c) => c.id !== id && !c.deleted && digits(c.phone) === ident.phone);
@@ -86,10 +104,11 @@ export function eraseCustomer(db, id, ident = identityOf(db, id)) {
   each('invoiceLinks', (l) => !!l.error, (l) => ({ ...l, error: redact(l.error) }));
   each('audit', () => true, (a) => bareAudit(a, owns, redact));
   each('imports', () => true, (b) => { const o = b.old?.[id]; if (!o && !(b.issues && ident.texts.length)) return b; return { ...b, ...(b.issues ? { issues: redact(b.issues) } : {}), ...(o ? { old: { ...b.old, [id]: [null, ERASED_NAME] } } : {}) }; });
-  const s = db.settings || {};
-  if (s.carryObs?.some(carried)) { s.carryObs = s.carryObs.filter((x) => !carried(x)); n++; /* tom liste, ikke delete: en fjernet indstilling kommer igen fra de andre enheder */ }
+  const s = db.settings || {}; const n0 = n;
+  if (s.carryObs?.some(carried)) { s.carryObs = s.carryObs.filter((x) => !carried(x)); n++; }
   const keys = [...ident.nos, ident.name].filter(Boolean); const key = (k) => keys.some((x) => norm(k).startsWith(`f:${norm(x)}|`) || norm(k).startsWith(`s:${norm(x)}|`));
   for (const k of ['flagOk', 'dblOk']) if (s[k]?.some(key)) { s[k] = s[k].filter((x) => !key(x)); n++; }
+  if (n > n0 && db.settings) s.looseAt = new Date().toISOString(); // den nyeste udgave vinder ved synk (sync.resolveConflict), så en enhed, der var offline, ikke sender det tilbage
   return n > 0;
 }
 /** Kør sletningen igen for alle slettede kunder (efter synk, gendannelse og fortrydelse). Returnerer true, hvis noget blev ændret. */
@@ -111,18 +130,26 @@ export function deleteCheck(db, id) {
   if (kids.length) warn.push(`Kunden betaler for ${kids.slice(0, 5).map((c) => c.name).join(', ')}${kids.length > 5 ? ` og ${kids.length - 5} flere` : ''}. De får selv fakturaen fremover.`);
   const due = links.filter((l) => l.status === 'bogført' && l.payment !== 'betalt').length; if (due) warn.push(`${n(due, 'faktura står', 'fakturaer står')} som ubetalt. Du kan ikke sende påmindelser fra appen bagefter.`);
   const freed = queue.filter((v) => rel.has(v.id)).length; if (freed) warn.push(`${n(freed, 'besøg', 'besøg')} fra en krediteret faktura eller slettet kladde bliver ikke faktureret igen.`);
+  const loose = unsureLoose(db, id); if (loose) warn.push(`${n(loose, 'løs note', 'løse noter')} fra en tidligere import står under samme navn, men kan tilhøre en anden kunde og slettes ikke. Se dem under Import.`);
   return { block, warn };
 }
 
+/** Importadvarsler, der med sikkerhed handler om kunden (navn, adresse eller telefon, som ingen anden kunde har). Andre kunders oplysninger streges ud. */
+function issuesOf(db, id, ident) {
+  const all = (db.imports || []).flatMap((b) => (b.issues || []).map((i) => ({ at: b.at, line: i.line, msg: i.msg }))); if (!all.length) return [];
+  const low = (s) => s.toLowerCase(); const theirs = new Map(db.customers.filter((c) => c.id !== id && !c.deleted).flatMap((c) => identityOf(db, c.id).texts).map((t) => [low(t), t])); const own = new Set(ident.texts.map(low));
+  const mine = redactor(ident.texts.filter((t) => !theirs.has(low(t)))), rest = redactor([...theirs].filter(([k]) => !own.has(k)).map(([, t]) => t).sort((a, b) => b.length - a.length));
+  return all.filter((i) => mine(String(i.msg)) !== String(i.msg)).map((i) => rest(i));
+}
 /** Alt, appen har om kunden (indsigt/dataudtræk). Andre kunders navne og oplysninger er ikke med. */
 export function exportCustomer(db, id) {
-  const c = db.customers.find((x) => x.id === id); const owns = owner(db, id); const mine = (x) => x.customerId === id; const own = new Set(db.visits.filter(mine).map((v) => v.id)); const no = c ? nos(c) : [], name = norm(c?.name);
-  const adr = new Set(db.addresses.filter(mine).map((a) => a.id)); const carried = (k, m) => (k != null && no.includes(String(k))) || (!!name && norm(m) === name); const ph = digits(c?.phone);
+  const c = db.customers.find((x) => x.id === id); const owns = owner(db, id); const mine = (x) => x.customerId === id; const own = new Set(db.visits.filter(mine).map((v) => v.id)); const ident = identityOf(db, id); const loose = looseNotes(db, id, ident); const unsure = unsureLoose(db, id);
+  const adr = new Set(db.addresses.filter(mine).map((a) => a.id)); const ph = digits(c?.phone);
   return {
     customer: c, addresses: db.addresses.filter(mine), agreements: db.agreements.filter(mine), visits: db.visits.filter(mine),
     drafts: Object.fromEntries(Object.entries(db.vdraft || {}).filter(([k]) => owns(k))),
-    notes: (db.customerNotes || []).filter((x) => mine(x) || (x.addressId && adr.has(x.addressId)) || (!x.customerId && x.carryName && carried(x.carryNo, x.carryName))),
-    carried: (db.settings?.carryObs || []).filter((x) => carried(x.no, x.name)),
+    notes: (db.customerNotes || []).filter((x) => mine(x) || (x.addressId && adr.has(x.addressId)) || (!x.customerId && x.carryName && loose.mine(x.carryNo, x.carryName))),
+    carried: (db.settings?.carryObs || []).filter((x) => loose.mine(x.no, x.name)), ...(unsure ? { uncertainLooseNotes: unsure } : {}), importIssues: issuesOf(db, id, ident),
     sms: db.smsMessages.filter((m) => mine(m) || (!m.customerId && ph.length === 8 && digits(m.phone) === ph && !db.customers.some((x) => x.id !== id && !x.deleted && digits(x.phone) === ph))),
     // på en samlefaktura er kun kundens egne besøg med
     invoiceLinks: db.invoiceLinks.filter((l) => mine(l) || l.visitIds.some((x) => own.has(x))).map((l) => (mine(l) && !l.visitIds.some((x) => !own.has(x)) ? l : { ...pick(l, ['id', 'status', 'createdAt', 'invoiceNumber', 'payment']), visitIds: l.visitIds.filter((x) => own.has(x)) })),

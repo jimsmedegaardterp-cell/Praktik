@@ -1237,7 +1237,7 @@ function deleteCustomerDialog(id) {
   openDlg(`<h2>Slet ${esc(c.name)}?</h2><p>Navn, adresser, telefon, noter, billeder og SMS'er fjernes på alle enheder. <b>Det kan ikke fortrydes.</b></p>
     ${li([...(planned ? [`${planned} planlagte besøg fjernes.`] : []), ...warn, 'Udført arbejde og fakturanumre bevares uden navn (løn og bogføring).', 'Kunden i e-conomic og backupfiler, du har downloadet, slettes ikke.'])}`, async () => {
     if (!(await freshSync())) return 'Kræver net: appen skal først tjekke, om en anden enhed har registreret arbejde hos kunden.';
-    S.deleteCustomer(db, ui.user, id); ui.customer = null; ui.kSel?.delete(id); save(); doSync(); toast('Kunden er slettet');
+    S.deleteCustomer(db, ui.user, id, { conflicts: syncer?.s.conflicts }); if (syncer) KV.set(syncer._key, syncer.s).catch(() => {}); ui.customer = null; ui.kSel?.delete(id); save(); doSync(); toast('Kunden er slettet');
   }); const ok = document.querySelector('#dlgBody button[value=ok]'); ok.textContent = 'Slet kunden'; ok.className = 'bad';
 }
 /** Udfør beslutninger for besøg: [{ v, d }] → { done, moved, conflicts } */
@@ -2374,7 +2374,7 @@ document.addEventListener('click', async (e) => {
         if (!confirm(`Markér ${cs.length} kunder som i orden?`)) return; for (const c of cs) (db.settings.flagOk ||= []).push(flagKey(c, flagsOf(c)));
         S.audit(db, ui.user.id, 'customer.flagOkBulk', '-', { n: cs.length }); ui.kSel = new Set(); break; }
       case 'flagOk': { const c = cust(id); const f = D.customerFlags(c, db.addresses, db.agreements); (db.settings.flagOk ||= []).push(flagKey(c, f)); S.audit(db, ui.user.id, 'customer.flagOk', c.id); break; }
-      case 'carryForget': if (!confirm('Glem de noter/OBS, der ikke kunne kobles på en kunde?')) return; db.customerNotes = db.customerNotes.filter((x) => x.customerId || !x.carryName); db.settings.carryObs = []; break;
+      case 'carryForget': if (!confirm('Glem de noter/OBS, der ikke kunne kobles på en kunde?')) return; db.customerNotes = db.customerNotes.filter((x) => x.customerId || !x.carryName); db.settings.carryObs = []; db.settings.looseAt = new Date().toISOString(); break;
       case 'impApply': { const st = ui.imp; const n = st.plan.customers.filter((c) => st.includeDup || !c.dupeOf).length; const nu = st.plan.routeUpdates?.length || 0; const nr = st.plan.newRoutes?.length || 0;
         if (!n && !nu && !nr) return toast('Intet at importere'); if (!confirm(`Importér ${n} nye kunder${nu ? `, sæt rute på ${nu} eksisterende kunder` : ''}${nr ? ` og opret ${nr} ruter` : ''}?`)) return;
         if (!db.visits.some((v) => v.status === 'planlagt')) { // tom kalender: transportbåndet starter efter en igangværende ferie (SkvizBiz' datoer er allerede flyttet)

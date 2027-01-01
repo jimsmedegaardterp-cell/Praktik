@@ -35,7 +35,7 @@ test('Slet kunde: intet om kunden er tilbage noget sted – heller ikke i et fel
 
 test('Løn, omsætning og faktura er ens før og efter sletningen', () => {
   const { db, id, v, now } = setup(); bill(db, v); const t = (d) => [D.visitTotal(now(d)), now(d).completion.by, now(d).completion.at, now(d).status, now(d).plannedDate, now(d).split, JSON.stringify(D.commission(d.visits, { rates: {}, from: '2020-01-01', to: '2099-01-01' }))]; const b = t(clone(db)), l = clone(db.invoiceLinks);
-  S.deleteCustomer(db, admin, id); assert.deepEqual(t(db), b); assert.deepEqual(db.invoiceLinks, l); assert.equal(db.customers.find((x) => x.id === id).economicNumber, 55); assert.ok(!db.visits.some((x) => x.customerId === id && x.status === 'planlagt'));
+  S.deleteCustomer(db, admin, id); assert.deepEqual(t(db), b); assert.deepEqual(db.invoiceLinks, l); assert.equal(db.customers.find((x) => x.id === id).economicNumber, undefined); assert.ok(!db.visits.some((x) => x.customerId === id && x.status === 'planlagt'));
 });
 
 test('Spærret: ufaktureret arbejde og åben faktura; betaler for andre, ubetalt og frigivet arbejde er kun en advarsel', () => {
@@ -103,4 +103,41 @@ test('OBS, der er koblet på igen, kommer ikke tilbage på ventelisten fra en an
 test('Spærret, når en fortrudt registrering stadig er på en bogført faktura: advarslen må ikke forsvinde med kunden', () => {
   const { db, id, v } = setup(); S.undoRegistration(db, admin, v.id); bill(db, v); assert.match(E.deleteCheck(db, id).block.join(), /fortrudt besøg er stadig på en faktura/); assert.throws(() => S.deleteCustomer(db, admin, id));
   reg(db, db.visits.find((x) => x.id === v.id), { opId: 'ny' }); const l = db.invoiceLinks.at(-1); l.billed = { [v.id]: null }; assert.equal(E.deleteCheck(db, id).block.length, 1); S.confirmInvoice(db, admin, v.id); S.deleteCustomer(db, admin, id); clean(db); assert.deepEqual(D.undoneInvoiced(db.visits, db.invoiceLinks), [], 'bekræftelsen gælder også efter sletningen');
+});
+
+/* ---- Fund i review af #131 ---- */
+const twins = () => { const t = setup(); const o = t.db.customers.find((x) => x.id !== t.id && !x.deleted); o.name = t.c.name; // to navnebrødre med hvert sit nummer
+  t.db.settings.carryObs = [{ no: t.c.customerNo, name: t.c.name, obs: 'min obs' }, { no: o.customerNo, name: o.name, obs: 'andens obs' }, { no: null, name: o.name, obs: 'uden nummer' }, { no: '999', name: o.name, obs: 'ukendt nummer' }];
+  t.db.customerNotes = t.db.settings.carryObs.map((x, i) => ({ id: 'l' + i, customerId: null, carryNo: x.no, carryName: x.name, text: x.obs.replace('obs', 'note') })); return { ...t, o }; };
+test('Navnebrødre: løse noter følger kundenummeret – i udtrækket og ved sletning; kan de ikke henføres sikkert, siges det', () => {
+  const { db, id, v, c, o } = twins(); bill(db, v); const x = E.exportCustomer(db, id); assert.deepEqual(x.carried.map((y) => y.obs), ['min obs']); assert.deepEqual(x.notes.map((y) => y.text), ['min note']); assert.equal(x.uncertainLooseNotes, 4);
+  assert.deepEqual(E.exportCustomer(db, o.id).carried.map((y) => y.obs), ['andens obs']); assert.match(E.deleteCheck(db, id).warn.join(), /4 løse noter.*samme navn/);
+  S.deleteCustomer(db, admin, id); assert.deepEqual(db.settings.carryObs.map((y) => y.obs), ['andens obs', 'uden nummer', 'ukendt nummer']); assert.equal(db.customerNotes.length, 3);
+  const u = setup(); u.db.settings.carryObs = [{ no: null, name: u.c.name, obs: 'kun navn' }]; assert.equal(E.exportCustomer(u.db, u.id).carried.length, 1, 'entydigt navn uden nummer'); assert.equal(E.exportCustomer(u.db, u.id).uncertainLooseNotes, undefined);
+});
+test('Udtræk: importadvarsler om kunden er med – uden andre kunders navne, og ikke når de kan gælde en navnebror', () => {
+  const { db, id, c } = setup(); const o = db.customers.find((x) => x.id !== id && !x.deleted); o.name = 'Fremmed Navn';
+  db.imports[0].issues.push({ line: 3, msg: `"${c.name}" koblet til "Fremmed Navn" på adressen` }, { line: 4, msg: 'Fremmed Navn: ingen aftaler' });
+  let x = E.exportCustomer(db, id).importIssues; assert.deepEqual(x.map((i) => i.line), [1, 3]); assert.ok(!JSON.stringify(x).includes('Fremmed'));
+  o.name = c.name; x = E.exportCustomer(db, id).importIssues; assert.deepEqual(x.map((i) => i.line), [1], 'kun den med kundens egen adresse');
+});
+test('En enhed, der var offline under sletningen, sender ikke løse noter, flueben eller importadvarsler tilbage', async () => {
+  const server = new SY.MemoryBackend(); const eng = () => new SY.SyncEngine({ backend: server.as('admin'), state: { orgId: 'o' }, role: 'admin', onConflict: (db, c) => S.auditSyncConflict(db, 'u1', c) });
+  const { db: a, id, v } = setup(); bill(a, v); a.settings.flagOk.push('f:Hemmelig Person|x'); const A = eng(), B = eng(); const b = freshDb(); await A.sync(a); await B.sync(b);
+  b.settings.stopMin = 9; b.imports[0].issues[1].done = true; S.deleteCustomer(a, admin, id); await A.sync(a); await B.sync(b); await A.sync(a); await B.sync(b);
+  for (const [d, n] of [[a, 'A'], [b, 'B'], [A.s.conflicts, 'konflikter A'], [B.s.conflicts, 'konflikter B'], [await server.as('admin').pull('o', null), 'server']]) clean(d, n);
+  assert.equal(a.settings.stopMin, 9); assert.equal(a.imports[0].issues[1].done, true); await A.sync(a); await B.sync(b); for (const [e, d] of [[A, a], [B, b]]) assert.deepEqual(await e.sync(d), { pushed: 0, pulled: 0 });
+});
+test('Enhedens egen konfliktliste ryddes straks ved sletningen, også uden net', () => {
+  const { db, id, v, c } = setup(); bill(db, v); const side = { settings: clone(db.settings) }; const list = [{ kind: 'customer', id, local: clone(c), server: clone(c) }, { kind: 'settings', id: 'x', local: side, server: clone(side) }, { kind: 'import', id: 'b', local: clone(db.imports[0]), server: clone(db.imports[0]) }];
+  S.deleteCustomer(db, admin, id, { conflicts: list }); clean(list); clean(db);
+});
+test('e-conomics kundenummer gemmes ikke på en slettet kunde, og et gammelt fejlet link kan ikke oprette "Slettet kunde" i e-conomic', async () => {
+  const { db, id, v } = setup(); bill(db, v); S.deleteCustomer(db, admin, id); assert.equal(db.customers.find((x) => x.id === id).economicNumber, undefined);
+  const l = db.invoiceLinks[0]; Object.assign(l, { status: 'fejl', invoiceNumber: undefined, attempts: 1 }); const no = () => assert.fail('må ikke kaldes'); await S.retryInvoice(db, admin, l.id, { findCustomer: no, createCustomer: no, createDraftInvoice: no }); assert.equal(l.status, 'fejl'); assert.match(l.error, /slettet/);
+});
+test('Slettet med en ældre version: første synk ændrer hverken løn, omsætning eller fakturalinks, heller ikke for ufaktureret arbejde', async () => {
+  for (const billed of [true, false]) { const { db, id, v } = setup(); if (billed) bill(db, v); Object.assign(db.customers.find((x) => x.id === id), { name: 'Slettet kunde', phone: '', email: '', notes: '', deleted: true });
+    const sums = () => clone([D.commission(db.visits, { from: '2026-01-01', to: '2027-12-31' }), db.visits.filter((x) => x.status === 'udfoert').map((x) => [x.id, D.visitTotal(x), x.durationMin, x.completion.at, x.completion.by, x.split]), db.invoiceLinks, D.invoiceQueue(db.visits, db.invoiceLinks).map((x) => x.id)]);
+    const before = sums(); const e = new SY.SyncEngine({ backend: new SY.MemoryBackend().as('admin'), state: { orgId: 'o' }, role: 'admin' }); await e.sync(db); assert.deepEqual(sums(), before); assert.equal(db.customers.find((x) => x.id === id).cvr, undefined); }
 });
