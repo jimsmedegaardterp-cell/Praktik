@@ -34,8 +34,8 @@ test('Flyttet besøg beholder opgave og ekstraopgaver, men ikke valgt resultat, 
 
 test('Delvis konflikt: de øvrige registreres, det afviste besøg oplyses, og dets kladde og registrering er urørt', () => {
   const db = seedDb(T); const [a, b, c] = db.visits.filter((x) => x.routeId === 'r1' && x.status === 'planlagt');
-  db.vdraft = { [a.id]: { extras: [X] }, [c.id]: { extras: [X] } };
   S.registerVisit(db, admin, a.id, { result: 'forgaeves', opId: 'anden-enhed' }); // nået først på en anden enhed
+  db.vdraft = { [a.id]: { extras: [X] }, [c.id]: { extras: [X] } };
   db.visits = db.visits.filter((v) => v.id !== b.id); // fjernet på en anden enhed
   const r = S.finishBulk(db, admin, [a, b, c]);
   assert.equal(r.done, 1); assert.deepEqual(r.failed.map((x) => x.visitId), [a.id, b.id]); assert.ok(r.failed.every((x) => x.reason));
