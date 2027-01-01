@@ -68,16 +68,57 @@ export function registerVisit(db, user, visitId, payload) {
 export function tryRegister(db, user, visitId, payload) { try { return registerVisit(db, user, visitId, payload); } catch (e) { return { changed: false, conflict: e.message }; } }
 
 /** Fortryd en registrering (kun admin). Ekstraopgaver og provision lægges tilbage i kladden, og "Husk næste gang" kommer tilbage. Er lønnen afregnet, giver det en modpost (payrollPending). */
-export function undoRegistration(db, user, visitId, { reason = '' } = {}) {
+export function undoRegistration(db, user, visitId, { reason = '', hold = null } = {}) {
   require_(user, 'visit.correct');
   const i = db.visits.findIndex((v) => v.id === visitId); if (i < 0) throw new Error('Besøg findes ikke');
   const v = db.visits[i]; const why = D.undoBlock(v, db.invoiceLinks); if (why) throw new Error(why);
-  const { visit, draft } = D.undoVisit(v, { by: user.id, at: now(), reason });
+  const { visit, draft } = D.undoVisit(v, { by: user.id, at: now(), reason, hold });
   const from = v.history.map((h) => h.action).lastIndexOf(v.status); const used = v.history.slice(from + 1).find((h) => h.action === 'husk')?.note; // noten, som netop denne registrering brugte
   const c = db.customers.find((x) => x.id === v.customerId); if (used && c && !String(c.rememberNext || '').includes(used)) c.rememberNext = [used, c.rememberNext].filter(Boolean).join(' · ');
   db.visits[i] = visit; db.vdraft ||= {}; if (Object.keys(draft).length) db.vdraft[visitId] = draft; else delete db.vdraft[visitId];
   audit(db, user.id, 'visit.undo', visitId, { from: v.status, total: D.visitTotal(v), completedBy: v.completion.by, completedAt: v.completion.at, reason });
   return visit;
+}
+
+/**
+ * Fortryd, når rigtig fakturering er slået til: besøget reserveres først i databasens fakturalås (samme lås, som serverfunktionen tager, før en
+ * kladde oprettes). Så kan ingen anden enhed fakturere det – heller ikke en, der ikke har hentet fortrydelsen endnu. Er besøget allerede
+ * reserveret af en faktura, afvises fortrydelsen. Reservationen består, til besøget er registreret igen og skal faktureres (se dropHold).
+ * send() skriver fortrydelsen til den fælles database → true, når den står der.
+ */
+export async function undoReserved(db, user, visitId, { reason = '', economic, send } = {}) {
+  require_(user, 'visit.correct');
+  return serial(db, async () => {
+    const find = () => db.visits.find((x) => x.id === visitId); const v = find(); const why = D.undoBlock(v, db.invoiceLinks); if (why) throw new Error(why);
+    const at = v.completion.at; const a = await lockAgreement(economic); let hold, res;
+    for (let n = 1; n < 20; n++) { hold = HOLD + visitId + '|' + at + (n > 1 ? '#' + n : ''); res = await economic.lock.call('invoice_reserve', { a, r: hold, visits: [visitId] });
+      if (res.state === 'conflict' && res.refs.every((r) => (v.history || []).some((h) => h.hold === r))) { // reserveret af en tidligere fortrydelse
+        for (const r of res.refs) if (await dropHold(db, economic, r, v) !== 'ok') throw new Error(HOLDING); n--; continue; }
+      if (res.state !== 'released') break; } // et tidligere forsøg blev opgivet og er spærret → næste nummer
+    if (res.state === 'conflict') throw new Error('Besøget er på en faktura, eller en faktura er ved at blive oprettet på en anden enhed. Synkronisér, og se under Fakturering.');
+    if (res.state !== 'ok') throw new Error('Et tidligere forsøg er ikke afsluttet – prøv igen om 10 minutter');
+    const done = () => economic.lock.call('invoice_done', { a, r: hold, l: res.lease });
+    try { if (find()?.completion?.at !== at) throw new Error('Besøget er ændret imens. Luk, og se det igen.'); undoRegistration(db, user, visitId, { reason, hold }); }
+    catch (e) { await done().catch(() => null); await dropHold(db, economic, hold, v, true).catch(() => null); throw e; }
+    // låsen slippes først, når fortrydelsen kan ses på serveren; indtil da (højst 10 min.) kan ingen anden enhed tro, at forsøget blev opgivet
+    if (await send()) await done().catch(() => null);
+    return find();
+  });
+}
+const HOLD = 'FORTRYD-', HOLDING = 'Registreringen er ved at blive fortrudt på en anden enhed – prøv igen om 10 minutter';
+const lockAgreement = async (economic) => { const n = (await economic.ping()).agreementNumber; if (!n) throw new Error('e-conomic oplyste ikke aftalenummeret'); return String(n); };
+/**
+ * Frigiv en fortrydelses reservation, så besøget kan faktureres (eller fortrydes) igen. Kun når besøget er registreret på ny efter netop den
+ * fortrydelse, eller når serveren viser, at fortrydelsen aldrig blev til noget. → 'ok' | 'busy' | 'undone' (fortrudt på en anden enhed; besøget er hentet)
+ */
+async function dropHold(db, economic, ref, visit, sure = false) {
+  const has = (x) => (x?.history || []).some((h) => h.hold === ref); const a = await lockAgreement(economic); const { call } = economic.lock;
+  const b = await call('invoice_release_begin', { a, r: ref }); if (b.state === 'released') return 'ok'; if (b.state !== 'ok') return 'busy';
+  const end = (why) => call('invoice_release_end', { a, r: ref, l: b.lease, why });
+  try { if (!sure && !has(visit)) { const row = await economic.lock.visit(visit.id);
+    if (has(row)) { await end(null); const i = db.visits.findIndex((x) => x.id === visit.id); if (i >= 0) db.visits[i] = row; return 'undone'; } } }
+  catch (e) { await end(null).catch(() => null); throw e; }
+  return (await end('erstattet')) ? 'ok' : 'busy';
 }
 
 /**
@@ -186,7 +227,9 @@ async function approveInvoicesNow(db, user, visitIds, economic, { perCustomer } 
     else Object.assign(link, { status: 'afventer', pendingAt: now() });
     await pushDraft(db, user, link, economic);
     // referencen var allerede afløst på serveren (fx afbrudt gem) → samme besøg får straks et nyt link
-    if (link.status === 'erstattet') { const id = newLinkId(db, key); link = { id, idempotencyKey: key, customerId: g[0].customerId, visitIds: g.map((v) => v.id), status: 'afventer', pendingAt: now(), createdAt: now(), attempts: 0 }; db.invoiceLinks.push(link); await pushDraft(db, user, link, economic); }
+    if (link.status === 'erstattet') { const before = g.length; g = g.filter((v) => D.isBillable(db.visits.find((y) => y.id === v.id) || v)); if (!g.length) { results.push(link); continue; }
+      if (g.length < before) key = D.idempotencyKey(g.map((v) => v.id)); // et besøg var fortrudt på en anden enhed
+      const id = newLinkId(db, key); link = { id, idempotencyKey: key, customerId: g[0].customerId, visitIds: g.map((v) => v.id), status: 'afventer', pendingAt: now(), createdAt: now(), attempts: 0 }; db.invoiceLinks.push(link); await pushDraft(db, user, link, economic); }
     results.push(link);
   }
   return results;
@@ -321,7 +364,11 @@ async function pushDraft(db, user, link, economic) {
       reference: 'SV-' + link.id, recipient: { name: billName || c.name, ...addr }, date: dates[dates.length - 1] || now().slice(0, 10), customer: c });
     let res = await create(); if (!res) throw new Error('Intet svar fra serverfunktionen');
     if (res.state === 'conflict') { // besøgene er reserveret af en anden faktura: er det et fejlet/afløst link herfra, frigives det (serveren kontrollerer) – ellers ventes på synk
-      const mine = res.refs.map((ref) => db.invoiceLinks.find((l) => 'SV-' + l.id === ref)); let free = true;
+      let free = true;
+      for (const ref of res.refs.filter((r) => r.startsWith(HOLD))) { // reserveret af en fortrydelse
+        const v = db.visits.find((x) => link.visitIds.includes(x.id) && ref.startsWith(HOLD + x.id + '|')); const s = v && economic.lock ? await dropHold(db, economic, ref, v) : 'busy';
+        if (s === 'undone') { await replaceLink(db, user, link, economic); return link; } if (s !== 'ok') throw new Error(HOLDING); }
+      const mine = res.refs.filter((r) => !r.startsWith(HOLD)).map((ref) => db.invoiceLinks.find((l) => 'SV-' + l.id === ref));
       for (const l of mine) free = free && !!l && (l.status === 'fejl' || l.status === 'erstattet') && await replaceLink(db, user, l, economic);
       if (free) res = await create();
     }

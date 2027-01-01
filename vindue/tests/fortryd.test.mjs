@@ -87,3 +87,43 @@ test('Faktureret på en anden enhed samtidig: vises til admin, og ny registrerin
   assert.deepEqual(D.undoneInvoiced(db.visits, db.invoiceLinks).map((x) => x.id), [v.id]); reg(db, v);
   assert.equal(now().status, 'udfoert'); assert.deepEqual(D.undoneInvoiced(db.visits, db.invoiceLinks), []); assert.ok(!S.billableQueue(db).some((x) => x.id === v.id));
 });
+
+/* ---- Reservation på serveren: kapløb mellem fortrydelse og fakturering (rigtig serverfunktion, efterlignet lås, to enheder) ---- */
+const two = () => {
+  const s = eco(); const rows = {}; const mk = (rest = s.rest) => { const api = Object.assign(Object.create(Object.getPrototypeOf(s.api)), s.api); api.lock = { call: async (fn, a) => { await new Promise((r) => setImmediate(r)); return rest.lock[fn](a); }, visit: async (id) => clone(rows[id] || null) }; return api; };
+  done(s.db, s.v); const b = clone(s.db); const put = (db) => { for (const v of db.visits) if (v.id === s.v.id) rows[v.id] = clone(v); }; put(s.db);
+  return { ...s, a: s.db, b, A: mk(), B: mk(), rows, put, get: (d) => d.visits.find((x) => x.id === s.v.id), undo: (db, api, send = async () => { put(db); return true; }) => S.undoReserved(db, admin, s.v.id, { economic: api, send }), bill: (db, api) => S.approveInvoices(db, admin, [s.v.id], api), docs: () => Object.keys(s.rest.st.drafts).length };
+};
+
+test('Kapløb: en enhed, der ikke har hentet fortrydelsen, kan ikke fakturere besøget; efter ny registrering faktureres det én gang', async () => {
+  const t = two(); await t.undo(t.a, t.A); await t.bill(t.b, t.B); assert.equal(t.docs(), 0, 'ingen kladde'); assert.equal(t.get(t.b).status, 'planlagt', 'fortrydelsen er hentet'); assert.equal(D.invoiceQueue(t.b.visits, t.b.invoiceLinks).some((x) => x.id === t.v.id), false); assert.ok(!t.b.invoiceLinks.some(D.linkHoldsVisits));
+  done(t.b, t.v, { opId: 'igen' }); t.put(t.b); const [l] = await t.bill(t.b, t.B); assert.equal(l.status, 'kladde'); assert.equal(t.docs(), 1);
+});
+
+test('Kapløb omvendt: er besøget ved at blive faktureret på en anden enhed, afvises fortrydelsen, og intet ændres', async () => {
+  const t = two(); await t.bill(t.b, t.B); const before = JSON.stringify(t.a); await assert.rejects(() => t.undo(t.a, t.A), /på en faktura/); assert.equal(JSON.stringify(t.a), before); assert.equal(t.docs(), 1);
+});
+
+test('Samtidigt i alle rækkefølger: aldrig både fortrudt og faktureret', async () => {
+  for (let lag = 0; lag < 14; lag++) for (const first of ['undo', 'bill']) { const t = two(); const wait = async () => { for (let i = 0; i < lag; i++) await new Promise((r) => setImmediate(r)); };
+    const U = (async () => { if (first === 'bill') await wait(); await t.undo(t.a, t.A).catch(() => null); })(), F = (async () => { if (first === 'undo') await wait(); await t.bill(t.b, t.B); })(); await Promise.all([U, F]);
+    assert.equal((t.get(t.a).status === 'planlagt') + t.docs(), 1, `${first} ${lag}`); }
+});
+
+test('Afbrudt fortrydelse spærrer ikke besøget for altid, og en igangværende kan ikke overhales', async () => {
+  const t = two(); const real = t.A.lock.call; t.A.lock.call = async (fn, a) => { const r = await real(fn, a); if (fn === 'invoice_reserve') throw new Error('net'); return r; }; await assert.rejects(() => t.undo(t.a, t.A), /net/); assert.equal(t.get(t.a).status, 'udfoert');
+  const [l] = await t.bill(t.b, t.B); assert.equal(l.status, 'fejl'); assert.match(l.error, /ved at blive fortrudt/); assert.equal(t.docs(), 0);
+  t.rest.st.now += 601e3; assert.equal((await S.retryInvoice(t.b, admin, l.id, t.B)).status, 'kladde'); assert.equal(t.docs(), 1);
+  const o = two(), L = o.rest.lock, r = `FORTRYD-${o.v.id}|${o.get(o.a).completion.at}`; L.invoice_reserve({ a: '1', r, visits: [o.v.id] }); o.rest.st.now += 601e3; L.invoice_release_end({ a: '1', r, l: L.invoice_release_begin({ a: '1', r }).lease, why: 'erstattet' }); await o.undo(o.a, o.A); assert.equal(o.get(o.a).status, 'planlagt', 'nyt nummer efter et opgivet forsøg');
+  const u = two(); await u.undo(u.a, u.A, async () => false); await u.bill(u.b, u.B); assert.equal(u.docs(), 0, 'ikke nået serveren endnu → stadig spærret');
+});
+
+test('Fortryd, registrér og fortryd igen', async () => {
+  const t = two(); await t.undo(t.a, t.A); done(t.a, t.v, { opId: 'to', at: '2026-11-03T10:00:00.000Z' }); t.put(t.a); await t.undo(t.a, t.A); assert.equal(t.get(t.a).status, 'planlagt'); assert.equal(t.get(t.a).history.filter((h) => h.hold).length, 2);
+  done(t.a, t.v, { opId: 'tre', at: '2026-11-04T10:00:00.000Z' }); t.put(t.a); assert.equal((await t.bill(t.a, t.A))[0].status, 'kladde'); assert.equal(t.docs(), 1);
+});
+
+test('Samlefaktura: kun det fortrudte besøg tages ud, resten faktureres', async () => {
+  const t = two(); const w = t.b.visits.find((x) => x.status === 'planlagt' && x.customerId === t.v.customerId && x.id !== t.v.id); done(t.b, w); await t.undo(t.a, t.A); t.b.settings.perCustomerInvoice = true;
+  await S.approveInvoices(t.b, admin, [t.v.id, w.id], t.B, { perCustomer: true }); const live = t.b.invoiceLinks.filter(D.linkHoldsVisits); assert.deepEqual(live.map((l) => [l.status, l.visitIds, l.idempotencyKey]), [['kladde', [w.id], D.idempotencyKey([w.id])]]); assert.equal(t.docs(), 1);
+});

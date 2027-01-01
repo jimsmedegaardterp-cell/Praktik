@@ -34,7 +34,7 @@ const ecoReal = () => !!(db.settings.economic?.enabled && cloud?.economic && mem
 /** Forfaldne fakturaer – ikke dem, hvor kunden har betalt kontant, og Jim blot mangler at registrere det. */
 const overdueLinks = () => { const t = todayIso(); const cash = new Set(S.cashToRegister(db).map((l) => l.id)); return liveLinks().filter((l) => l.status === 'bogført' && l.payment !== 'betalt' && l.dueDate && l.dueDate < t && !cash.has(l.id)); };
 const onlyDrafts = () => S.draftsOnly(db, ecoApi());
-const ecoApi = () => (ecoReal() ? new EconomicApi((op, p) => cloud.economic(op, p), db.settings.economic) : eco);
+const ecoApi = () => (ecoReal() ? new EconomicApi((op, p) => cloud.economic(op, p), db.settings.economic, cloud.invoiceLock ? { call: (fn, a) => cloud.invoiceLock(member.orgId, fn, a), visit: (id) => cloud.visitRow(member.orgId, id) } : null) : eco);
 function setDb(nd) { db = nd; db.customerNotes ||= []; db.mock ||= { economic: {}, sms: {} }; eco = new MockEconomic(db.mock.economic); sms = new MockSms(db.mock.sms); }
 /* ---------- Fælles database (login + synkronisering) ---------- */
 let cloud = null;      // forbindelse (SupabaseCloud / MemoryCloud) – null = kun lokalt
@@ -1220,9 +1220,13 @@ function undoDialog(id) {
   openDlg(`<h2>↩ Fortryd "${esc(doneLabel(v))}" – ${esc(c.name)}</h2><p>${fmt(v.plannedDate)} · ${esc(v.service)} · ${kr(D.visitTotal(v))}</p>
     <p class="small">Besøget bliver planlagt igen og kan registreres på ny.${(v.extras || []).length ? ' Ekstraopgaverne beholdes på besøget.' : ''}${v.payroll ? ' Lønnen er afregnet, så beløbet trækkes fra ved næste afregning.' : ''}${v.completion.cashPaid ? ' <b>Den registrerede kontantbetaling slettes.</b>' : ''}</p>
     <label><span>Hvorfor? (valgfrit)</span><input name="reason" placeholder="Fx forkert tryk"></label>`, async (f) => {
-    if (!(await freshSync()) && !(neverSent && syncInfo.at)) return 'Kræver net: appen skal først tjekke, om besøget er faktureret på en anden enhed.';
+    const fresh = await freshSync(); if (!fresh && !(neverSent && syncInfo.at)) return 'Kræver net: appen skal først tjekke, om besøget er faktureret på en anden enhed.';
     const now = db.visits.find((x) => x.id === id); if (now?.completion?.at !== at) return 'Besøget er ændret på en anden enhed imens. Luk, og se det igen.';
-    S.undoRegistration(db, ui.user, id, { reason: f.reason.trim() || 'Forkert tryk' }); save(); doSync(); toast(`${c.name}: registreringen er fortrudt`);
+    const reason = f.reason.trim() || 'Forkert tryk', api = fresh && ecoReal() ? ecoApi() : null;
+    // rigtig fakturering: reservér besøget på serveren, så ingen anden enhed kan fakturere det. Uden net: registreringen er aldrig sendt, så ingen anden kender den
+    if (api?.lock) await S.undoReserved(db, ui.user, id, { reason, economic: api, send: async () => { await save(); return freshSync(); } });
+    else { S.undoRegistration(db, ui.user, id, { reason }); save(); doSync(); }
+    toast(`${c.name}: registreringen er fortrudt`);
   }); document.querySelector('#dlgBody button[value=ok]').textContent = 'Fortryd registrering';
 }
 /** Udfør beslutninger for besøg: [{ v, d }] → { done, moved, conflicts } */

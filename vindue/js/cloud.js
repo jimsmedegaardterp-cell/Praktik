@@ -56,6 +56,9 @@ export class SupabaseCloud {
     if (!data?.ok) throw new Error(data?.error || 'Ukendt fejl fra e-conomic-funktionen');
     return data.data;
   }
+  /** Databasens lås mod dobbeltfakturering (invoice_reserve/done/release_*, se schema.sql) – samme funktioner, som serverfunktionen bruger. */
+  async invoiceLock(orgId, fn, args) { const { data, error } = await this.c.rpc(fn, { o: orgId, ...args }); err(error); return data; }
+  async visitRow(orgId, id) { const { data, error } = await this.c.from('records').select('data, deleted').eq('org_id', orgId).eq('kind', 'visit').eq('id', id).maybeSingle(); err(error); return data && !data.deleted ? data.data : null; }
   async members(orgId) { const { data, error } = await this.c.from('members').select('user_id, role, employee_id, email, created_at').eq('org_id', orgId).order('created_at'); err(error); return data; }
   async invites(orgId) { const { data, error } = await this.c.from('invites').select('code, role, employee_id, note, expires_at, used_at').eq('org_id', orgId).is('used_at', null).order('created_at', { ascending: false }); err(error); return data; }
   async updateMember(orgId, userId, patch) { const { error } = await this.c.from('members').update(patch).eq('org_id', orgId).eq('user_id', userId); err(error); }

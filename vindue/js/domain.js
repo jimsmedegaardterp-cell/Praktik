@@ -172,11 +172,11 @@ export function undoBlock(visit, invoiceLinks = []) {
   return l.status === 'fejl' ? 'En faktura for besøget fejlede, og den kan findes i e-conomic. Få den afklaret under Fakturering først.' : l.status === 'afventer' ? 'En faktura for besøget er ved at blive oprettet.' : 'Besøget er på en faktura. Ret det i e-conomic (kreditnota eller slet kladden).';
 }
 /** Fortryd en registrering: besøget bliver planlagt igen. Historikken gemmer præcis hvilken registrering, så synk kan skelne den fra en ny. → { visit, draft } */
-export function undoVisit(visit, { by, at, reason = '' }) {
+export function undoVisit(visit, { by, at, reason = '', hold = null }) {
   const { completion: c, split, extras, ...rest } = visit;
   const draft = { ...(extras?.length ? { extras } : {}), ...(split?.length ? { split } : {}) };
   return { draft, visit: { ...rest, status: 'planlagt', price: c.originalPrice ?? visit.price, completion: null,
-    history: [...visit.history, { at, by, action: 'fortrudt', undone: visit.status, op: c.opId ?? null, opAt: c.at, price: visitTotal(visit), note: reason }] } };
+    history: [...visit.history, { at, by, action: 'fortrudt', undone: visit.status, op: c.opId ?? null, opAt: c.at, price: visitTotal(visit), note: reason, ...(hold ? { hold } : {}) }] } };
 }
 /** Er netop registreringen på b fortrudt på a? (en ny registrering har et nyt tidspunkt og er ikke ramt) */
 export const undoes = (a, b) => !!a && !!b?.completion && (a.history || []).some((h) => h.action === 'fortrudt' && h.opAt === b.completion.at && h.op === (b.completion.opId ?? null));
