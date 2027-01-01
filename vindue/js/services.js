@@ -64,6 +64,9 @@ export function registerVisit(db, user, visitId, payload) {
   return r;
 }
 
+/** Som registerVisit, men en fejl (fx besøget er fjernet på en anden enhed) bliver til en konflikt, så resten af en samlet handling fortsætter. */
+export function tryRegister(db, user, visitId, payload) { try { return registerVisit(db, user, visitId, payload); } catch (e) { return { changed: false, conflict: e.message }; } }
+
 /**
  * Færdigmelding af en hel rute (som i SkvizBiz). entries: [{ visitId, result, cashAmount, service, note, split }]
  * result 'aaben' = ikke udført endnu (røres ikke). opId er fast pr. besøg → gentagelse giver ingen dobbeltregistrering.
@@ -72,7 +75,7 @@ export function finishRoute(db, user, entries) {
   const out = { done: 0, skipped: 0, conflicts: [], failed: [] };
   for (const e of entries) {
     if (!e.result || e.result === 'aaben') { out.skipped++; continue; }
-    const r = registerVisit(db, user, e.visitId, { result: e.result, opId: 'fm:' + e.visitId, cashAmount: Number(e.cashAmount) || 0, payMethod: e.payMethod, service: e.service, note: e.note, split: e.split, extras: e.extras });
+    const r = tryRegister(db, user, e.visitId, { result: e.result, opId: 'fm:' + e.visitId, cashAmount: Number(e.cashAmount) || 0, payMethod: e.payMethod, service: e.service, note: e.note, split: e.split, extras: e.extras });
     if (r.conflict) { out.conflicts.push(r.conflict); out.failed.push({ visitId: e.visitId, reason: r.conflict }); } else if (r.changed) out.done++;
   }
   audit(db, user.id, 'route.finish', '-', out);
@@ -90,9 +93,19 @@ export function finishBulk(db, user, visits, { note = '', splitOf = () => undefi
   const out = { done: 0, conflicts: [], failed: [] }; const drafts = (db.vdraft ||= {});
   for (const v of visits) {
     const d = drafts[v.id] || {};
-    let r; try { r = registerVisit(db, user, v.id, { result: 'udfoert', opId: 'bulk:' + v.id + ':' + v.plannedDate, note, ...keepDraft(d), split: d.split ?? splitOf(v) }); }
-    catch (e) { r = { conflict: e.message }; } // fx fjernet på en anden enhed – de øvrige registreres stadig
+    const r = tryRegister(db, user, v.id, { result: 'udfoert', opId: 'bulk:' + v.id + ':' + v.plannedDate, note, ...keepDraft(d), split: d.split ?? splitOf(v) });
     if (r.conflict) { out.conflicts.push(r.conflict); out.failed.push({ visitId: v.id, reason: r.conflict }); } else { if (r.changed) out.done++; delete drafts[v.id]; }
+  }
+  return out;
+}
+
+/** Flyt (mode keep/shift) eller aflys (mode skip) flere besøg. Kan ét ikke (fx ændret på en anden enhed), fortsætter resten. → { done, failed } */
+export function moveBulk(db, user, visits, { mode, date, note = '' }) {
+  const out = { done: 0, failed: [] };
+  for (const v of visits) {
+    let why; if (mode === 'skip') why = tryRegister(db, user, v.id, { result: 'aflyst', opId: 'bulk:' + v.id + ':' + v.plannedDate, note }).conflict;
+    else try { moveVisit(db, user, v.id, date, mode); } catch (e) { why = e.message; }
+    if (why) out.failed.push({ visitId: v.id, reason: why }); else out.done++;
   }
   return out;
 }
@@ -111,6 +124,7 @@ export function updateAgreement(db, a, vals, todayIso) {
 
 export function moveVisit(db, user, visitId, newDate, mode) {
   require_(user, 'visit.move');
+  if (!db.visits.some((x) => x.id === visitId)) throw new Error('Besøg findes ikke');
   const v = db.visits.find((x) => x.id === visitId);
   const ai = db.agreements.findIndex((a) => a.id === v.agreementId);
   const r = D.moveVisit(db.visits, db.agreements[ai], visitId, newDate, mode, { by: user.id, at: now() }, db.closedDays);

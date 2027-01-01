@@ -44,3 +44,20 @@ test('Delvis konflikt: de øvrige registreres, det afviste besøg oplyses, og de
   assert.equal(get(c.id).status, 'udfoert'); assert.deepEqual(get(c.id).extras, [X]);
   const fr = S.finishRoute(db, admin, [{ visitId: a.id, result: 'udfoert', extras: [X] }]); assert.deepEqual(fr.failed.map((x) => x.visitId), [a.id]);
 });
+
+test('Færdigmelding af rute: et besøg, der er fjernet på en anden enhed, stopper ikke de øvrige', () => {
+  const db = seedDb(T); const [a, b, c] = db.visits.filter((x) => x.routeId === 'r1' && x.status === 'planlagt'); db.visits = db.visits.filter((v) => v.id !== b.id);
+  const r = S.finishRoute(db, admin, [a, b, c].map((v) => ({ visitId: v.id, result: 'udfoert' })));
+  assert.equal(r.done, 2); assert.deepEqual(r.failed, [{ visitId: b.id, reason: 'Besøg findes ikke' }]); assert.equal(r.conflicts.length, 1);
+  for (const v of [a, c]) assert.equal(db.visits.find((x) => x.id === v.id).status, 'udfoert');
+});
+
+test('Flyt og aflys samlet: fjernede og afsluttede besøg oplyses, resten gennemføres', () => {
+  for (const mode of ['keep', 'skip']) {
+    const db = seedDb(T); const [a, b, c] = db.visits.filter((x) => x.routeId === 'r1' && x.status === 'planlagt');
+    S.registerVisit(db, admin, a.id, { result: 'udfoert', opId: 'anden-enhed' }); db.visits = db.visits.filter((v) => v.id !== b.id);
+    const r = S.moveBulk(db, admin, [a, b, c], { mode, date: '2027-02-17', note: 'sne' });
+    assert.equal(r.done, 1, mode); assert.deepEqual(r.failed.map((x) => x.visitId), [a.id, b.id]); assert.equal(r.failed[1].reason, 'Besøg findes ikke'); assert.equal(db.visits.find((x) => x.id === a.id).status, 'udfoert');
+    const n = db.visits.find((x) => x.id === c.id); assert.equal(mode === 'keep' ? n.plannedDate : n.status, mode === 'keep' ? '2027-02-17' : 'aflyst');
+  }
+});

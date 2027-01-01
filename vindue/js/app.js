@@ -671,14 +671,11 @@ function bulkDialog(vs, title, presetDate) {
   (f) => {
     const sn = S.dateSnap(db);
     if (f.mode === 'udfoert') { const r = S.finishBulk(db, ui.user, vs, { note: f.note, splitOf: defaultSplit }); toast(`${r.done} af ${vs.length} besøg er meldt udført`); showFailed(r.failed, vs); }
-    else for (const v of vs) {
-      if (f.mode === 'skip') S.registerVisit(db, ui.user, v.id, { result: 'aflyst', opId: 'bulk:' + v.id + ':' + v.plannedDate, note: f.note });
-      else S.moveVisit(db, ui.user, v.id, f.date, f.mode);
-    }
+    else { const r = S.moveBulk(db, ui.user, vs, f); showFailed(r.failed, vs); const no = new Set(r.failed.map((x) => x.visitId)); vs = vs.filter((v) => !no.has(v.id)); } // kun de gennemførte får SMS
     S.audit(db, ui.user.id, 'visits.bulk', '-', { mode: f.mode, n: vs.length });
     ui.sel = new Set();
     if (f.mode === 'keep' || f.mode === 'shift') { const n = overCapNote(S.changedDates(db, sn)); if (n) toast(`${vs.length} besøg flyttet til ${fmt(f.date)}` + n); }
-    if (f.sms && f.mode !== 'udfoert') setTimeout(() => smsListDialog(vs, f.mode === 'skip' ? null : f.date), 50);
+    if (f.sms && vs.length && f.mode !== 'udfoert') setTimeout(() => smsListDialog(vs, f.mode === 'skip' ? null : f.date), 50);
   });
 }
 /** Liste med ét tryk pr. kunde → åbner telefonens SMS-app. Logges på kundekortet. */
@@ -1206,21 +1203,21 @@ const extrasHtml = (v, d, done) => { const xs = done ? (v.extras || []) : (d.ext
 /** Besøg, der ikke blev registreret (fx fordi en anden enhed nåede det først): vis hvilke og hvorfor – og den ekstraopgave, der ikke kom med. Kladden bevares. */
 function showFailed(failed, vs) {
   if (!failed.length) return;
-  alert(`${failed.length} besøg blev IKKE registreret:\n\n${failed.map((x) => { const v = vs.find((y) => y.id === x.visitId); const ex = S.keepDraft(vdraft()[x.visitId])?.extras || [];
+  alert(`${failed.length} besøg blev IKKE ændret:\n\n${failed.map((x) => { const v = vs.find((y) => y.id === x.visitId); const ex = S.keepDraft(vdraft()[x.visitId])?.extras || [];
     return `• ${cust(v?.customerId)?.name || 'Ukendt kunde'} ${v ? fmt(v.plannedDate) : ''}: ${x.reason}${ex.length ? `\n   Ekstraopgave, der ikke er registreret: ${ex.map((e) => `${e.text} (${kr(Number(e.price) || 0)})`).join(', ')}` : ''}`; }).join('\n')}`);
 }
 /** Udfør beslutninger for besøg: [{ v, d }] → { done, moved, conflicts } */
 function applyDecisions(pairs) {
-  const ent = []; let moved = 0; const keep = new Map(); // flyttede besøg beholder ekstraopgaver og ændret opgave
+  const ent = []; let moved = 0; const bad = []; const keep = new Map(); // flyttede besøg beholder ekstraopgaver og ændret opgave
   for (const { v, d } of pairs) {
     const split = d.split ?? defaultSplit(v); const extras = (d.extras || []).filter((x) => x.text);
     if (d.result === 'udfoert') ent.push({ visitId: v.id, result: 'udfoert', service: d.service, split, extras });
     else if (d.result === 'kontant') ent.push({ visitId: v.id, result: 'udfoert', service: d.service, split, extras, cashAmount: d.cashAmount ?? Math.round(D.visitTotal({ ...v, extras }) * 125) / 100, payMethod: 'kontant' });
     else if ((d.skip || 'skip') === 'skip') ent.push({ visitId: v.id, result: 'aflyst', note: 'Sprunget over' });
     else if (d.skip === 'forgaeves') ent.push({ visitId: v.id, result: 'forgaeves', note: 'Forgæves besøg' });
-    else { S.moveVisit(db, ui.user, v.id, d.skip === 'reinsert' ? D.nextWorkday(D.addDays(v.plannedDate, 1), db.closedDays) : d.moveDate, d.skip === 'shift' ? 'shift' : 'keep'); moved++; keep.set(v.id, S.keepDraft(d)); }
+    else { const m = S.moveBulk(db, ui.user, [v], { date: d.skip === 'reinsert' ? D.nextWorkday(D.addDays(v.plannedDate, 1), db.closedDays) : d.moveDate, mode: d.skip === 'shift' ? 'shift' : 'keep' }); if (m.failed.length) bad.push(...m.failed); else { moved++; keep.set(v.id, S.keepDraft(d)); } }
   }
-  const r = S.finishRoute(db, ui.user, ent); const failed = new Set(r.failed.map((x) => x.visitId)); showFailed(r.failed, pairs.map((p) => p.v));
+  const r = S.finishRoute(db, ui.user, ent); r.failed.push(...bad); r.conflicts.push(...bad.map((x) => x.reason)); const failed = new Set(r.failed.map((x) => x.visitId)); showFailed(r.failed, pairs.map((p) => p.v));
   for (const { v } of pairs) { if (failed.has(v.id)) continue; const k = keep.get(v.id); if (k) vdraft()[v.id] = k; else delete vdraft()[v.id]; if (isAdmin()) { const nv = db.visits.find((x) => x.id === v.id); if (nv?.flag) delete nv.flag; } }
   return { ...r, moved };
 }
