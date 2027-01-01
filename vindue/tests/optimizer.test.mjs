@@ -466,3 +466,20 @@ test('fri optimering: korte dage samles, selv om det koster lidt mere kørsel, o
   const P = O.problemFor(db, { ...fopts, margin: undefined }); assert.deepEqual([P.opts.maxDay, P.opts.minDay, P.opts.underW], [540, 360, 0.5]); assert.equal(O.problemFor(db, { ...fopts, minDay: 240 }).opts.minDay, 240, 'feltet i appen gælder');
   assert.equal(O.dayPenalty(300, P.opts) - O.dayPenalty(360, P.opts), 30); assert.equal(O.dayPenalty(0, P.opts), 0, 'en fridag koster intet'); assert.equal(O.dayPenalty(540, P.opts), O.dayPenalty(400, P.opts));
 });
+<<<<<<< HEAD
+=======
+
+test('fri optimering: fridagen lægges helst på fredag, også når 8-ugers kunder skal med (Jims ønske 1/1-2027)', () => {
+  // fire fulde dage tirsdag–fredag og en tom mandag; 8-ugers kunderne skiftes, så dagen kun bliver fri, hvis begge omgange flyttes
+  const spec = []; for (let d = 0; d < 4; d++) { const day = D.addDays('2027-03-02', d); for (let i = 0; i < 4; i++) spec.push({ id: `${d}${i}`, anchor: i === 3 ? D.addDays(day, 28) : day, iv: i < 2 ? 4 : 8, dur: 160, lat: 57.47 + d * 0.03, lng: 10.2 + i * 0.001 }); }
+  const db = freeDb(spec); const used = (extra) => { const r = O.optimizeAll(db, { ...fopts, saMs: 900, timeMs: 300, ...extra }); const ds = Object.keys(r.after.perDate).filter((d) => d < '2027-03-25'); assert.ok(Object.values(r.after.perDate).every((x) => x.work + x.drive <= 540)); return ds.filter((d) => D.weekday(d) === 4).length; };
+  assert.equal(used({}), 0, 'ingen fredage før påske'); assert.ok(used({ friFix: 0, friW: 0 }) > 0, 'kontrast: uden ønsket bliver fredagen, hvor den er');
+});
+test('fri optimering: fredag er kalenderens fredag, og ønsket stopper ved første lukkedag, hvor ugedagene rykker', () => {
+  D.setHolidayShift('2027-02-01'); const db = freeDb([{ id: 1, anchor: '2027-03-01' }]); assert.deepEqual(O.problemFor(db, fopts).fri, ['2027-03-05', '2027-03-12', '2027-03-19']); db.closedDays = ['2027-03-10']; assert.deepEqual(O.problemFor(db, fopts).fri, ['2027-03-05']);
+  D.setHolidayShift(null); assert.deepEqual(O.buildProblem(db, { ...opts, mode: undefined }).fri, [], 'kun rutefri');
+});
+test('bedste af flere beregninger: laveste samlede pris, hvor også flytningerne tæller', () => {
+  const r = (objective, n) => ({ after: { objective }, moves: Array(n), P: { opts: { moveCost: 2 } } }); assert.ok(O.score(r(100, 10)) < O.score(r(100, 11))); assert.ok(O.score(r(90, 10)) < O.score(r(100, 0) ) + 11);
+});
+>>>>>>> lokal/fredag
