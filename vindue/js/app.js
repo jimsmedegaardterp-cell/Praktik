@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-02 #166';
+export const VERSION = '2027-01-02 #167';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -257,7 +257,7 @@ function kundekort(c) {
   const msgs = db.smsMessages.filter((m) => m.customerId === c.id).sort((a, b) => a.at.localeCompare(b.at));
   msgs.forEach((m) => (m.read = true));
   const invs = liveLinks().filter((l) => l.customerId === c.id);
-  $view.innerHTML = `<div class="row" style="margin-bottom:10px"><button data-act="back">← Kunder</button><span class="sp"></span>${isAdmin() ? `<button class="pri" data-act="newTask" data-id="${c.id}">+ Ny opgave</button>` : ''}<button data-act="editCustomer" data-id="${c.id}">Rediger</button><button data-act="exportCustomer" data-id="${c.id}">Hent data (GDPR)</button><button class="bad" data-act="deleteCustomer" data-id="${c.id}">Slet</button></div>
+  $view.innerHTML = `<div class="row" style="margin-bottom:10px"><button data-act="back">← Kunder</button><span class="sp"></span>${isAdmin() ? `<button class="pri" data-act="newTask" data-id="${c.id}">+ Ny opgave</button>` : ''}${c.email ? `<a class="btn" href="mailto:${esc(encodeURIComponent(c.email.trim()).replace(/%40/g, '@'))}">✉️ E-mail</a>` : ''}${isAdmin() ? `<button data-act="invNote" data-id="${c.id}">🧾 Besked på faktura</button>` : ''}<button data-act="editCustomer" data-id="${c.id}">Rediger</button><button data-act="exportCustomer" data-id="${c.id}">Hent data (GDPR)</button><button class="bad" data-act="deleteCustomer" data-id="${c.id}">Slet</button></div>
   <div class="grid">
     <div class="card"><h2>${esc(c.name)} ${c.customerNo || c.skvizbizId ? `<span class="small mute">#${esc(c.customerNo || c.skvizbizId)}</span>` : ''}</h2>
       <div>📞 <a href="tel:${esc(D.normalizePhone(c.phone) || '')}">${esc(c.phone)}</a></div>
@@ -268,6 +268,8 @@ function kundekort(c) {
       ${S.billingText(c.billing) && !c.billTo ? `<div class="small" style="margin-top:4px">🧾 Faktura sendes til: ${c.billing.name ? esc(c.billing.name) + ', ' : ''}${esc(S.billingText(c.billing))}</div>` : ''}
       ${c.billTo && cust(c.billTo) ? `<div class="small" style="margin-top:4px">💳 Faktureres via: <a href="#" data-cust="${c.billTo}">${esc(cust(c.billTo).name)}</a></div>` : ''}
       ${(() => { const kids = db.customers.filter((x) => x.billTo === c.id && !x.deleted); return kids.length ? `<div class="small" style="margin-top:4px">💳 Betaler for ${kids.length}: ${kids.slice(0, 12).map((k) => `<a href="#" data-cust="${k.id}">${esc(k.name)}</a>`).join(', ')}${kids.length > 12 ? ' …' : ''}</div>` : ''; })()}
+      ${c.invoiceNote?.text ? `<div class="small" style="margin-top:4px">🧾 Besked på ${c.invoiceNote.every ? 'alle fakturaer' : 'næste faktura'}: <i>${esc(c.invoiceNote.text)}</i></div>` : ''}
+      ${isAdmin() ? (() => { const b = S.balanceOf(db, c.id, t); return b.n ? `<div style="margin-top:4px">💰 Skylder <b>${kr(b.open)}</b>${b.overdue ? ` · <b style="color:var(--bad)">forfaldent ${kr(b.overdue)}</b>` : ''} <span class="small mute">(${b.n} faktura${b.n > 1 ? 'er' : ''} fra appen)</span></div>` : ''; })() : ''}
       ${c.rememberNext ? `<div class="warnbox">Husk næste gang: ${esc(c.rememberNext)}</div>` : ''}
       ${S.missedExtras(db).filter((m) => m.customerId === c.id).map((m) => `<div class="warnbox">⏰ Ekstraopgave: ${missedTxt(m)}${missedForget(m)}</div>`).join('')}
       ${(() => { const f = flagsOf(c); return f.length ? `<div class="warnbox">⚑ Tjek: ${esc(f.join(' · '))} ${adrFix(c).map(({ g }) => `<button class="small" data-act="agrAddr" data-id="${g.id}">📍 Flyt "${esc(g.service)}" til egen adresse</button> `).join('')}<button class="small" data-act="flagOk" data-id="${c.id}">✓ Det er i orden</button></div>` : ''; })()}
@@ -290,7 +292,7 @@ function kundekort(c) {
     <div class="card"><h2>Besøg</h2><div style="max-height:380px;overflow:auto"><table><tr><th>Dato</th><th>Ydelse</th><th>Pris</th><th>Status</th></tr>
       ${vs.map((v) => `<tr style="${v.plannedDate === t ? 'font-weight:600' : ''}"><td>${fmt(v.plannedDate)} ${v.plannedDate.slice(0, 4)}${v.plannedDate !== v.rhythmDate ? ' <span class="small mute" title="Grundrytme">(' + fmt(v.rhythmDate) + ')</span>' : ''}</td><td class="small">${esc(v.service)}<br><span class="mute">${esc(addr(v.addressId)?.street)}</span>${v.completion?.note ? `<br>💬 ${esc(v.completion.note)}` : ''}</td><td>${kr(D.visitTotal(v))}</td><td>${pill(v.status)} ${v.status === 'planlagt' || v.status === 'udsat' ? `<button class="small" data-act="visit" data-id="${v.id}">…</button>` : ''}</td></tr>`).join('')}
     </table></div>
-    ${invs.length ? `<h3>Fakturaer</h3>${invs.map((l) => `<div class="small">${l.invoiceNumber ? 'Faktura ' + l.invoiceNumber : 'Kladde ' + (l.draftNumber ?? '–')} · ${l.gross ? `${kr(l.gross)} inkl. moms` : `${kr(l.total)} ekskl. moms`} · <span class="pill ${INV[l.status]}">${INVT[l.status] || l.status}</span> ${l.payment && l.status === 'bogført' ? `<span class="pill ${l.payment === 'betalt' ? 'ok' : 'warn'}">${l.payment}</span>` : ''}</div>`).join('')}` : ''}</div>
+    ${invs.length ? `<h3>Fakturaer</h3>${invs.map((l) => `<div class="small">${l.invoiceNumber ? 'Faktura ' + l.invoiceNumber : 'Kladde ' + (l.draftNumber ?? '–')} · ${l.gross ? `${kr(l.gross)} inkl. moms` : `${kr(l.total)} ekskl. moms`} · <span class="pill ${INV[l.status]}">${INVT[l.status] || l.status}</span> ${invPay(l)}${l.status === 'bogført' && l.payment !== 'betalt' && l.dueDate ? ` <span class="mute">mangler ${kr(D.invoiceRemainder(l))}, forfald ${fmt(l.dueDate)}</span>` : ''}</div>`).join('')}` : ''}</div>
   </div>`;
   $view.querySelectorAll('[data-photo]').forEach((inp) => (inp.onchange = async () => { const a = addr(inp.dataset.photo); a.photos ||= [];
     for (const f of inp.files) { try { a.photos.push({ id: S.uid('ph'), src: await shrinkImage(f), at: new Date().toISOString() }); } catch (err) { toast('Kunne ikke læse billedet'); } }
@@ -2431,6 +2433,9 @@ document.addEventListener('click', async (e) => {
         document.getElementById('dlg').close(); return customerForm(null, { street: np.street, lat: np.lat, lng: np.lng, routeId: x.r.id, afterAddressId: after?.id || null, afterName: after ? cust(after.customerId)?.name : null, durationMin: dur }); }
       case 'editCustomer': return customerForm(cust(id));
       case 'newTask': return taskDialog(id);
+      case 'invNote': { const p = S.payerOf(db, cust(id)); const n = p.invoiceNote || {}; return openDlg(`<h2>Besked på faktura – ${esc(p.name)}</h2>${p.id !== id ? `<p class="small">💳 ${esc(cust(id).name)} faktureres via ${esc(p.name)}, så beskeden kommer på deres fakturaer.</p>` : ''}<label style="display:block"><span>Besked (højst ${S.NOTE_MAX} tegn, tom = ingen)</span><textarea name="text" maxlength="${S.NOTE_MAX}" rows="3" style="width:100%;box-sizing:border-box">${esc(n.text || '')}</textarea></label>
+        <label><input type="radio" name="every" value="" ${n.every ? '' : 'checked'}> Kun på den næste faktura</label> <label><input type="radio" name="every" value="1" ${n.every ? 'checked' : ''}> På alle fakturaer</label><p class="small mute">Kommer på nye kladder. Kladder, der allerede er lavet, ændres ikke.</p>`,
+        (f) => { S.setInvoiceNote(db, ui.user, p.id, f.text, !!f.every); save(); toast(f.text.trim() ? 'Beskeden er gemt' : 'Ingen besked på fakturaen'); }); }
       case 'addAddress': return openDlg(`<h2>Ny adresse</h2>${addrField({})}<label><span>Adgangsforhold</span><input name="access"></label>`, async (f) => {
         const a = { id: S.uid('adr'), customerId: id, street: f.street.trim(), access: f.access, lat: num(f.lat), lng: num(f.lng) }; await geoIfMissing(a); db.addresses.push(a); S.audit(db, ui.user.id, 'address.add', a.id); });
       case 'editAddress': return addressDialog(b.dataset.a);

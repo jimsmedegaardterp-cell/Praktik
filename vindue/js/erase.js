@@ -141,6 +141,7 @@ export function eraseCustomer(db, id, ident = identityOf(db, id)) {
   each('customerNotes', (x) => !x.customerId && x.carryName && doubt(x, x.carryNo, x.carryName), (x) => ({ ...x, unsure: loose.mark(x.carryNo, x.carryName, x.unsure) }));
   const sms = looseSms(db, id, ident.phone), texts = new Set(sms.all);
   each('smsMessages', (m) => mine(m) || texts.has(m), (m) => (sms.shared && !mine(m) ? { ...m, unsure: true } : null));
+  each('invoiceLinks', (l) => mine(l) && !!l.heading, (l) => { const { heading, ...x } = l; return x; }); // besked på fakturaen er fri tekst
   each('invoiceLinks', (l) => !!l.error, (l) => ({ ...l, error: redact(l.error) }));
   each('audit', () => true, (a) => bareAudit(a, owns, redact));
   each('imports', () => true, (b) => { const o = b.old?.[id]; if (!o && !(b.issues && ident.texts.length)) return b; return { ...b, ...(b.issues ? { issues: redact(b.issues) } : {}), ...(o ? { old: { ...b.old, [id]: [null, ERASED_NAME] } } : {}) }; });
