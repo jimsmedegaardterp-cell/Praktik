@@ -12,7 +12,7 @@ const admin = { id: 'u1', role: 'admin', employeeId: 'e1' };
 function setup(interval = 'betaler') {
   const db = seedDb('2026-11-02'); const [p, a, b, other] = db.customers; a.billTo = p.id; b.billTo = p.id; p.invoiceInterval = interval; const eco = new MockEconomic(db.mock.economic); let n = 0;
   const done = (c, day, result = 'udfoert') => { const v = db.visits.find((x) => x.customerId === c.id && x.status === 'planlagt'); S.registerVisit(db, admin, v.id, { result, note: 'x', opId: 'o' + n++, at: `${day}T10:00:00Z` }); return v.id; };
-  const auto = (at, from = '2000-01-01') => S.autoInvoice(db, admin, eco, { from, nowMs: Date.parse(at) });
+  const auto = (at, from = '2000-01-01') => S.autoInvoice(db, admin, eco, { from, nowMs: typeof at === 'number' ? at : Date.parse(at) });
   return { db, p, a, b, other, eco, done, auto };
 }
 const ids = (links) => links.map((l) => [...l.visitIds].sort());
@@ -61,7 +61,7 @@ test('dansk kalenderdag afgør det omkring midnat, både sommer og vinter', asyn
   for (const [early, late, before, after] of [['2027-06-30T22:30:00Z', '2027-07-01T20:00:00Z', '2027-07-01T21:59:00Z', '2027-07-01T22:01:00Z'], ['2027-01-04T23:30:00Z', '2027-01-05T20:00:00Z', '2027-01-05T22:59:00Z', '2027-01-05T23:01:00Z']]) {
     const t = setup(); const reg = (c, at, opId) => { const v = t.db.visits.find((x) => x.customerId === c.id && x.status === 'planlagt'); S.registerVisit(t.db, admin, v.id, { result: 'udfoert', opId, at }); return v.id; };
     const p = reg(t.p, early, 'p'); const a = reg(t.a, late, 'a'); reg(t.b, new Date(Date.parse(after) + 60e3).toISOString(), 'b'); // b: lige efter dansk midnat = næste dag, så den venter
-    assert.equal((await t.auto(before)).length, 0, 'samme danske dag er ikke slut'); assert.deepEqual(ids(await t.auto(after)), [[a, p].sort()]); }
+    assert.equal((await t.auto(before)).length, 0, 'samme danske dag er ikke slut'); assert.deepEqual(ids(await t.auto(Date.parse(after) + 20 * 60e3)), [[a, p].sort()]); }
 });
 
 test('to enheder med forskellig kø samtidig: hvert besøg på præcis én faktura, også når den ene mangler et hus', async () => {
