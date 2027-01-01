@@ -188,3 +188,13 @@ test('kompatibilitet: ny app mod ældre serverfunktion uden lås → ingen kladd
   const bad = new EconomicApi(async (op, p) => { if (op === 'findDraft') throw new Error('e-conomic 503'); return api.call(op, p); }, cfg);
   const [l2] = await S.approveAndBook(db, admin, doneVisits(db, 1), bad); assert.equal(l2.status, 'fejl'); assert.match(l2.error, /503/);
 });
+
+test('data fra en tidligere opsætning opdages, også når appen ikke har set regnskabet skifte, og forsvinder først, når der er ryddet og slået til', () => {
+  const db = seedDb('2026-11-02'); for (const c of db.customers) { delete c.economicNumber; delete c.economicSynced; } db.invoiceLinks = []; db.settings.economic = { ...cfg, enabled: false, agreementNumber: '2' }; assert.equal(S.economicLeftovers(db), null, 'helt ny opsætning: intet at rydde');
+  db.settings.economic.autoFrom = '2026-11-03T00:00:00Z'; assert.deepEqual(S.economicLeftovers(db), { links: 0, customers: 0 }, 'gammel startdato');
+  db.invoiceLinks = [{ id: 'a', visitIds: [], status: 'bogført' }, { id: 'b', visitIds: [], status: 'kladde', archived: true }]; db.customers[0].economicNumber = 7; db.customers[1].economicSynced = true; assert.deepEqual(S.economicLeftovers(db), { links: 1, customers: 2 });
+  const visits = JSON.stringify(db.visits), ags = JSON.stringify(db.agreements); S.switchEconomicAgreement(db, admin, '2'); assert.equal(S.economicLeftovers(db), null); assert.equal(JSON.stringify(db.visits), visits); assert.equal(JSON.stringify(db.agreements), ags); assert.equal(db.settings.economic.enabled, false); assert.equal(db.settings.economic.setInvoiceFrom, true, 'skæringsdatoen sættes, når der slås til');
+  db.invoiceLinks.push({ id: 'øve', visitIds: [], status: 'bogført' }); assert.deepEqual(S.economicLeftovers(db), { links: 1, customers: 0 }, 'øve-faktura lavet efter oprydningen');
+  Object.assign(db.settings.economic, { enabled: true, invoiceFrom: '2027-01-02T00:00:00Z' }); assert.equal(S.economicLeftovers(db), null, 'i drift: rigtige fakturaer kan ikke ryddes væk herfra');
+  assert.throws(() => S.switchEconomicAgreement(db, { id: 'x', role: 'medarbejder' }, '2'));
+});

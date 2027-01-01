@@ -1610,6 +1610,13 @@ export function holidayPeriods(db, fromIso, toIso) {
  * gamle fakturaer arkiveres (vises ikke, ingen betalingsstatus), kundernes e-conomic-numre glemmes (oprettes igen i det nye regnskab),
  * opsætningen skal vælges igen, og automatisk fakturering starter først, når den slås til igen – fra det tidspunkt (skæringsdato).
  */
+/** Ligger der data fra en tidligere opsætning (prøveregnskab), uden at skiftet til det rigtige regnskab er gennemført? Så mangler skæringsdatoen også, og der må ikke
+ *  faktureres, før der er ryddet: gamle testfakturaer ville spærre for besøg, og gamle kundenumre kunne pege på forkerte kunder. null = intet at rydde. */
+export function economicLeftovers(db) {
+  const cfg = db.settings.economic || {}; if (cfg.invoiceFrom) return null; // skiftet er gennemført, og der er en skæringsdato
+  const links = db.invoiceLinks.filter((l) => !l.archived).length, customers = db.customers.filter((c) => c.economicNumber || c.economicSynced).length;
+  return links || customers || (cfg.autoFrom && !cfg.setInvoiceFrom) ? { links, customers } : null; // også øve-fakturaer lavet efter oprydningen, men før fakturering er slået til
+}
 export function switchEconomicAgreement(db, user, agreementNumber) {
   require_(user, 'invoice.book');
   const cfg = (db.settings.economic ||= {}); const old = cfg.agreementNumber || 'prøveregnskab';
