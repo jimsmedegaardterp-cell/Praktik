@@ -1,0 +1,38 @@
+import test from 'node:test'; import assert from 'node:assert/strict';
+import * as D from '../js/domain.js'; import * as S from '../js/services.js'; import { seedDb } from '../js/seed.js';
+const T = '2027-01-04', F = '2027-03-01', admin = { id: 'u1', role: 'admin', employeeId: 'e1' };
+const setup = () => { const db = seedDb(T); const a = db.agreements.find((x) => x.active && x.intervalWeeks === 4); db.visits = db.visits.filter((v) => v.agreementId !== a.id); Object.assign(a, { price: 200, anchorDate: '2027-01-05' });
+  db.visits.push(...D.generateVisits(a, T, '2027-03-20', [], [])); return { db, a, filter: { type: 'customers', ids: [a.customerId] }, of: () => db.visits.filter((v) => v.agreementId === a.id) }; };
+const adjust = (t, o = {}) => S.priceAdjust(t.db, admin, { mode: 'pct', value: 10, from: F, filter: t.filter, apply: true, ...o });
+const right = (t, lo, hi, from = F) => { for (const v of t.of()) assert.equal(v.price, v.plannedDate < from ? lo : hi, v.plannedDate); };
+
+test('Besøg, der bookes eller planlægges efter reguleringen, får prisen for deres egen dato', () => {
+  const t = setup(); adjust(t); right(t, 200, 220);
+  assert.equal(D.manualVisit(t.a, '2027-02-26', []).price, 200); assert.equal(D.manualVisit(t.a, F, []).price, 220);
+  t.db.visits = t.db.visits.filter((v) => v.agreementId !== t.a.id); S.planAhead(t.db, '2027-06-01', T); assert.ok(t.of().some((v) => v.plannedDate < F) && t.of().some((v) => v.plannedDate >= F)); right(t, 200, 220);
+});
+
+test('Flyttes et besøg over datoen, følger prisen med – begge veje; registrerede, gamle og særligt prissatte besøg røres ikke', () => {
+  const t = setup(); adjust(t); const vs = t.of().sort((x, y) => x.plannedDate.localeCompare(y.plannedDate)); const before = vs.filter((v) => v.plannedDate < F), after = vs.find((v) => v.plannedDate >= F);
+  const [done, moved] = before; S.registerVisit(t.db, admin, done.id, { result: 'udfoert', opId: '1', at: T + 'T09:00:00Z' });
+  S.moveVisit(t.db, admin, moved.id, '2027-03-03', 'keep'); S.moveVisit(t.db, admin, after.id, '2027-02-25', 'keep');
+  t.db.visits.find((v) => v.id === done.id).plannedDate = '2027-03-09'; const special = D.manualVisit(t.a, '2027-03-11', []); special.price = 150; const old = { ...D.manualVisit(t.a, '2027-01-02', []), price: 220 }; t.db.visits.push(special, old);
+  assert.equal(S.alignPrices(t.db, T), 2); const p = (id) => t.db.visits.find((v) => v.id === id).price; assert.deepEqual([moved.id, after.id, done.id, special.id, old.id].map(p), [220, 200, 200, 150, 220]); assert.equal(S.alignPrices(t.db, T), 0, 'anden gang ændrer intet');
+});
+
+test('Aftalen kan rettes uden at den kommende pris forsvinder eller træder i kraft for tidligt', () => {
+  const t = setup(); adjust(t); const vals = { service: 'Ny tekst', intervalWeeks: 4, anchorDate: t.a.anchorDate, seasonMonths: t.a.seasonMonths, active: true, durationMin: 20, routeId: t.a.routeId };
+  for (const price of [undefined, 200]) { S.updateAgreement(t.db, t.a, { ...vals, price }, T); right(t, 200, 220); assert.equal(D.priceAt(t.a, T), 200); assert.deepEqual(D.comingPrices(t.a, T), [{ from: F, price: 220 }]); }
+  S.updateAgreement(t.db, t.a, { ...vals, price: 210 }, T); right(t, 210, 210); assert.deepEqual(D.comingPrices(t.a, T), []);
+});
+
+test('Den kommende pris kan fjernes igen', () => {
+  const t = setup(); adjust(t); S.updateAgreement(t.db, t.a, { ...t.a, price: 200, dropNext: true }, T); right(t, 200, 200); assert.equal(t.a.price, 200); assert.ok(!('dropNext' in t.a)); assert.deepEqual(D.comingPrices(t.a, T), []);
+});
+
+test('Flere reguleringer, også i omvendt rækkefølge og samme dag, regnes fra prisen på datoen', () => {
+  const t = setup(); adjust(t); const pv = S.priceAdjust(t.db, admin, { mode: 'kr', value: 10, from: '2027-02-01', filter: t.filter }); assert.deepEqual([pv.rows.find((r) => r.a === t.a).old, pv.rows.find((r) => r.a === t.a).new], [200, 210]); assert.equal(D.priceAt(t.a, F), 220, 'forhåndsvisning ændrer intet');
+  adjust(t, { mode: 'kr', value: 10, from: '2027-02-01' }); adjust(t, { mode: 'kr', value: 5 });
+  assert.deepEqual(['2027-01-31', '2027-02-01', '2027-02-28', F, '2028-01-01'].map((d) => D.priceAt(t.a, d)), [200, 210, 210, 235, 235]); assert.deepEqual(D.comingPrices(t.a, T), [{ from: '2027-02-01', price: 210 }, { from: F, price: 235 }]);
+  for (const v of t.of()) assert.equal(v.price, D.priceAt(t.a, v.plannedDate), v.plannedDate);
+});
