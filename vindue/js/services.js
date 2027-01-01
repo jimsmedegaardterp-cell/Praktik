@@ -281,9 +281,9 @@ function applyReleased(db, user, l, reason) {
  * Et dokument, denne enhed ikke selv lige har oprettet, kan gælde en tidligere, fortrudt registrering af samme besøg (samme reference), og e-conomics
  * svar viser ikke hvilken – heller ikke når beløbet passer. De fortrudte besøg markeres derfor uafklaret, og linket får dokumentets eget beløb.
  */
-function adopt(db, link, { net, gross }) {
+function adopt(db, link, { net }) {
   const ids = db.visits.filter((v) => link.visitIds.includes(v.id) && (v.history || []).some((h) => h.action === 'fortrudt')).map((v) => v.id); if (!ids.length) return;
-  link.billed = { ...link.billed, ...Object.fromEntries(ids.map((id) => [id, null])) }; if (net != null) link.total = net; else if (gross != null) link.total = link.vatFree ? gross : D.round2(gross / 1.25);
+  link.billed = { ...link.billed, ...Object.fromEntries(ids.map((id) => [id, null])) }; link.total = net ?? null; // oplyses netto ikke, er det ukendt – aldrig et skøn
 }
 const unproven = (link) => Object.values(link.billed || {}).includes(null);
 /** Admin har kontrolleret i e-conomic, at fakturaen passer til den registrering, besøget har nu → advarslen og spærren for bogføring ophæves. */
@@ -295,11 +295,10 @@ export function confirmInvoice(db, user, visitId) {
 /** Findes linket allerede i e-conomic (bogført eller som kladde) via referencen SV-<id>? Opdaterer linket. Flere fund → fejl (intet gæt).
  *  strict: kan kladder ikke slås op (ældre serverfunktion), er fravær ikke bevist → fejl (#117 R2), så reservationen bevares. */
 /** Linket er bogført i e-conomic – fundet via referencen, fx fordi Jim selv har bogført kladden. Beløb og momszone tages fra den bogførte faktura, aldrig fra det, appen sendte:
- *  er zonen ukendt, åbner fakturaen ikke for automatikken, og passer appens netto ikke med bruttobeløbet, er nettobeløbet ukendt (null). */
+ *  er zonen ukendt, åbner fakturaen ikke for automatikken, og oplyses netto ikke, er det ukendt (null) – samme brutto kan dække over en anden moms. */
 function bookedAs(link, { invoiceNumber, gross, net, vatZone }) {
-  const ok = Number.isFinite(net) || gross == null || Math.abs(gross - D.addVat(link.total || 0, link.vatFree)) <= 0.01 * link.visitIds.length + 0.05;
   const vatFree = Number.isFinite(net) && Number.isFinite(gross) && net ? Math.abs(gross - net) < 0.005 : !!link.vatFree;
-  Object.assign(link, { status: 'bogført', invoiceNumber, gross, total: Number.isFinite(net) ? net : ok ? link.total : null, vatFree, vatZone: vatZone ?? null, payment: 'åben', error: null });
+  Object.assign(link, { status: 'bogført', invoiceNumber, gross, total: Number.isFinite(net) ? net : null, vatFree, vatZone: vatZone ?? null, payment: 'åben', error: null });
 }
 async function lookupExisting(db, user, link, economic, { strict = false } = {}) {
   const ref = 'SV-' + link.id;
