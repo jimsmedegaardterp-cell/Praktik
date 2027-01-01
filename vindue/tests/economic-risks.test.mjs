@@ -53,7 +53,7 @@ function fakeEconomic({ dedupeInFlight = true } = {}) {
       return { invoiceNumber: n, gross: d.net * 1.25 };
     }),
     findBooked({ reference }) { const es = Object.entries(st.booked).filter(([, b]) => b.reference === reference); if (es.length > 1) return { ambiguous: es.length }; const e = es[0]; return e ? { invoiceNumber: +e[0], gross: e[1].gross } : null; },
-    findDraft({ reference }) { const es = Object.entries(st.drafts).filter(([, d]) => d.reference === reference); if (es.length > 1) return { ambiguous: es.length }; const e = es[0]; return e ? { draftNumber: +e[0], gross: e[1].net * 1.25 } : null; },
+    findDraft({ reference }) { const es = Object.entries(st.drafts).filter(([, d]) => d.reference === reference); if (es.length > 1) return { ambiguous: es.length }; const e = es[0]; return e ? { draftNumber: +e[0], net: e[1].net, gross: e[1].net * 1.25 } : null; },
     status({ numbers }) { return Object.fromEntries(numbers.map((n) => [n, { gross: st.booked[n].gross, remainder: st.booked[n].remainder }])); },
   };
   const call = async (op, p) => {

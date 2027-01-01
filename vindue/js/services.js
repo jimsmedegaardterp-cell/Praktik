@@ -384,11 +384,12 @@ async function checkDraftVat(db, link, free, economic) {
   if (d?.ambiguous) throw new Error(`${d.ambiguous} kladder har referencen ${ref} – slet de overskydende i e-conomic`);
   if (!d?.draftNumber) throw new Error('Kladden findes ikke længere i e-conomic – opdatér, og prøv igen');
   if (d.draftNumber !== link.draftNumber) throw new Error(`Kladden i e-conomic har et andet nummer (${d.draftNumber}) – kontrollér den i e-conomic`);
-  const net = d.net ?? link.total; if (!Number.isFinite(d.gross) || !Number.isFinite(net)) throw new Error('e-conomic oplyste ikke kladdens beløb – der er ikke bogført');
+  // begge beløb skal komme fra kladden selv: appens eget netto kan være forældet og få en forkert moms til at se rigtig ud (fx 80 + 20 i moms mod ventet 100)
+  const { net, gross } = d; if (!Number.isFinite(gross)) throw new Error('e-conomic oplyste ikke kladdens beløb – der er ikke bogført');
+  if (!Number.isFinite(net)) throw new Error('Kladdens nettobeløb mangler, så momsen kan ikke kontrolleres – læg den nye serverfunktion "economic" i Supabase, eller bogfør i e-conomic');
   // e-conomic afrunder momsen pr. linje: højst ½ øre pr. linje, og 1 øre pr. linje er rigeligt
-  const n = link.visitIds.reduce((a, id) => a + 1 + (db.visits.find((v) => v.id === id)?.extras || []).length, 0); const is = (f) => Math.abs(d.gross - D.addVat(net, f)) <= 0.01 * n + 0.001;
+  const n = link.visitIds.reduce((a, id) => a + 1 + (db.visits.find((v) => v.id === id)?.extras || []).length, 0); const is = (f) => Math.abs(gross - D.addVat(net, f)) <= 0.01 * n + 0.001;
   if (is(free)) return d;
-  if (d.net == null && !is(!free)) throw new Error(`Kladden i e-conomic er på ${d.gross} kr inkl. moms, men skulle være på ${D.addVat(net, free)} kr. Er den rettet med vilje, så bogfør den i e-conomic`);
   throw new Error(`${free ? 'Kunden er momsfri' : 'Kunden er momspligtig (25 %)'}, men kladden er ${is(!free) ? (free ? 'med moms' : 'uden moms') : 'med en anden moms'}. Ret momszonen på kladden i e-conomic (eller på kunden her), og prøv igen`);
 }
 /** Et besøgs linjer på betalerens faktura – de samme i e-conomic og på A4-fakturaen. Et besøg, der ikke er udført endnu, står med sin planlagte dato. */
@@ -417,7 +418,7 @@ async function pushDraft(db, user, link, economic) {
     // #111 HUL 3: findes fakturaen allerede (bogført eller som kladde, fx efter et tabt svar), bruges den – ingen ny kladde
     if (await lookupExisting(db, user, link, economic)) { if (!unproven(link)) link.total = total; return link; }
     if (c.deleted) throw new Error('Kunden er slettet. Fakturér i hånden i e-conomic, hvis arbejdet skal betales');
-    link.vatFree = D.isVatFree(c); // efter opslaget: en kladde, der allerede findes, beholder sin egen moms
+    Object.assign(link, { vatFree: D.isVatFree(c), vatZone: economic.zoneFor?.(c) ?? null }); // efter opslaget: en kladde, der allerede findes, beholder sin egen moms og zone
     await ensureCustomer(db, user, c, economic, addr);
     const dates = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at?.slice(0, 10)).filter(Boolean).sort();
     const create = () => economic.createDraftInvoice({ idempotencyKey: link.id, visitIds: link.visitIds, customerExternalId: c.economicNumber, lines,
@@ -608,8 +609,8 @@ export async function bookInvoice(db, user, linkId, economic, { auto = false } =
   // gælder kladden en registrering, der er fortrudt, bogføres den aldrig (kan ikke fortrydes) – heller ikke automatisk
   if (db.visits.some((v) => link.visitIds.includes(v.id) && D.staleOnInvoice(v, link))) { link.error = 'Kladden kan gælde en registrering, der er fortrudt. Se advarslen øverst under Fakturering.'; return link; }
   const c = db.customers.find((x) => x.id === link.customerId); const free = D.isVatFree(c);
-  // den første momsfri faktura bogføres i hånden, så momszonen er set efter, før automatikken bruger den
-  if (auto && free && !db.invoiceLinks.some((l) => l.vatFree && l.invoiceNumber)) { link.error = 'Den første momsfri faktura skal bogføres i hånden: se kladden efter i e-conomic, og tryk Bogfør her'; return link; }
+  // den første momsfri faktura i hver momszone bogføres i hånden, så netop den zone er set efter, før automatikken bruger den
+  if (auto && free && !db.invoiceLinks.some((l) => !l.archived && l.vatFree && l.invoiceNumber && (l.vatZone ?? null) === (link.vatZone ?? null) && (!economic.real || l.vatZone))) { link.error = 'Den første momsfri faktura med den valgte momszone skal bogføres i hånden: se kladden efter i e-conomic, og tryk Bogfør her'; return link; }
   link.booking = true;
   try {
     const sendBy = db.settings.economic?.sendEmail === false ? 'none' : sendByFor(c);
