@@ -389,7 +389,7 @@ async function checkDraftVat(db, link, free, economic) {
   if (!Number.isFinite(net)) throw new Error('Kladdens nettobeløb mangler, så momsen kan ikke kontrolleres – læg den nye serverfunktion "economic" i Supabase, eller bogfør i e-conomic');
   // e-conomic afrunder momsen pr. linje: højst ½ øre pr. linje, og 1 øre pr. linje er rigeligt
   const n = link.visitIds.reduce((a, id) => a + 1 + (db.visits.find((v) => v.id === id)?.extras || []).length, 0); const is = (f) => Math.abs(gross - D.addVat(net, f)) <= 0.01 * n + 0.001;
-  if (is(free)) return d;
+  if (is(free)) return { ...d, changed: !(Math.abs(net - link.total) <= 0.01 * n + 0.001) }; // changed: beløbet er ikke det, appen sendte
   throw new Error(`${free ? 'Kunden er momsfri' : 'Kunden er momspligtig (25 %)'}, men kladden er ${is(!free) ? (free ? 'med moms' : 'uden moms') : 'med en anden moms'}. Ret momszonen på kladden i e-conomic (eller på kunden her), og prøv igen`);
 }
 /** Et besøgs linjer på betalerens faktura – de samme i e-conomic og på A4-fakturaen. Et besøg, der ikke er udført endnu, står med sin planlagte dato. */
@@ -618,7 +618,14 @@ export async function bookInvoice(db, user, linkId, economic, { auto = false } =
     if (economic.findBooked) { const f = await economic.findBooked('SV-' + link.id);
       if (f?.ambiguous) throw new Error(`${f.ambiguous} bogførte fakturaer har referencen SV-${link.id} – kontrollér i e-conomic`);
       if (f?.invoiceNumber) { Object.assign(link, { status: 'bogført', invoiceNumber: f.invoiceNumber, gross: f.gross, payment: 'åben', error: null }); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return link; } }
-    const d = await checkDraftVat(db, link, free, economic); if (d) link.gross = d.gross; link.vatFree = free;
+    const d = await checkDraftVat(db, link, free, economic);
+    if (d) {
+      // automatikken bogfører kun det, appen selv har sendt: er beløbet eller momszonen ændret i e-conomic (eller zonen ukendt), skal et menneske se kladden
+      const why = !auto ? null : d.changed ? `Beløbet på kladden er ændret i e-conomic (${d.net} kr ekskl. moms, appen sendte ${link.total} kr)` : free && (d.vatZone == null || String(d.vatZone) !== String(link.vatZone)) ? 'Momszonen på kladden er ændret i e-conomic eller kan ikke læses' : null;
+      if (why) { link.error = why + ' – se kladden efter, og tryk Bogfør, hvis den er rigtig'; return link; }
+      Object.assign(link, { total: d.net, gross: d.gross, vatZone: d.vatZone ?? null }); // oversigten og beviset for zonen følger den kladde, der faktisk bogføres
+    }
+    link.vatFree = free;
     const { invoiceNumber, gross } = await economic.bookInvoice(link.draftNumber, { sendBy, reference: 'SV-' + link.id });
     Object.assign(link, { status: 'bogført', invoiceNumber, payment: 'åben', sentBy: sendBy, error: null, ...(gross ? { gross } : {}) });
     audit(db, user.id, 'invoice.booked', link.id, { invoiceNumber, sendBy });

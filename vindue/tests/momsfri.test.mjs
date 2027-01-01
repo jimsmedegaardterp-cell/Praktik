@@ -83,3 +83,21 @@ test('skiftes momszonen til momsfri kunder, skal den første faktura i den nye z
   t.db.settings.economic.vatZoneFree = 4; const m = await auto(); assert.equal(m.status, 'kladde'); assert.match(m.error, /i hånden/); assert.equal(books(t.rest).length, n);
   t.db.settings.economic.vatZoneFree = 2; await S.bookInvoice(t.db, admin, m.id, t.api, { auto: true }); assert.equal(m.status, 'kladde', 'kladden er stadig lavet med zone 4'); assert.equal(books(t.rest).length, n);
 });
+
+const autoRetry = (t) => S.autoInvoice(t.db, admin, t.api, { from: '2000-01-01', nowMs: Date.parse('2027-06-01T08:00:00Z') });
+
+test('beløbet rettet i e-conomic efter et mislykket opslag: automatikken bogfører ikke, men du kan selv – og oversigten får kladdens beløb', async () => {
+  for (const free of [false, true]) { const t = setup(FREE); t.c.vatLiable = !free; if (free) t.db.invoiceLinks.push({ id: 'før', customerId: t.c.id, visitIds: [], status: 'bogført', payment: 'betalt', invoiceNumber: 1, vatFree: true, vatZone: 2 }); // zonen er godkendt
+    t.v.price = 100; done(t.db, t.v); const f = t.api.findDraft; const [l] = await S.approveInvoices(t.db, admin, [t.v.id], t.api); t.api.findDraft = async () => { throw new Error('e-conomic 503'); };
+    await S.bookInvoice(t.db, admin, l.id, t.api, { auto: true }); assert.match(l.error, /503/); t.api.findDraft = f;
+    edit(t, l, { netAmount: 200, grossAmount: D.addVat(200, free) }); await autoRetry(t); assert.equal(l.status, 'kladde'); assert.match(l.error, /Beløbet på kladden er ændret/); assert.equal(books(t.rest).length, 0);
+    await S.bookInvoice(t.db, admin, l.id, t.api); assert.equal(l.status, 'bogført', l.error); assert.deepEqual([l.total, l.gross, books(t.rest).length], [200, D.addVat(200, free), 1]); }
+  const u = setup(FREE); const k = await draft(u); await autoRetry(u); assert.equal(k.status, 'bogført', k.error); // uændret kladde: automatikken bogfører som før
+});
+
+test('momszonen rettet i e-conomic (samme beløb) eller ukendt: automatikken bogfører ikke; bogført i hånden er det den faktiske zone, der er godkendt', async () => {
+  for (const zone of [5, undefined]) { const t = setup(FREE); t.c.vatLiable = false; const first = await draft(t); await S.bookInvoice(t.db, admin, first.id, t.api); assert.equal(first.vatZone, 2);
+    const v = t.db.visits.find((x) => x.status === 'planlagt'); v.customerId = t.c.id; done(t.db, v); const [l] = await S.approveInvoices(t.db, admin, [v.id], t.api); const d = t.rest.st.drafts[l.draftNumber]; d.recipient = { ...d.recipient, vatZone: zone && { vatZoneNumber: zone } };
+    await autoRetry(t); assert.equal(l.status, 'kladde'); assert.match(l.error, /Momszonen på kladden/); assert.equal(books(t.rest).length, 1);
+    await S.bookInvoice(t.db, admin, l.id, t.api); assert.equal(l.status, 'bogført', l.error); assert.equal(l.vatZone, zone ?? null); assert.equal(books(t.rest).length, 2); }
+});
