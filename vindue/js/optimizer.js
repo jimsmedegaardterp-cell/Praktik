@@ -29,7 +29,7 @@ export function dayPenalty(T, o = DEFAULTS) {
   return (o.dayFix ?? 0) + over * (o.overW ?? 10) + over * over * (o.overQ ?? 0.2) + under * (o.underW ?? 0.02); // over målet straffes hårdt; korte dage kun i fri tilstand (FREE.underW)
 }
 /** Dagens samlede straf: kørsel betales særskilt; her længde + "tidlighed" (arbejde senere i perioden koster lidt, så alt rykker frem mod startdatoen). */
-const dayCost = (dy, work, drive, o) => (dy.tail ? (work + drive > 0 ? Math.max(0, work + drive - o.maxDay) * (o.overW ?? 10) : 0) : dayPenalty(work + drive, o)) + (o.early ?? 0) * work * dy.idx;
+const dayCost = (dy, work, drive, o) => (dy.tail ? (work + drive > 0 ? Math.max(0, work + drive - o.maxDay) * (o.overW ?? 10) : 0) : dayPenalty(work + drive, o)) + (o.early ?? 0) * work * dy.idx + (dy.fri && work + drive > 0 ? (o.friFix ?? 0) + Math.max(0, work + drive - (o.friMax ?? 420)) * (o.friW ?? 0) : 0);
 /** Hvor mange dage kunden allerede er flyttet af tidligere optimeringer (a.optBase = { orig, at }); 0 hvis aftalens dato er ændret siden. */
 export function movedSoFar(a) {
   const b = a.optBase; if (!b?.orig || b.at !== a.anchorDate || !a.intervalWeeks) return 0;
@@ -47,6 +47,8 @@ function occN(a, anchor, n, end, slack, wrap = (p) => p) {
   for (let r = anchor, g = 0; out.length < n && g < 400; r = D.addDays(r, step), g++) { if (!D.inSeason(a, r)) continue; const p = wkday(r); if (p > lim) return null; out.push(wrap(p)); }
   return out.length === n ? out : null;
 }
+/** Motordage, der i kalenderen er en fredag. Kun til den første lukkedag rykker ugedagene (transportbåndet): derefter er det andre kunder, der rammer fredag. */
+function fridays(dates, closed, all) { const out = []; for (const d of dates) { const p = D.plannedFor(d, closed); if (!all && D.weekday(p) !== D.weekday(d)) break; if (D.weekday(p) === 4) out.push(d); } return out; }
 /**
  * Byg problemet ud fra databasen. start = første dag (mandag) der må ændres.
  * Returnerer { pts, dates, items, fixed, routes, opts }.
@@ -179,7 +181,8 @@ export function buildProblem(db, opts = {}) {
     }
   }
   const dates = []; for (let d = start; d <= end; d = D.addDays(d, 1)) if (!isOff(d)) dates.push(d);
-  return { pts, dates, items, fixed, routes, skipped, opts: o, start, end };
+  const fri = free && (o.friFix || o.friW) ? fridays(dates, closed, o.friAll) : [];
+  return { pts, dates, items, fixed, routes, skipped, opts: o, start, end, fri };
 }
 
 /* ---------- Tilstand: én tur pr. dato (liste af stop {pt, min, item}) ---------- */
@@ -188,7 +191,7 @@ function makeState(P) {
   for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) M[i * n + j] = i === j ? 0 : legMin(P.pts[i], P.pts[j], f);
   const dist = (i, j) => (i < 0 || j < 0 || (i === 0 && !P.pts[0]) || (j === 0 && !P.pts[0]) ? 0 : M[i * n + j]);
   const idx = new Map(P.dates.map((d, i) => [d, i])); const ix = (d) => idx.get(d) ?? Math.round(D.diffDays(P.start, d) * 5 / 7);
-  const days = new Map(P.dates.map((d) => [d, { tour: [], work: 0, drive: 0, idx: ix(d) }]));
+  const fri = new Set(P.fri); const days = new Map(P.dates.map((d) => [d, { tour: [], work: 0, drive: 0, idx: ix(d), fri: fri.has(d) }]));
   const day = (d) => { if (!days.has(d)) days.set(d, { tour: [], work: 0, drive: 0, idx: ix(d), tail: d > P.end }); return days.get(d); };
   // "huller": en tom hverdag med fulde dage lige efter (inden for gapDays hverdage) koster o.gap
   const list = [...P.dates].sort(); const pos = new Map(list.map((d, i) => [d, i])); const o = P.opts; const K = o.gapDays ?? 5; const minD = o.minDay ?? 300;
@@ -330,7 +333,14 @@ export function runOptimizer(P, { seed = 1, now = () => Date.now() } = {}) {
         if (bc === Infinity) { best = (ok.length ? ok : all)[0]; bc = costOf(occOf(it, best)) + extra(it, best); }
         place(it.key, occOf(it, best)); if (best) choice.set(it.key, best); else choice.delete(it.key); return bc; };
       const pick = (a) => a[Math.floor(rand() * a.length)];
+      // Byt to dage i 4-ugers rytmen: alle kunder på den ene (også 8-ugers i den anden omgang) flyttes samlet til den anden og omvendt – eller til en tom dag.
+      // Ellers sidder en fridag fast på den ugedag, den tilfældigvis landede på, fordi halvdelen af kunderne bliver tilbage.
+      const dayN = (d) => D.diffDays(P.start, d); const classOf = (d) => ((dayN(d) % 28) + 28) % 28; const swapRate = o.swapRate ?? 0;
+      const swap = (ds) => { const byC = new Map(); for (const d of ds) { const c = classOf(d); if (!byC.has(c)) byC.set(c, []); byC.get(c).push(d); } const a = classOf(pick(ds)); const delta = (rand() < 0.5 ? -1 : 1) * (1 + Math.floor(rand() * 4)); const b = (a + delta + 28) % 28; if (isOff(D.addDays(P.start, b))) return null;
+        const its = new Map(), forced = new Map(); for (const [c, k] of [[a, delta], [b, -delta]]) for (const d of byC.get(c) || []) for (const it of itemsOn(d)) { if (its.has(it.key)) continue; its.set(it.key, it); const cs = (choice.get(it.key)?.shift ?? 0) + k; const cand = cs === 0 ? null : it.cands.find((x) => x.shift === cs); if (cand !== undefined) forced.set(it.key, cand); }
+        return { its: [...its.values()], forced }; };
       const ruin = () => { const r = rand(); const ds = usedDates(); if (!ds.length) return null;
+        if (rand() < swapRate) return swap(ds);
         if (r < 0.25) { let d = pick(ds); for (let k = 0; k < 2; k++) { const d2 = pick(ds); if (total(S.days.get(d2)) < total(S.days.get(d))) d = d2; } // luk en kort dag (den korteste af tre)
           const its = itemsOn(d); if (rand() < 0.5) return { its, ban: new Set([d]) };
           const d3 = ds.filter((x) => x !== d && Math.abs(D.diffDays(d, x)) <= 7 && total(S.days.get(x)) < o.maxDay * 0.8); // ompak to korte dage i nærheden
@@ -457,8 +467,9 @@ export function capacity(P) {
  *  og kostede ca. 11 % flere dage og 20 % mere kørsel (syntetiske data) for ca. 15 timer mere i de første to uger. margin = planlægningsbuffer i min. under maks.: 0, så 9 t er 9 t (Jims valg 1/1-2027); lander kalenderens
  *  grovere skøn over grænsen, klarer udjævningen det, og Gennemfør kontrollerer hele kalenderen. minDay/underW: hvert minut under 6 t koster ½ minut, så korte
  *  dage samles. Målt på syntetiske data (uge 5–44): ingen dage under 5 t, 0–3 % flere dage og ca. samme kørsel. Dobbelt så hård straf gav 3–8 % flere dage, og en
- *  hård straf ved 5 t gav langt flere dage på 5–6 t. */
-export const FREE = { lns: true, overW: 400, overRamp: 0, dayFix: 60, early: 0, gap: 0, moveCost: 2, horizonDays: 336, margin: 0, minDay: 360, underW: 0.5 };
+ *  hård straf ved 5 t gav langt flere dage på 5–6 t. friFix/friMax/friW: en brugt fredag koster 60 min. ekstra og hvert minut over 7 t ½ minut, så fridage helst lægges
+ *  på fredag, og fredage helst er kortere (Jims ønske 1/1-2027). swapRate: andel af søgningens træk, der bytter to hele dage i rytmen. */
+export const FREE = { lns: true, overW: 400, overRamp: 0, dayFix: 60, early: 0, gap: 0, moveCost: 2, horizonDays: 336, margin: 0, minDay: 360, underW: 0.5, friFix: 60, friMax: 420, friW: 0.5, swapRate: 0.05 };
 /** Fri optimering: ruterne ignoreres – hver kunde må lægges på enhver hverdag i sit vindue (højst windowBack dage før / windowFwd efter
  *  næste besøg, rytmen bevares). Dagens maksimum (arbejde + kørsel) er en hård grænse. Nye ruter bygges bagefter ud fra kalenderen. */
 /** Præcis det problem, motoren løser for disse data og indstillinger (fri tilstand, eller ruter med givne ruteflytninger). */
@@ -473,6 +484,8 @@ export function problemHash(P) {
   let h = 0x811c9dc5; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); }
   return (h >>> 0).toString(36) + ':' + str.length;
 }
+/** Samlet pris for et forslag (lavest er bedst) – til at vælge mellem flere beregninger af samme problem. */
+export const score = (res) => res.after.objective + res.moves.length * (res.P.opts.moveCost ?? 0);
 export function optimizeFree(db, opts, { now } = {}) {
   const P = problemFor(db, opts); const fp = problemHash(P); const r = runOptimizer(P, { now, seed: opts.seed ?? 1 });
   return { P, fp, routeShifts: {}, routeMoves: [], moves: r.moves, before: r.before, after: r.after };
