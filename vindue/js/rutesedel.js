@@ -96,7 +96,7 @@ export function buildSheetPlan(db, sheets, { today }) {
         const near = g && db.visits.find((v) => v.agreementId === g.id && (v.status === 'planlagt' || v.status === 'udsat') && Math.abs(D.diffDays(v.plannedDate, day)) <= Math.max(3, Math.min(21, Math.floor((g.intervalWeeks || 6) * 7 / 2) - 1)));
         const it = { sheet: sh, row, line, c: f.c, a: g ? db.addresses.find((x) => x.id === g.addressId) || f.a : f.a, task, g, routeId: route?.id || g?.routeId || null, day };
         if (near) { it.action = 'skip'; it.reason = `har allerede besøg ${near.plannedDate}`; }
-        else if (g) { it.action = 'visit'; it.price = g.price; }
+        else if (g) { it.action = 'visit'; it.price = D.priceAt(g, day); }
         else { it.action = 'oneoff'; it.price = sumKnown ?? 0;
           issues.push({ line, msg: `${f.c.name}: opgaven "${task.service}"${task.once ? ' (engangsopgave)' : ''} findes ikke som aftale – oprettes som enkeltopgave${sumKnown == null ? ' uden pris (ret prisen)' : ''}`, warn: true }); }
         items.push(it);
