@@ -140,6 +140,8 @@ const OPS: Record<string, (p: any, ctx: Ctx) => Promise<unknown>> = {
       // opslag EFTER låsen: en anden enhed kan være blevet færdig lige inden
       const b = await findBy('booked', p.reference); const d = b ? null : await findBy('drafts', p.reference);
       // found: dokumentet fandtes i forvejen og kan gælde en ældre registrering af besøget (#118 punkt 15)
+      // apps før #163 kender ikke feltet og kunne bogføre den som ny: de får en fejl i stedet
+      if ((b || d) && p.knowsFound !== true) throw new EcoError('Opdatér appen på denne enhed – fakturaen findes allerede i e-conomic og skal kontrolleres');
       if (b || d) out = { ...(b ? bookedOut(b) : draftOut(d)), found: true };
       else { sent = true; out = { ...draftOut(await eco('/invoices/drafts', { method: 'POST', body, idem: p.idem })), found: false }; }
     } catch (e) { if (!sent || rejected(e)) await done(); throw e; }

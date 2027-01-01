@@ -521,8 +521,8 @@ async function pushDraft(db, user, link, economic) {
     if (res.invoiceNumber) { link.total = total; bookedAs(link, res); adopt(db, link, res); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: res.invoiceNumber }); return link; }
     const { draftNumber, gross, net } = res;
     Object.assign(link, { status: 'kladde', draftNumber, error: null, total, ...(gross ? { gross } : {}) });
-    // en anden enhed nåede det lige før: kladden kan gælde en ældre registrering. En ældre serverfunktion oplyser det ikke (found mangler) – så afslører kun beløbet det
-    const found = res.found ?? (net != null && Math.abs(net - total) > 0.005 * lines.length + 0.005); if (found) adopt(db, link, res);
+    // en anden enhed nåede det lige før: kladden kan gælde en ældre registrering. Kun et udtrykkeligt found: false fra serveren OG det ventede beløb beviser, at den er ny
+    const mismatch = net != null && Math.abs(net - total) > 0.005 * lines.length + 0.005; if (mismatch || (economic.real ? res.found !== false : res.found)) adopt(db, link, res);
     audit(db, user.id, res.found ? 'invoice.draftFound' : 'invoice.draft', link.id, { draftNumber });
   } catch (e) {
     if (e instanceof CouplingNeeded) { Object.assign(link, { status: 'kobling', error: e.message }); audit(db, user.id, 'invoice.coupling', link.id, {}); return link; }

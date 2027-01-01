@@ -100,7 +100,7 @@ export class EconomicApi {
   async createDraftInvoice({ customerExternalId, lines, reference, recipient, date, heading, customer, visitIds }) {
     const body = { customerNumber: customerExternalId, lines: lines.map((l) => ({ ...l, productNumber: l.productNumber || this.cfg.product })), reference, recipient, date, heading, settings: { ...this.cfg, paymentTerms: this.termFor(customer), vatZone: this.zoneFor(customer) } };
     // samme indhold → samme nøgle (e-conomic afviser dubletter i 1 time); ændret indhold (fx rettet opsætning) → ny nøgle
-    return this.lockCall('createInvoiceDraft', { ...body, visitIds, idem: 'draft:' + reference + ':' + fnv(JSON.stringify(body)) });
+    return this.lockCall('createInvoiceDraft', { ...body, visitIds, knowsFound: true, idem: 'draft:' + reference + ':' + fnv(JSON.stringify(body)) });
   }
   /** Ældre serverfunktion uden lås → fejl. Der oprettes aldrig en kladde uden reservation. */
   async lockCall(op, p) { try { return await this.call(op, p); } catch (e) { if (/Ukendt handling/.test(e.message)) throw new Error('Læg den nye serverfunktion "economic" i Supabase – låsen mod dobbeltfakturering mangler'); throw e; } }
