@@ -46,3 +46,12 @@ test('Ændres kalenderen imens, sker der intet, og fortryd rører ikke besøg, d
   db.visits.find((x) => x.plannedDate === '2027-02-01').durationMin = 360; const s = JSON.stringify(db); assert.throws(() => S.collectShortDay(db, admin, p, opts()), /ændret imens/); assert.equal(JSON.stringify(db), s);
   db.visits.find((x) => x.plannedDate === '2027-02-01').durationMin = 340; const u = S.collectShortDay(db, admin, p, opts()); const id = p.parts[0].ids[0]; S.registerVisit(db, admin, id, { result: 'udfoert', opId: 'o' }); assert.equal(S.undoCollect(db, admin, u), 1); assert.equal(db.visits.find((x) => x.id === id).status, 'udfoert');
 });
+test('Gennemførslen kontrollerer det samme som forslaget: nyt besøg, beskyttet besøg, dato, lukkedag og tom modtagerdag (8287276700)', () => {
+  const extra = (d, o = {}) => ({ id: 'x', customerId: 'c0', addressId: 'a0', agreementId: null, routeId: 'r', plannedDate: d, status: 'planlagt', manual: true, durationMin: 10, history: [], price: 0, ...o });
+  const src = (db) => db.visits.find((x) => x.plannedDate === '2027-02-03');
+  const bad = { 'nyt besøg på dagen': (db) => db.visits.push(extra('2027-02-03')), 'lagt i hånden siden': (db) => (src(db).manual = true), 'aftalen er væk': (db) => (db.agreements = db.agreements.filter((a) => a.id !== src(db).agreementId)), 'meldt udsat': (db) => (src(db).flag = { kind: 'udsat' }),
+    'lukket modtagerdag': (db) => (db.closedDays = ['2027-02-01']), 'modtagerdagen er blevet tom': (db) => (db.visits = db.visits.filter((x) => x.plannedDate !== '2027-02-01')), 'et besøg er flyttet væk': (db) => (src(db).plannedDate = '2027-02-10') };
+  for (const [why, change] of Object.entries(bad)) { const db = mk({ '2027-02-01': [300], '2027-02-03': [60, 60] }); const [p] = S.shortDayProposals(db, opts({ minDay: 200 })); change(db); const s = JSON.stringify(db); assert.throws(() => S.collectShortDay(db, admin, p, opts({ minDay: 200 })), /ændret imens/, why); assert.equal(JSON.stringify(db), s, why); }
+  const db = mk({ '2027-02-01': [300], '2027-02-03': [60, 60] }); const [p] = S.shortDayProposals(db, opts({ minDay: 200 })); assert.throws(() => S.collectShortDay(db, admin, p, opts({ back: 1 })), /ændret imens/, 'flyttegrænsen er sat ned'); assert.throws(() => S.collectShortDay(db, admin, p, opts({ fromIso: '2027-02-02' })), /ændret imens/, 'modtagerdagen er passeret');
+  db.visits.push(extra('2027-02-03', { status: 'aflyst' })); S.collectShortDay(db, admin, p, opts()); assert.deepEqual(days(db), { '2027-02-01': 420 }, 'et aflyst besøg på dagen spærrer ikke');
+});

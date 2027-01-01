@@ -1385,6 +1385,14 @@ export function overCapDays(db, dates, capMin, measure = {}) {
   return out;
 }
 
+/** Dagenes besøg, som de tæller i kalenderen (uden aflyste og uden ruter, der udføres af andre). */
+function liveDays(db, fromIso, toIso, { isOther = () => false } = {}) {
+  const free = new Set(db.routes.filter(freeRoute).map((r) => r.id)); const by = new Map();
+  for (const v of db.visits) { if (v.plannedDate < fromIso || v.plannedDate > toIso || v.status === 'aflyst' || v.status === 'forgaeves' || isOther(v) || free.has(v.routeId)) continue; if (!by.has(v.plannedDate)) by.set(v.plannedDate, []); by.get(v.plannedDate).push(v); }
+  return by;
+}
+/** Må besøget samles på en anden dag? Ikke, hvis det er lagt eller flyttet i hånden, meldt udsat eller registreret. */
+const looseOn = (db) => { const ags = new Set(db.agreements.map((a) => a.id)); return (v) => v.status === 'planlagt' && !v.manual && !v.flag && !D.handMoved(v) && ags.has(v.agreementId); };
 /**
  * Korte dage, der kan samles på tidligere dage KUN DENNE GANG (rytmen ændres ikke). En kort dag foreslås kun, hvis hele dagen kan tømmes: hvert besøg
  * rykkes højst `back` kalenderdage frem i planen til en åben dag, der i forvejen har arbejde, og ingen modtagerdag kommer over capMin. Helst én modtagerdag.
@@ -1392,10 +1400,9 @@ export function overCapDays(db, dates, capMin, measure = {}) {
  * og kapaciteten er regnet, som om alle tidligere forslag er godkendt. → [{ date, total, save, parts: [{ to, ids, before, after }] }]. Ændrer intet.
  */
 export function shortDayProposals(db, { fromIso, toIso, minDay = 360, capMin = 540, back = 4, measure = {} }) {
-  const { isOther = () => false } = measure; const closed = db.closedDays || []; const free = new Set(db.routes.filter(freeRoute).map((r) => r.id));
-  const by = new Map(); for (const v of db.visits) { if (v.plannedDate < fromIso || v.plannedDate > toIso || v.status === 'aflyst' || v.status === 'forgaeves' || isOther(v) || free.has(v.routeId)) continue; if (!by.has(v.plannedDate)) by.set(v.plannedDate, []); by.get(v.plannedDate).push(v); }
+  const closed = db.closedDays || []; const by = liveDays(db, fromIso, toIso, measure);
   const T = (vs, d) => dayTotals({ ...db, visits: vs.map((v) => (v.plannedDate === d ? v : { ...v, plannedDate: d })) }, d, d, measure)[d]?.total || 0;
-  const loose = (v) => v.status === 'planlagt' && !v.manual && !v.flag && !D.handMoved(v) && db.agreements.some((a) => a.id === v.agreementId);
+  const loose = looseOn(db);
   const out = [];
   for (const d of [...by.keys()].sort()) { // stigende dato: en modtagerdag er altid behandlet før og tømmes derfor ikke selv bagefter
     const vs = by.get(d); const total = T(vs, d); if (total >= minDay || !vs.every(loose)) continue;
@@ -1418,8 +1425,10 @@ export function shortDayProposals(db, { fromIso, toIso, minDay = 360, capMin = 5
 /** Gennemfør ét forslag. Kontrollerer først mod kalenderen, som den er nu; er noget ændret, sker der intet (fejl). Returnerer fortryd-data. */
 export function collectShortDay(db, user, p, opts) {
   require_(user, 'visit.move'); const day = p.parts.flatMap((q) => q.ids).map((id) => db.visits.find((v) => v.id === id));
-  const ok = day.every((v) => v?.plannedDate === p.date && v.status === 'planlagt' && !v.flag && !D.handMoved(v)) && p.parts.every((q) => { const ids = new Set(q.ids);
-    return !D.isClosedDay(q.to, db.closedDays || []) && (dayTotals({ ...db, visits: db.visits.map((v) => (ids.has(v.id) ? { ...v, plannedDate: q.to } : v)) }, q.to, q.to, opts.measure)[q.to]?.total || 0) <= (opts.capMin ?? 540); });
+  // samme krav som i forslaget: netop disse besøg udgør hele dagen, de må flyttes, og hver modtagerdag er åben, inden for grænsen, i brug og ikke for fuld
+  const by = liveDays(db, opts.fromIso, opts.toIso, opts.measure); const src = by.get(p.date) || [], all = new Set(day.map((v) => v?.id)), loose = looseOn(db);
+  const ok = src.length === day.length && src.every((v) => all.has(v.id) && loose(v)) && p.parts.every((q) => { const ids = new Set(q.ids);
+    return by.has(q.to) && q.to < p.date && D.diffDays(q.to, p.date) <= (opts.back ?? 4) && !D.isClosedDay(q.to, db.closedDays || []) && (dayTotals({ ...db, visits: db.visits.map((v) => (ids.has(v.id) ? { ...v, plannedDate: q.to } : v)) }, q.to, q.to, opts.measure)[q.to]?.total || 0) <= (opts.capMin ?? 540); });
   if (!ok) throw new Error('Kalenderen er ændret imens – se forslagene igen');
   const before = day.map((v) => structuredClone(v)); for (const q of p.parts) for (const id of q.ids) moveVisit(db, user, id, q.to, 'keep');
   for (const d of [p.date, ...p.parts.map((q) => q.to)]) if (db.dayPlans?.[d]) delete db.dayPlans[d];

@@ -2300,7 +2300,7 @@ document.addEventListener('click', async (e) => {
         try { (ui._collectUndo ||= []).push(S.collectShortDay(db, ui.user, p, collectOpts(optState()))); } catch (er) { toast(er.message); break; }
         ui._google = {}; save(); render(); toast(`${fmt(p.date)} er samlet – ${vs.length} besøg flyttet`);
         const to = new Map(vs); return collectSms([...to].map(([x]) => db.visits.find((v) => v.id === x))); }
-      case 'collectUndo': { const u = ui._collectUndo?.pop(); if (!u) return; const n = S.undoCollect(db, ui.user, u); toast(`${n} af ${u.before.length} besøg er lagt tilbage til ${fmt(u.date)}${n < u.before.length ? ' – resten er ændret siden' : ''}`); break; }
+      case 'collectUndo': { const u = ui._collectUndo?.pop(); if (!u) return; const n = S.undoCollect(db, ui.user, u); toast(`${n} af ${u.before.length} besøg er lagt tilbage til ${fmt(u.date)}${n < u.before.length ? ' – resten er ændret siden' : ''}` + overCapNote([u.date])); break; }
       case 'optUndoForget': if (!confirm('Glem muligheden for at fortryde? (Backup-filen kan stadig gendannes.)')) return; await KV.del('vindue-optops'); await KV.del('vindue-optundo'); await KV.del('vindue-optorig'); await KV.del('vindue-optafter'); ui._optOps = []; ui._optLegacy = null; break;
       case 'newCustomer': return customerForm();
       case 'fitCustomer': return fitDialog();
