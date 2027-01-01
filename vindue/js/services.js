@@ -1385,6 +1385,63 @@ export function overCapDays(db, dates, capMin, measure = {}) {
   return out;
 }
 
+/** Dagenes besøg, som de tæller i kalenderen (uden aflyste og uden ruter, der udføres af andre). */
+function liveDays(db, fromIso, toIso, { isOther = () => false } = {}) {
+  const free = new Set(db.routes.filter(freeRoute).map((r) => r.id)); const by = new Map();
+  for (const v of db.visits) { if (v.plannedDate < fromIso || v.plannedDate > toIso || v.status === 'aflyst' || v.status === 'forgaeves' || isOther(v) || free.has(v.routeId)) continue; if (!by.has(v.plannedDate)) by.set(v.plannedDate, []); by.get(v.plannedDate).push(v); }
+  return by;
+}
+/** Må besøget samles på en anden dag? Ikke, hvis det er lagt eller flyttet i hånden, meldt udsat eller registreret. */
+const looseOn = (db) => { const ags = new Set(db.agreements.map((a) => a.id)); return (v) => v.status === 'planlagt' && !v.manual && !v.flag && !D.handMoved(v) && ags.has(v.agreementId); };
+/**
+ * Korte dage, der kan samles på tidligere dage KUN DENNE GANG (rytmen ændres ikke). En kort dag foreslås kun, hvis hele dagen kan tømmes: hvert besøg
+ * rykkes højst `back` kalenderdage frem i planen til en åben dag, der i forvejen har arbejde, og ingen modtagerdag kommer over capMin. Helst én modtagerdag.
+ * Dage med besøg, der er lagt eller flyttet i hånden, meldt udsat eller registreret, røres ikke. Forslagene er uafhængige: en modtagerdag tømmes ikke selv,
+ * og kapaciteten er regnet, som om alle tidligere forslag er godkendt. → [{ date, total, save, parts: [{ to, ids, before, after }] }]. Ændrer intet.
+ */
+export function shortDayProposals(db, { fromIso, toIso, minDay = 360, capMin = 540, back = 4, measure = {} }) {
+  const closed = db.closedDays || []; const by = liveDays(db, fromIso, toIso, measure);
+  const T = (vs, d) => dayTotals({ ...db, visits: vs.map((v) => (v.plannedDate === d ? v : { ...v, plannedDate: d })) }, d, d, measure)[d]?.total || 0;
+  const loose = looseOn(db);
+  const out = [];
+  for (const d of [...by.keys()].sort()) { // stigende dato: en modtagerdag er altid behandlet før og tømmes derfor ikke selv bagefter
+    const vs = by.get(d); const total = T(vs, d); if (total >= minDay || !vs.every(loose)) continue;
+    const to = [...by.keys()].filter((t) => t < d && D.diffDays(t, d) <= back && !D.isClosedDay(t, closed)).sort(); if (!to.length) continue;
+    const was = new Map(to.map((t) => [t, T(by.get(t), t)])); let plan = null;
+    for (const t of to) { const after = T([...by.get(t), ...vs], t); if (after <= capMin && (!plan || after - was.get(t) < plan.cost)) plan = { cost: after - was.get(t), days: new Map([[t, vs]]) }; }
+    if (!plan) { // del dagen: den længste adresse først, hver på den dag, hvor den koster mindst
+      const grp = new Map(); for (const v of vs) grp.set(v.addressId, [...(grp.get(v.addressId) || []), v]); const days = new Map(); let ok = true, cost = 0; const w = (g) => g.reduce((s, v) => s + D.visitMin(v), 0);
+      for (const g of [...grp.values()].sort((a, b) => w(b) - w(a))) { let best = null;
+        for (const t of to) { const now = [...by.get(t), ...(days.get(t) || [])]; const b = T(now, t), a = T([...now, ...g], t); if (a <= capMin && (!best || a - b < best.c)) best = { t, c: a - b }; }
+        if (!best) { ok = false; break; } days.set(best.t, [...(days.get(best.t) || []), ...g]); cost += best.c; }
+      if (ok) plan = { cost, days };
+    }
+    if (!plan || plan.cost > total) continue; // samlet må det ikke tage længere tid end den korte dag selv
+    const parts = [...plan.days].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([t, xs]) => { const all = [...by.get(t), ...xs.map((v) => ({ ...v, plannedDate: t }))]; by.set(t, all); return { to: t, ids: xs.map((v) => v.id), before: was.get(t), after: T(all, t) }; });
+    by.delete(d); out.push({ date: d, total, save: Math.round(total - plan.cost), parts });
+  }
+  return out;
+}
+/** Gennemfør ét forslag. Kontrollerer først mod kalenderen, som den er nu; er noget ændret, sker der intet (fejl). Returnerer fortryd-data. */
+export function collectShortDay(db, user, p, opts) {
+  require_(user, 'visit.move'); const day = p.parts.flatMap((q) => q.ids).map((id) => db.visits.find((v) => v.id === id));
+  // samme krav som i forslaget: netop disse besøg udgør hele dagen, de må flyttes, og hver modtagerdag er åben, inden for grænsen, i brug og ikke for fuld
+  const by = liveDays(db, opts.fromIso, opts.toIso, opts.measure); const src = by.get(p.date) || [], all = new Set(day.map((v) => v?.id)), loose = looseOn(db);
+  const ok = src.length === day.length && src.every((v) => all.has(v.id) && loose(v)) && p.parts.every((q) => { const ids = new Set(q.ids);
+    return by.has(q.to) && q.to < p.date && D.diffDays(q.to, p.date) <= (opts.back ?? 4) && !D.isClosedDay(q.to, db.closedDays || []) && (dayTotals({ ...db, visits: db.visits.map((v) => (ids.has(v.id) ? { ...v, plannedDate: q.to } : v)) }, q.to, q.to, opts.measure)[q.to]?.total || 0) <= (opts.capMin ?? 540); });
+  if (!ok) throw new Error('Kalenderen er ændret imens – se forslagene igen');
+  const before = day.map((v) => structuredClone(v)); for (const q of p.parts) for (const id of q.ids) moveVisit(db, user, id, q.to, 'keep');
+  for (const d of [p.date, ...p.parts.map((q) => q.to)]) if (db.dayPlans?.[d]) delete db.dayPlans[d];
+  audit(db, user.id, 'day.collect', p.date, { to: p.parts.map((q) => q.to), n: day.length });
+  return { date: p.date, before, after: before.map((v) => JSON.stringify(db.visits.find((x) => x.id === v.id))) };
+}
+/** Fortryd en samling: kun besøg, der ikke er ændret siden, lægges tilbage. → antal lagt tilbage */
+export function undoCollect(db, user, u) {
+  require_(user, 'visit.move'); let n = 0; const days = new Set([u.date]);
+  u.before.forEach((v, k) => { const i = db.visits.findIndex((x) => x.id === v.id); if (i < 0 || JSON.stringify(db.visits[i]) !== u.after[k]) return; days.add(db.visits[i].plannedDate); db.visits[i] = v; n++; });
+  for (const d of days) if (db.dayPlans?.[d]) delete db.dayPlans[d]; audit(db, user.id, 'day.collectUndo', u.date, { n }); return n;
+}
+
 /** Faktiske datoer i [fromIso, toIso], hvor arbejdet FØR kørsel allerede er over capMin (fx bevidste manuelle valg). Det er tilladt –
  *  appen advarer uden at blokere, og optimeringen må ikke gøre dem værre (optApplyCheck). Samme mål som kalenderens dagsskøn
  *  (dayTotals: tillæg tæller med, ét stop pr. adresse). [{ date, work, over }] */

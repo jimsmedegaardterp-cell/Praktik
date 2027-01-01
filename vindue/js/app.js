@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-01 #150';
+export const VERSION = '2027-01-01 #151';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -679,6 +679,8 @@ function bulkDialog(vs, title, presetDate) {
     if (f.sms && vs.length && f.mode !== 'udfoert') setTimeout(() => smsListDialog(vs, f.mode === 'skip' ? null : f.date), 50);
   });
 }
+/** Efter en samling: SMS-liste med kundens nye dato (kan springes over). */
+function collectSms(vs) { smsListDialog(vs, null, 'Giv kunderne besked om den nye dato?', 'Hej {navn}. Vi kommer og pudser dine vinduer {dato} i stedet for den planlagte dag. Svar hvis det ikke passer. Mvh. Sindal Vinduespolering'); }
 /** Liste med ét tryk pr. kunde → åbner telefonens SMS-app. Logges på kundekortet. */
 function smsListDialog(visits, newDate, title, tplOverride, varsel = false) {
   const tpl = tplOverride || (newDate ? db.templates.aflyst : 'Hej {navn}. Vi må desværre aflyse vinduespudsningen {dato}. Vi kommer igen ved næste planlagte besøg. Mvh. Sindal Vinduespolering');
@@ -1521,6 +1523,7 @@ function optimView() {
     ${res.moves.map((m) => `<tr><td><input type="checkbox" data-optmove="${esc(m.key)}" ${o.off?.has(m.key) ? '' : 'checked'}></td><td>${esc(cust(m.customerId)?.name)}</td><td class="small">${esc(addr(m.addressId)?.street)}</td><td>${o.free ? '' : esc(route(m.fromRoute)?.name) + ' '}${fmt(D.plannedFor(m.fromDate, db.closedDays))}</td><td><b>${o.free ? '' : esc(route(m.toRoute)?.name) + ' '}${fmt(D.plannedFor(m.toDate, db.closedDays))}</b>${m.phase ? (() => { const iv = db.agreements.find((a) => a.id === m.agreementIds[0])?.intervalWeeks || 8; return ` <span class="pill warn" title="Kunden lægges på en anden af rutens omgange – derefter normal rytme">⇄ skifter uge: én gang ${Math.round((iv * 7 + m.shift) / 7)} uger efter forrige besøg</span>`; })() : ''}</td><td style="text-align:right">${m.shift > 0 ? '+' : ''}${m.shift}</td></tr>`).join('')}
     </table></div>
     <div class="row" style="margin-top:10px"><span class="sp small mute">${o.backupOk ? 'Gennemfør flytter de markerede kunder permanent. Kan fortrydes her bagefter, og backup-filen kan altid gendannes.' : 'Kontrollér backup-filen (trin 1) før du kan gennemføre.'}</span><button class="pri" data-act="optApply" ${!o.backupOk || !(sel.length || o.routeMoves?.some((m) => !o.routeOff.has(m.key))) || o.busy ? 'disabled' : ''}>✅ Gennemfør</button></div></div>` : ''}
+  ${res ? '' : collectCard(o)}
   ${optWhyCard(o, sel)}
   <div class="card"><h3>4. Byg nye faste ruter ud fra kalenderen</h3><p class="small mute">Efter "Gennemfør" kan kunderne ligge på mange forskellige dage for samme rute. Her laves én fast rute pr. dag i rytmen, med områdenavn og bedste rækkefølge. Datoerne ændres ikke.</p><button data-act="rebuildRoutes">🧩 Byg ruter ud fra kalenderen …</button></div>`;
   const bk = document.getElementById('optBk'); if (bk) bk.onchange = async (e) => { const f = e.target.files[0]; if (!f) return;
@@ -1545,6 +1548,18 @@ const optLoadUndo = () => Promise.all([KV.get('vindue-optops'), KV.get('vindue-o
   ops = (ops || []).filter((x) => x.delta?.v === 2); ui._optOps = ops.map((x) => ({ at: x.at, kind: x.kind })); ui._optLegacy = !ops.length && legacy?.at ? { at: legacy.at } : null; softRender(); }).catch(() => {});
 optLoadUndo();
 /** "Hvorfor blev kunden (ikke) flyttet?" – årsager og hver mulig flytning med gevinst/tab. */
+/** Korte dage de næste uger, som kan samles på en tidligere dag – kun denne gang. Jim godkender hver enkelt. */
+const COLLECT_WEEKS = 6;
+const collectOpts = (o) => { const f = D.addDays(todayIso(), 1); return { fromIso: f, toIso: D.addDays(f, COLLECT_WEEKS * 7 - 1), minDay: optMinH(o) * 60, capMin: S.hardCapMin(o.maxH), back: o.back, measure: { start: startPoint(), factor: db.settings.driveFactor || 1, stopMin: Number(db.settings.stopMin) || 0, isOther } }; };
+function collectCard(o) {
+  const co = collectOpts(o); // beregnes kun igen, når noget på dagene er ændret
+  const key = JSON.stringify([co, db.closedDays, db.visits.filter((v) => v.plannedDate >= co.fromIso && v.plannedDate <= co.toIso).map((v) => [v.id, v.plannedDate, v.status, v.durationMin, v.extras?.length, v.manual, !!v.flag, v.routeId, v.addressId, v.history?.length]), db.addresses.reduce((t, x) => t + (x.lat || 0) + (x.lng || 0), 0)]);
+  if (ui._collectKey !== key) { ui._collect = S.shortDayProposals(db, co); ui._collectKey = key; } const ps = ui._collect; const told = new Set(db.smsMessages.filter((m) => m.clientRef?.startsWith('varsel:')).map((m) => m.clientRef.slice(7))); const h = (m) => D.hm(Math.round(m)); const u = ui._collectUndo?.at(-1);
+  return `<div class="card"><h3>Korte dage, der kan samles</h3><p class="small mute">De næste ${COLLECT_WEEKS} uger: dage under ${optMinH(o)} t, der kan lægges ind på tidligere dage <b>kun denne gang</b>. Kunden kommer højst ${o.back} dage før, ingen dag går over ${D.hm(S.hardCapMin(o.maxH))}, og rytmen ændres ikke. Vil du også optimere, så gør det først: besøg, der er samlet her, ligger fast bagefter.</p>
+    ${u ? `<p class="small">✓ ${fmt(u.date)} er samlet. <button class="small" data-act="collectUndo">↩ Fortryd</button></p>` : ''}
+    ${ps.map((p, i) => { const ids = p.parts.flatMap((q) => q.ids), n = ids.filter((x) => told.has(x)).length;
+      return `<div class="row" style="border-top:1px solid var(--line);padding:8px 0"><div class="sp"><b>${fmt(p.date)}</b> (${h(p.total)}, ${ids.length} besøg) → ${p.parts.map((q) => `<b>${fmt(q.to)}</b>${p.parts.length > 1 ? ` ${q.ids.length} besøg` : ''} <span class="small">${h(q.before)} → ${h(q.after)}</span>`).join(' · ')}<div class="small mute">${fmt(p.date)} bliver fri · sparer ca. ${h(p.save)} kørsel${n ? ` · <span class="warn-t">⚠ ${n} har allerede fået SMS om datoen</span>` : ''}</div></div><button class="pri" data-act="collectDay" data-i="${i}">Saml</button></div>`; }).join('') || '<p class="mute">Ingen korte dage kan samles lige nu.</p>'}</div>`;
+}
 function optWhyCard(o, sel) {
   const q = (o.whyQ || '').toLowerCase(); const h = (m) => D.hm(Math.round(m));
   const hits = q.length >= 2 ? db.customers.filter((c) => !c.deleted && (c.name.toLowerCase().includes(q) || db.addresses.some((a) => a.customerId === c.id && a.street.toLowerCase().includes(q)))).slice(0, 8) : [];
@@ -2281,6 +2296,11 @@ document.addEventListener('click', async (e) => {
         if (r.conflicts.length) { const by = {}; for (const c of r.conflicts) by[c.kind] = (by[c.kind] || 0) + 1;
           alert(`Fortrudt. ${r.conflicts.length} ting var ændret bagefter og er bevaret, som de er: ${Object.entries(by).map(([k, n]) => `${n} ${k}`).join(', ')}.\n\nSe dem i kalenderen, hvis noget skal rettes i hånden.`); }
         location.reload(); return; }
+      case 'collectDay': { const p = ui._collect?.[+b.dataset.i]; if (!p) return; const vs = p.parts.flatMap((q) => q.ids.map((x) => [x, q.to])); if (!confirm(`Saml ${fmt(p.date)} på ${p.parts.map((q) => fmt(q.to)).join(' og ')}? ${vs.length} besøg flyttes, kun denne gang.`)) return;
+        try { (ui._collectUndo ||= []).push(S.collectShortDay(db, ui.user, p, collectOpts(optState()))); } catch (er) { toast(er.message); break; }
+        ui._google = {}; save(); render(); toast(`${fmt(p.date)} er samlet – ${vs.length} besøg flyttet`);
+        const to = new Map(vs); return collectSms([...to].map(([x]) => db.visits.find((v) => v.id === x))); }
+      case 'collectUndo': { const u = ui._collectUndo?.pop(); if (!u) return; const n = S.undoCollect(db, ui.user, u); toast(`${n} af ${u.before.length} besøg er lagt tilbage til ${fmt(u.date)}${n < u.before.length ? ' – resten er ændret siden' : ''}` + overCapNote([u.date])); break; }
       case 'optUndoForget': if (!confirm('Glem muligheden for at fortryde? (Backup-filen kan stadig gendannes.)')) return; await KV.del('vindue-optops'); await KV.del('vindue-optundo'); await KV.del('vindue-optorig'); await KV.del('vindue-optafter'); ui._optOps = []; ui._optLegacy = null; break;
       case 'newCustomer': return customerForm();
       case 'fitCustomer': return fitDialog();
