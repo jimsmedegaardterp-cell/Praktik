@@ -111,3 +111,8 @@ test('invariant, to enheder: samtidige og overlappende faktureringer, tabte svar
   }
   assert.ok(conflicts > 20 && busy > 20, `testen skal ramme låsen (${conflicts} konflikter, ${busy} optaget)`);
 });
+
+test('createInvoiceDraft oplyser, om dokumentet blev oprettet nu eller fandtes i forvejen', async () => {
+  const rest = fakeRest(); const call = serve(rest); const go = (i) => call('createInvoiceDraft', draft('SV-f', ['v1'], { idem: i }));
+  assert.equal((await go('1')).found, false); assert.equal((await go('2')).found, true); rest.book(1); const b = await go('3'); assert.deepEqual([b.invoiceNumber, b.found], [100, true]);
+});
