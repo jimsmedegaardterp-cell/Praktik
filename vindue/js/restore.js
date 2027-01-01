@@ -4,7 +4,7 @@
 //  - kunder/adresser/aftaler/ruter, som de hører til, hvis backuppen ikke har dem
 //  - GDPR-sletninger (persondata må ikke komme tilbage), log, noter og SMS samt opsætningen af e-conomic
 import { resolveConflict, dropReplacedOccurrence } from './sync.js';
-import { linkHoldsVisits } from './domain.js';
+import { linkHoldsVisits, undoes } from './domain.js';
 
 const registered = (v) => !!v && v.status !== 'planlagt';
 const lastAt = (v) => [v.completion?.at, ...(v.history || []).map((h) => h.at)].filter(Boolean).map(String).sort().pop() || '';
@@ -27,6 +27,7 @@ export function restoreBackup(cur, backup) {
   // besøg: en registrering tabes ikke; er begge registreret, vinder den seneste
   const bv = byId(db.visits); const cv = byId(cur.visits); const billed = new Set(db.invoiceLinks.flatMap((l) => l.visitIds || [])); const late = [];
   for (const v of cur.visits || []) { const b = bv.get(v.id);
+    if (undoes(v, b)) { bv.set(v.id, v); if (cur.vdraft?.[v.id]) (db.vdraft ||= {})[v.id] = cur.vdraft[v.id]; continue; } // fortrudt siden backuppen
     if (registered(v) ? !registered(b) || lastAt(v) >= lastAt(b) : !b && billed.has(v.id)) { if (!registered(b)) { kept.visits++; late.push(v); } bv.set(v.id, v); } }
   db.visits = [...bv.values()];
 

@@ -165,6 +165,25 @@ export function completeVisit(visit, { result, opId, by, at, note = '', price, c
   return { visit: next, changed: true };
 }
 
+/** Hvorfor kan registreringen ikke fortrydes? null = den kan. Et link med fejl blokerer også: ved timeout kan kladden findes i e-conomic. */
+export function undoBlock(visit, invoiceLinks = []) {
+  if (!visit?.completion || !FINAL.has(visit.status)) return 'Besøget er ikke registreret';
+  const l = invoiceLinks.find((x) => x.visitIds.includes(visit.id) && x.status !== 'erstattet' && !isReleased(x)); if (!l) return null;
+  return l.status === 'fejl' ? 'En faktura for besøget fejlede, og den kan findes i e-conomic. Få den afklaret under Fakturering først.' : l.status === 'afventer' ? 'En faktura for besøget er ved at blive oprettet.' : 'Besøget er på en faktura. Ret det i e-conomic (kreditnota eller slet kladden).';
+}
+/** Fortryd en registrering: besøget bliver planlagt igen. Historikken gemmer præcis hvilken registrering, så synk kan skelne den fra en ny. → { visit, draft } */
+export function undoVisit(visit, { by, at, reason = '' }) {
+  const { completion: c, split, extras, ...rest } = visit;
+  const draft = { ...(extras?.length ? { extras } : {}), ...(split?.length ? { split } : {}) };
+  return { draft, visit: { ...rest, status: 'planlagt', price: c.originalPrice ?? visit.price, completion: null,
+    history: [...visit.history, { at, by, action: 'fortrudt', undone: visit.status, op: c.opId ?? null, opAt: c.at, price: visitTotal(visit), note: reason }] } };
+}
+/** Er netop registreringen på b fortrudt på a? (en ny registrering har et nyt tidspunkt og er ikke ramt) */
+export const undoes = (a, b) => !!a && !!b?.completion && (a.history || []).some((h) => h.action === 'fortrudt' && h.opAt === b.completion.at && h.op === (b.completion.opId ?? null));
+/** Fortrudte besøg, som alligevel er kommet på en faktura (en anden enhed nåede det samtidig). */
+export const undoneInvoiced = (visits, invoiceLinks) => { const held = new Set(invoiceLinks.filter(linkHoldsVisits).flatMap((l) => l.visitIds));
+  return visits.filter((v) => held.has(v.id) && !isBillable(v) && (v.history || []).some((h) => h.action === 'fortrudt')); };
+
 /** Admin-rettelse: altid sporbar, og ikke tilladt når besøget allerede er knyttet til en faktura. */
 export function correctVisit(visit, { by, at, status, price, reason }, invoiceLinks = []) {
   if (!reason) throw new Error('Rettelse kræver begrundelse');

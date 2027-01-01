@@ -3,6 +3,7 @@
 // Konflikt: hver skrivning er betinget af den version (updated_at), enheden sidst så (compare-and-swap). Er posten ændret på
 // serveren imens, flettes den efter faste regler (fx: en faktisk udførelse overskrives aldrig af planlægning eller udsættelse),
 // og konflikten logges med begge versioner (state.conflicts på enheden; appen skriver dem også i auditloggen på serveren).
+import { undoes } from './domain.js';
 
 // Samlinger der er lister med id
 const LISTS = { customers: 'customer', addresses: 'address', agreements: 'agreement', routes: 'route', employees: 'employee', visits: 'visit',
@@ -134,6 +135,8 @@ export function resolveConflict(local, server) {
   const L = local.deleted ? null : local.data; const Sv = !server || server.deleted ? null : server.data;
   if (!Sv && !L) return { take: 'server', note: 'slettet begge steder' };
   if (local.kind === 'visit') {
+    if (undoes(L, Sv)) return { take: 'local', data: { ...L, history: mergeHistory(Sv.history, L.history) }, deleted: false, note: `registreringen "${Sv.status}" er fortrudt af admin` };
+    if (undoes(Sv, L)) return { take: 'server', note: `registreringen "${L.status}" er fortrudt af admin` };
     const rl = rank(L), rs = rank(Sv);
     const withHist = (win, other) => ({ ...win, history: mergeHistory(other?.history, win.history) });
     if (rl === rs && rl >= 2) return canon(Sv.completion) === canon(L.completion) && Sv.status === L.status
@@ -294,7 +297,7 @@ export class SyncEngine {
           // version beholdes. (Kendes posten ikke fra før, er rækken på serveren enhedens egen; ellers afgør tidspunktet.) Et registreret
           // besøg viger dog aldrig for et lavere trin, og fakturaer følger altid deres egen regel.
           const w = lost.get(k); const newer = w && !r.deleted && w.h === hash(r.data) && r.kind !== 'invoice' && (!w.ver || Date.parse(sv.updated_at) > w.at)
-            && (r.kind !== 'visit' || visitRank(sv.deleted ? null : sv.data) >= visitRank(r.data));
+            && (r.kind !== 'visit' || !undoes(r.data, sv.data)) && (r.kind !== 'visit' || visitRank(sv.deleted ? null : sv.data) >= visitRank(r.data));
           const m = newer ? { take: 'server', note: 'svaret på enhedens skrivning gik tabt – en nyere ændring fra en anden enhed er beholdt' } : resolveConflict(r, sv);
           this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: m.take, note: m.note, local: r.deleted ? null : r.data, server: sv.deleted ? null : sv.data }, db);
           if (m.take === 'server') {

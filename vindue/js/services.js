@@ -67,6 +67,19 @@ export function registerVisit(db, user, visitId, payload) {
 /** Som registerVisit, men en fejl (fx besøget er fjernet på en anden enhed) bliver til en konflikt, så resten af en samlet handling fortsætter. */
 export function tryRegister(db, user, visitId, payload) { try { return registerVisit(db, user, visitId, payload); } catch (e) { return { changed: false, conflict: e.message }; } }
 
+/** Fortryd en registrering (kun admin). Ekstraopgaver og provision lægges tilbage i kladden, og "Husk næste gang" kommer tilbage. Er lønnen afregnet, giver det en modpost (payrollPending). */
+export function undoRegistration(db, user, visitId, { reason = '' } = {}) {
+  require_(user, 'visit.correct');
+  const i = db.visits.findIndex((v) => v.id === visitId); if (i < 0) throw new Error('Besøg findes ikke');
+  const v = db.visits[i]; const why = D.undoBlock(v, db.invoiceLinks); if (why) throw new Error(why);
+  const { visit, draft } = D.undoVisit(v, { by: user.id, at: now(), reason });
+  const from = v.history.map((h) => h.action).lastIndexOf(v.status); const used = v.history.slice(from + 1).find((h) => h.action === 'husk')?.note; // noten, som netop denne registrering brugte
+  const c = db.customers.find((x) => x.id === v.customerId); if (used && c && !String(c.rememberNext || '').includes(used)) c.rememberNext = [used, c.rememberNext].filter(Boolean).join(' · ');
+  db.visits[i] = visit; db.vdraft ||= {}; if (Object.keys(draft).length) db.vdraft[visitId] = draft; else delete db.vdraft[visitId];
+  audit(db, user.id, 'visit.undo', visitId, { from: v.status, total: D.visitTotal(v), completedBy: v.completion.by, completedAt: v.completion.at, reason });
+  return visit;
+}
+
 /**
  * Færdigmelding af en hel rute (som i SkvizBiz). entries: [{ visitId, result, cashAmount, service, note, split }]
  * result 'aaben' = ikke udført endnu (røres ikke). opId er fast pr. besøg → gentagelse giver ingen dobbeltregistrering.
@@ -164,6 +177,9 @@ async function approveInvoicesNow(db, user, visitIds, economic, { perCustomer } 
       // findes de der (kladde/bogført) eller kan det ikke afgøres, beholdes de, og deres besøg tages ud af gruppen; ellers erstattes de.
       const blocked = await settleOverlapping(db, user, g.map((v) => v.id), economic);
       if (blocked.size) { g = g.filter((v) => !blocked.has(v.id)); if (!g.length) continue; key = D.idempotencyKey(g.map((v) => v.id)); link = byKey(key); }
+      // ventede vi på nettet, kan en registrering være fortrudt imens → besøget faktureres ikke
+      const live = g.filter((v) => { const x = db.visits.find((y) => y.id === v.id); return x && D.isBillable(x); });
+      if (live.length < g.length) { g = live; if (!g.length) continue; key = D.idempotencyKey(g.map((v) => v.id)); link = byKey(key); }
     }
     if (link && link.status !== 'fejl') { results.push(link); continue; }
     if (!link) { link = { id: newLinkId(db, key), idempotencyKey: key, customerId: g[0].customerId, visitIds: g.map((v) => v.id), status: 'afventer', pendingAt: now(), createdAt: now(), attempts: 0 }; db.invoiceLinks.push(link); }

@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-01 #146';
+export const VERSION = '2027-01-01 #147';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -630,6 +630,7 @@ function visitDialog(id) {
     <p class="small mute">Grundrytme: ${fmt(v.rhythmDate)} · serie #${v.seriesIndex}</p>
     ${infoBoxes(addr(v.addressId), c)}
     ${isAdmin() ? `<div class="row"><button type="button" data-act="obsEdit" data-a="${v.addressId}" data-c="${c.id}">✏ Beskrivelse og OBS</button><button type="button" data-act="moveFromDlg" data-id="${id}">Flyt…</button><button type="button" data-act="cancelVisit" data-id="${id}" class="bad">Aflys</button><button type="button" data-cust="${c.id}">Kundekort</button></div>` : ''}${isFlagged(v) ? `<p class="warn-t small">🔔 Meldt udsat af ${esc(v.flag.byName || '')}${v.flag.note ? ': ' + esc(v.flag.note) : ''}</p>` : ''}
+    ${canUndo(v) ? `<p><button type="button" data-act="undoReg" data-id="${id}">↩ Fortryd registrering</button></p>` : ''}
     <h3>Historik</h3>${v.history.map((h) => `<div class="small">${esc(h.at?.slice?.(0, 16) ?? '')} · ${esc(h.action)} ${h.from ? esc(h.from) + ' → ' + esc(h.to) : ''} ${esc(h.note ?? '')}</div>`).join('') || '<div class="small mute">Ingen</div>'}`, null, 'Luk');
 }
 /** Kunde trukket over i en anden rute: kun denne gang eller fremover på den rute. */
@@ -1206,6 +1207,24 @@ function showFailed(failed, vs) {
   alert(`${failed.length} besøg blev IKKE ændret:\n\n${failed.map((x) => { const v = vs.find((y) => y.id === x.visitId); const ex = S.keepDraft(vdraft()[x.visitId])?.extras || [];
     return `• ${cust(v?.customerId)?.name || 'Ukendt kunde'} ${v ? fmt(v.plannedDate) : ''}: ${x.reason}${ex.length ? `\n   Ekstraopgave, der ikke er registreret: ${ex.map((e) => `${e.text} (${kr(Number(e.price) || 0)})`).join(', ')}` : ''}`; }).join('\n')}`);
 }
+/** Fortryd vises kun for admin, og kun når besøget ikke er på en faktura. */
+const canUndo = (v) => isAdmin() && !D.undoBlock(v, db.invoiceLinks);
+/** Hent det nyeste fra de andre enheder (fx en faktura). false = det lykkedes ikke. */
+async function freshSync() {
+  if (!syncer || gate) return true; for (let i = 0; i < 40 && syncInfo.status === 'syncing'; i++) await new Promise((r) => setTimeout(r, 250));
+  if (syncInfo.status === 'syncing') return false; await doSync(true); return syncInfo.status === 'ok';
+}
+function undoDialog(id) {
+  const v = db.visits.find((x) => x.id === id); const why = D.undoBlock(v, db.invoiceLinks); if (why) return alert(why);
+  const at = v.completion.at; const neverSent = !syncInfo.at || Date.parse(at) > syncInfo.at; const c = cust(v.customerId);
+  openDlg(`<h2>↩ Fortryd "${esc(doneLabel(v))}" – ${esc(c.name)}</h2><p>${fmt(v.plannedDate)} · ${esc(v.service)} · ${kr(D.visitTotal(v))}</p>
+    <p class="small">Besøget bliver planlagt igen og kan registreres på ny.${(v.extras || []).length ? ' Ekstraopgaverne beholdes på besøget.' : ''}${v.payroll ? ' Lønnen er afregnet, så beløbet trækkes fra ved næste afregning.' : ''}${v.completion.cashPaid ? ' <b>Den registrerede kontantbetaling slettes.</b>' : ''}</p>
+    <label><span>Hvorfor? (valgfrit)</span><input name="reason" placeholder="Fx forkert tryk"></label>`, async (f) => {
+    if (!(await freshSync()) && !(neverSent && syncInfo.at)) return 'Kræver net: appen skal først tjekke, om besøget er faktureret på en anden enhed.';
+    const now = db.visits.find((x) => x.id === id); if (now?.completion?.at !== at) return 'Besøget er ændret på en anden enhed imens. Luk, og se det igen.';
+    S.undoRegistration(db, ui.user, id, { reason: f.reason.trim() || 'Forkert tryk' }); save(); doSync(); toast(`${c.name}: registreringen er fortrudt`);
+  }); document.querySelector('#dlgBody button[value=ok]').textContent = 'Fortryd registrering';
+}
 /** Udfør beslutninger for besøg: [{ v, d }] → { done, moved, conflicts } */
 function applyDecisions(pairs) {
   const ent = []; let moved = 0; const bad = []; const keep = new Map(); // flyttede besøg beholder ekstraopgaver og ændret opgave
@@ -1321,7 +1340,7 @@ function ruter() {
           ${a.access ? `<div class="small mute">🔑 ${esc(a.access)}</div>` : ''}${a.obs ? `<div class="small warn-t"><b>⚠ ${esc(a.obs)}</b></div>` : ''}${c.rememberNext ? `<div class="small warn-t">⚠ ${esc(c.rememberNext)}</div>` : ''}${c.callBefore ? '<div class="small warn-t">📞 Ring før besøg</div>' : ''}
           ${(a.photos || []).length ? `<div class="thumbs">${a.photos.map((ph) => `<img src="${ph.src}" data-act="photo" data-src="${ph.id}" data-a="${a.id}" alt="">`).join('')}</div>` : ''}
           <div class="noprint">${extrasHtml(v, d, done)}</div></td>
-        <td>${done ? `<span class="pill ${v.status === 'udfoert' || v.status === 'delvis' ? 'ok' : 'warn'}">${esc(doneLabel(v))}</span>` : statusSeg(v, res)}
+        <td>${done ? `<span class="pill ${v.status === 'udfoert' || v.status === 'delvis' ? 'ok' : 'warn'}">${esc(doneLabel(v))}</span>${canUndo(v) ? ` <button type="button" class="link small noprint" data-act="undoReg" data-id="${v.id}">↩ Fortryd</button>` : ''}` : statusSeg(v, res)}
           ${!done && res === 'kontant' ? `<div class="sub"><input type="number" min="0" step="1" class="cash" data-cash="${v.id}" value="${d.cashAmount ?? ''}" placeholder="${kr(Math.round(D.visitTotal({ ...v, extras: d.extras }) * 1.25))}"> <span class="small mute">kontant</span></div>` : ''}
           ${!done && res === 'spring' ? `<div class="sub"><select data-skip="${v.id}">${skipOptions(v, d)}</select>${d.skip === 'move' || d.skip === 'shift' ? `<input type="date" data-mdate="${v.id}" value="${d.moveDate || ''}">` : ''}</div>` : ''}</td>
         <td class="hide-m">${done ? `<span class="small">${esc(v.service)} · ${kr(D.visitTotal(v))}</span>` : `<select data-svc="${v.id}">${[...new Set([d.service || v.service, ...custServices(v)])].map((x) => `<option value="${esc(x)}" ${x === (d.service || v.service) ? 'selected' : ''}>${esc(x)}</option>`).join('')}<option value="__extra">+ Opret ekstra opgave …</option></select><div class="small mute">${kr(v.price)} · ${D.hm(v.durationMin ?? 15)}</div><div class="small">🧾 Faktura: ${esc(S.invoiceTextFor(db, { ...v, service: d.service || v.service }))}</div>`}</td>
@@ -1569,7 +1588,7 @@ function mobil() {
     return `<div class="stop ${done ? 'done' : ''} ${isNext ? 'next' : ''}" ${isNext ? 'id="nextStop"' : ''}>${isNext ? `<div class="nextbar"><span>Næste kunde</span><a class="btn pri" target="_blank" rel="noopener" href="${mapsDirections(a.street)}">🚗 Navigér hertil</a></div>` : ''}<div class="stop-h"><span class="num">${i + 1}</span><div class="sp"><a class="addr" target="_blank" rel="noopener" href="${mapsDirections(a.street)}">${esc(a.street)}</a><div class="cname">${esc(c.name)}</div></div>${done ? (isFlagged(v) ? `<span class="pill warn">Meldt udsat${isAdmin() ? '' : ' – afventer'}</span>` : `<span class="pill ok">${pending.has(v.id) ? 'Venter på net' : esc(doneLabel(v))}</span>`) : ''}</div>${isFlagged(v) && v.flag.note ? `<div class="small mute">“${esc(v.flag.note)}”</div>` : ''}
       <div class="task">🧽 ${esc(d.service || v.service)}</div>${infoBoxes(a, c)}${!done ? `<div class="row" style="gap:12px">${isAdmin() ? `<button type="button" class="link small" data-act="obsEdit" data-a="${a.id}" data-c="${c.id}">✏ Beskrivelse og OBS</button>` : ''}<button type="button" class="link small" data-act="noteAdd" data-a="${a.id}" data-c="${c.id}">📝 Note til kunden</button></div>` : ''}
       ${(a.photos || []).length ? `<div class="thumbs big">${a.photos.map((ph) => `<img src="${ph.src}" data-act="photo" data-src="${ph.id}" data-a="${a.id}" alt="">`).join('')}</div>` : ''}
-      ${done ? ((v.extras || []).length ? `<div>${extrasHtml(v, d, true)}</div>` : '') : `<div class="extras">${extrasHtml(v, d, false)}</div>${statusBig(v)}`}</div>`; }).join('') || '<p class="mute center">Ingen besøg denne dag.</p>'}`;
+      ${done ? ((v.extras || []).length ? `<div>${extrasHtml(v, d, true)}</div>` : '') + (canUndo(v) ? `<div class="small"><span class="mute">${esc(doneLabel(v))}</span> <button type="button" class="link small" data-act="undoReg" data-id="${v.id}">↩ Fortryd</button></div>` : '') : `<div class="extras">${extrasHtml(v, d, false)}</div>${statusBig(v)}`}</div>`; }).join('') || '<p class="mute center">Ingen besøg denne dag.</p>'}`;
 }
 /** Dagsrute: Udført/Betalt registreres med det samme; Udsæt åbner valg. */
 const isFlagged = (v) => !!(v?.flag && (v.status === 'planlagt' || v.status === 'udsat'));
@@ -1867,6 +1886,11 @@ async function ecoPushDialog(customerId) {
     async () => { await S.pushCustomer(db, ui.user, c.id, ecoApi()); await save(); toast('Kunden er rettet i e-conomic'); });
 }
 /** Arbejde fra en enhed, der var offline, da kundedata blev ryddet – afklares her, før det kan faktureres. */
+function undoneCard() {
+  const xs = isAdmin() ? D.undoneInvoiced(db.visits, db.invoiceLinks) : []; if (!xs.length) return '';
+  return `<div class="card" style="border-color:var(--bad)"><h2>⚠️ Fortrudt, men på en faktura (${xs.length})</h2><p class="small">En anden enhed nåede at fakturere, mens registreringen blev fortrudt. Slet kladden, eller lav en kreditnota i e-conomic.</p>
+    ${xs.map((v) => `<div><a href="#" data-cust="${v.customerId}">${esc(cust(v.customerId)?.name)}</a> · ${fmt(v.plannedDate)} · ${esc(v.service)}</div>`).join('')}</div>`;
+}
 function strandedCard() {
   const xs = isAdmin() ? S.strandedWork(db) : []; if (!xs.length) return '';
   return `<div class="card" style="border-color:var(--bad)"><h2>⚠️ Arbejde, du skal tage stilling til (${xs.length})</h2>
@@ -1879,7 +1903,7 @@ function faktura() {
   const q = invQueue().sort((a, b) => a.completion.at.localeCompare(b.completion.at));
   const links = [...liveLinks()].reverse();
   const drafts = onlyDrafts(); const manual = D.releasedVisits(db.invoiceLinks); const dirty = ecoReal() ? db.customers.filter((c) => c.economicDirty && !c.deleted) : [];
-  $view.innerHTML = ecoTabs() + strandedCard() + overdueCard() + cashCard() + `<div class="card"><div class="row"><h2 class="sp">Faktureringskø (${q.length})</h2><label class="small"><input type="checkbox" id="perC" ${db.settings.perCustomerInvoice ? 'checked' : ''}> Samlefaktura pr. kunde</label></div>
+  $view.innerHTML = ecoTabs() + undoneCard() + strandedCard() + overdueCard() + cashCard() + `<div class="card"><div class="row"><h2 class="sp">Faktureringskø (${q.length})</h2><label class="small"><input type="checkbox" id="perC" ${db.settings.perCustomerInvoice ? 'checked' : ''}> Samlefaktura pr. kunde</label></div>
     ${q.length ? `<table><tr><th><input type="checkbox" id="all" checked></th><th>Udført</th><th>Kunde</th><th class="hide-m">Ydelse</th><th>Af</th><th>Pris</th></tr>${q.map((v) => `<tr><td><input type="checkbox" class="qv" value="${v.id}" checked></td><td>${fmt(v.completion.at.slice(0, 10))}</td><td>${esc(cust(v.customerId).name)}${cust(v.customerId).billTo ? `<div class="small mute">💳 faktureres via ${esc(cust(cust(v.customerId).billTo)?.name)}</div>` : ''}</td><td class="hide-m small">${esc(v.service)}${v.status === 'delvis' ? ' (delvis)' : ''}${v.completion.priceChanged ? ' <span class="pill warn">pris ændret</span>' : ''}${manual.has(v.id) ? ' <span class="pill warn" title="Krediteret eller slettet kladde – faktureres ikke automatisk">kun i hånden</span>' : ''}${v.completion.note ? `<br>💬 ${esc(v.completion.note)}` : ''}</td><td>${esc(emp(v.completion.by)?.name ?? v.completion.by)}<div class="small mute">${esc(PAY[cust(v.customerId).paymentMethod] ?? '')}${v.completion.cashPaid ? ` <span class="pill ok">${v.completion.payMethod === 'mobilepay' ? 'MobilePay' : 'kontant'} modtaget</span>` : ''}</div></td><td>${kr(v.price)}</td></tr>`).join('')}</table>
     <div class="row" style="margin-top:10px"><button class="${ecoReal() ? '' : 'pri'}" data-act="approve">${ecoReal() ? (drafts ? 'Opret kladder for valgte' : 'Fakturér valgte nu') : 'Godkend valgte → opret kladder (øve-udgave)'}</button>${ecoReal() ? '' : `<label class="small"><input type="checkbox" id="fail" ${eco.failNext ? 'checked' : ''}> Simulér timeout ved næste kald</label>`}</div>
     ${ecoReal() ? `<p class="small"><b>Automatisk:</b> færdigmeldte besøg ${drafts ? 'bliver til kladder' : 'faktureres'} af sig selv efter 5 minutter (så fejl kan nå at rettes). Kunder med "samlet pr. måned" faktureres den 1. i næste måned. Det sker, mens appen er åben på ${autoRunnerHtml()}.</p><p class="small mute">${drafts ? '<b>Kun kladder:</b> du kontrollerer og bogfører selv i e-conomic. Appen opdager det og henter betalingsstatus.' : `Fakturaerne bogføres og ${db.settings.economic.sendEmail === false ? '<b>sendes ikke</b> (slået fra under Admin)' : 'sendes pr. mail til kunder med e-mail og "Email"-faktura'}.`} Kontant registrerer du selv i e-conomic (listen ovenfor); bank og MobilePay afstemmes i e-conomic.</p>` : '<p class="small mute">⚠️ e-conomic er ikke forbundet – dette er en øve-udgave uden rigtige fakturaer. Opsætning: Admin → e-conomic.</p>'}` : '<p class="mute">Intet klar til fakturering. Registrér et besøg som udført i 📱 Dagsrute.</p>' + (ecoReal() ? `<p class="small"><b>Automatisk fakturering</b> kører på ${autoRunnerHtml()}.</p>` : '')}</div>
@@ -2273,6 +2297,7 @@ document.addEventListener('click', async (e) => {
       case 'sendSms': { const tx = document.getElementById('smsText'); if (!tx.value.trim()) return; b.disabled = true; const m = await S.sendSms(db, ui.user, { customerId: id, text: tx.value.trim(), clientRef: b.dataset.ref || (b.dataset.ref = S.uid('sms')) }, sms); toast(m.status === 'fejlet' ? 'Fejl: ' + m.error : 'Sendt (mock)'); setTimeout(() => S.markDelivered(db, m.providerId, 'leveret') || save(), 1500); break; }
       case 'visit': return visitDialog(id);
       case 'moveFromDlg': document.getElementById('dlg').close(); return moveDialog(id);
+      case 'undoReg': document.getElementById('dlg').open && document.getElementById('dlg').close(); return undoDialog(id);
       case 'cancelVisit': { const v = db.visits.find((x) => x.id === id); document.getElementById('dlg').close(); return openDlg(`<h2>Aflys besøg ${fmt(v.plannedDate)}</h2><label><span>Årsag</span><input name="note" required></label><label><input type="checkbox" name="notify"> Send SMS til kunden (mock)</label>`, async (f) => { const r = S.tryRegister(db, ui.user, id, { result: 'aflyst', opId: S.uid('op'), note: f.note }); if (r.conflict) return r.conflict; if (f.notify) await S.sendSms(db, ui.user, { customerId: v.customerId, text: `Hej ${cust(v.customerId).name.split(' ')[0]}. Vi må desværre aflyse besøget ${fmt(v.plannedDate)}. Mvh. Sindal Vinduespolering` }, sms); }); }
       case 'wk': ui.weekStart = b.dataset.d === '0' ? mondayOf(todayIso()) : D.addDays(ui.weekStart, +b.dataset.d); break;
       case 'dd': ui.day = D.addDays(ui.day, +b.dataset.d); break;
