@@ -97,6 +97,12 @@ export function seasonRange(months) {
 }
 export function inSeason(agreement, iso) { return !agreement.seasonMonths?.length || agreement.seasonMonths.includes(month(iso)); }
 
+/** Passer historikken med prisen? Før #158 kunne prisen rettes i hånden, uden at en kommende regulering bortfaldt. Så er det den rettede pris, der gælder. */
+export const priceChain = (a) => { const last = (a.priceHistory || []).reduce((m, h) => (!m || h.from >= m.from ? h : m), null); return !last || last.new === a.price; };
+/** Aftalens pris på en dato. a.price er den seneste aftalte pris; er en regulering (priceHistory) endnu ikke trådt i kraft den dag, gælder prisen før den. */
+export function priceAt(a, dateIso) { if (!priceChain(a)) return a.price; let f = null; for (const h of a.priceHistory || []) if (h.from > dateIso && (!f || h.from < f.from)) f = h; return f ? f.old : a.price; }
+/** Reguleringer efter datoen: [{ from, price }] i rækkefølge. */
+export const comingPrices = (a, dateIso) => !priceChain(a) ? [] : [...new Set((a.priceHistory || []).map((h) => h.from).filter((d) => d > dateIso))].sort().map((from) => ({ from, price: priceAt(a, from) }));
 export function generateVisits(agreement, fromIso, toIso_, existing = [], extraClosed = []) {
   if (!agreement.active || !agreement.intervalWeeks) return []; // 0 = "Ikke fast"
   const have = new Set(existing.map((v) => v.id));
@@ -115,7 +121,7 @@ export function generateVisits(agreement, fromIso, toIso_, existing = [], extraC
     out.push({
       id, agreementId: agreement.id, customerId: agreement.customerId, addressId: agreement.addressId,
       routeId: agreement.routeId, seriesIndex: k, rhythmDate: r, plannedDate,
-      status: 'planlagt', price: agreement.price, service: agreement.service, durationMin: agreement.durationMin ?? 15, completion: null, history: [],
+      status: 'planlagt', price: priceAt(agreement, plannedDate), service: agreement.service, durationMin: agreement.durationMin ?? 15, completion: null, history: [],
     });
   }
   return out;
@@ -366,7 +372,7 @@ export function manualVisit(agreement, dateIso, existing = []) {
   const id = `${agreement.id}@${dateIso}`;
   if (existing.some((v) => v.id === id)) throw new Error('Der er allerede booket et besøg den dag');
   return { id, agreementId: agreement.id, customerId: agreement.customerId, addressId: agreement.addressId, routeId: agreement.routeId,
-    seriesIndex: -1, rhythmDate: dateIso, plannedDate: dateIso, status: 'planlagt', price: agreement.price, service: agreement.service,
+    seriesIndex: -1, rhythmDate: dateIso, plannedDate: dateIso, status: 'planlagt', price: priceAt(agreement, dateIso), service: agreement.service,
     durationMin: agreement.durationMin ?? 15, completion: null, history: [], manual: true };
 }
 export const hm = (min) => `${Math.floor(min / 60)}:${String(Math.round(min % 60)).padStart(2, '0')}`;

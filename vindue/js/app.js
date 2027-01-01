@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-01 #157';
+export const VERSION = '2027-01-01 #158';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -140,7 +140,8 @@ function render() {
   if (db?.settings && !gate) { if (isAdmin() && db.settings.holidayShift !== false && !db.settings.holidayShiftFrom) db.settings.holidayShiftFrom = todayIso();
     D.setHolidayShift(db.settings.holidayShift === false ? null : db.settings.holidayShiftFrom || null);
     if (isAdmin() && db.settings.levelStart === undefined) db.settings.levelStart = '2027-01-06'; // aftalt: ny plan (udjævning/optimering) gælder fra 6/1
-    if (isAdmin() && S.replanHolidays(db, todayIso(), levelOpts())) save(); } // flyttede besøg gemmes og synkroniseres
+    if (isAdmin() && S.replanHolidays(db, todayIso(), levelOpts())) save();
+    if (isAdmin() && S.alignPrices(db, todayIso())) save(); } // flyttede besøg gemmes og synkroniseres
   renderUserSelect();
   renderTabs();
   const tag = document.querySelector('.tag'); if (tag) tag.textContent = (db.settings.realData ? 'PROTOTYPE' : 'PROTOTYPE · testdata') + ' · version ' + VERSION;
@@ -221,7 +222,7 @@ function kunder() {
   const sel = rows.filter((x) => ui.kSel.has(x.c.id)); const allSel = rows.length && sel.length === rows.length;
   const selAll = [...ui.kSel].map((id) => cust(id)).filter((c) => c && !c.deleted);
   const sAgs = db.agreements.filter((a) => a.active && ui.kSel.has(a.customerId)); const sYear = sAgs.reduce((s2, a) => s2 + D.annualRevenue(a), 0); const sMin = sAgs.reduce((s2, a) => s2 + (a.durationMin ?? 15), 0);
-  const sRev = sAgs.reduce((s2, a) => s2 + a.price, 0);
+  const sRev = sAgs.reduce((s2, a) => s2 + D.priceAt(a, todayIso()), 0);
   // pr. år: tid og provision vægtes med antal besøg pr. år (som SkvizBiz)
   const sYearMin = sAgs.reduce((s2, a) => s2 + (a.durationMin ?? 15) * D.visitsPerYear(a), 0);
   const sYearProv = sAgs.reduce((s2, a) => s2 + D.annualRevenue(a) * wageRate(a.routeId), 0);
@@ -269,7 +270,7 @@ function kundekort(c) {
       <label class="btn small">📷 Tilføj billede<input type="file" accept="image/*" multiple data-photo="${a.id}" hidden></label></div></div>`).join('')}<button data-act="addAddress" data-id="${c.id}">+ Adresse</button></div>
   </div>
   <div class="card"><h2>Serviceaftaler</h2><table class="stack"><tr><th>Ydelse</th><th>Adresse</th><th>Interval</th><th>Sæson</th><th>Rute</th><th>Pris</th><th>Næste gang</th></tr>
-    ${ags.map((a) => `<tr class="rowlink" data-act="editAgreement" data-id="${a.id}" title="Klik for at rette aftalen"><td>${esc(a.service)}${a.active ? '' : ' <span class="pill">inaktiv</span>'}<div class="small mute">🧾 Faktura: ${esc(a.invoiceText || a.service)}</div></td><td>${esc(addr(a.addressId)?.street)}</td><td>${agrDesc(a)} · ${D.hm(a.durationMin ?? 15)} t</td><td class="small">${a.seasonMonths?.length ? `md. ${D.seasonRange(a.seasonMonths).join('–')}` : 'Hele året'}</td><td>${esc(route(a.routeId)?.name ?? '–')}</td><td>${kr(a.price)}</td><td class="small" style="white-space:nowrap">${(() => { const nv = nextOpen(a.id); return nv ? (nv.plannedDate < todayIso() ? `<span style="color:var(--bad)">${fmt(nv.plannedDate)} ikke færdigmeldt</span>` : 'næste ' + fmt(nv.plannedDate)) : '<span class="mute">ingen planlagt</span>'; })()} <span class="mute">›</span></td></tr>`).join('')}
+    ${ags.map((a) => `<tr class="rowlink" data-act="editAgreement" data-id="${a.id}" title="Klik for at rette aftalen"><td>${esc(a.service)}${a.active ? '' : ' <span class="pill">inaktiv</span>'}<div class="small mute">🧾 Faktura: ${esc(a.invoiceText || a.service)}</div></td><td>${esc(addr(a.addressId)?.street)}</td><td>${agrDesc(a)} · ${D.hm(a.durationMin ?? 15)} t</td><td class="small">${a.seasonMonths?.length ? `md. ${D.seasonRange(a.seasonMonths).join('–')}` : 'Hele året'}</td><td>${esc(route(a.routeId)?.name ?? '–')}</td><td>${kr(D.priceAt(a, todayIso()))}${D.comingPrices(a, todayIso()).length ? `<div class="small mute">${comingTxt(a)}</div>` : ''}</td><td class="small" style="white-space:nowrap">${(() => { const nv = nextOpen(a.id); return nv ? (nv.plannedDate < todayIso() ? `<span style="color:var(--bad)">${fmt(nv.plannedDate)} ikke færdigmeldt</span>` : 'næste ' + fmt(nv.plannedDate)) : '<span class="mute">ingen planlagt</span>'; })()} <span class="mute">›</span></td></tr>`).join('')}
   </table><button data-act="addAgreement" data-id="${c.id}" style="margin-top:8px">+ Aftale</button></div>
   <div class="grid">
     <div class="card"><h2>SMS</h2><div class="msgs">${msgs.map(msgHtml).join('') || '<p class="mute">Ingen beskeder</p>'}</div>
@@ -403,7 +404,7 @@ function bulkCustomers(kind) {
   if (kind === 'price') return priceDialog({ type: 'customers', ids });
   if (kind === 'csv') { const rows = [['Kundenr', 'Navn', 'Adresse', 'Telefon', 'E-mail', 'Gruppe', 'Ydelse', 'Pris ekskl. moms', 'Interval (uger)', 'Rute']];
     for (const c of cs) { const a0 = db.addresses.find((a) => a.customerId === c.id && !a.archived) || db.addresses.find((a) => a.customerId === c.id); const ags = db.agreements.filter((a) => a.customerId === c.id && a.active);
-      for (const ag of ags.length ? ags : [null]) rows.push([c.customerNo || '', c.name, a0?.street || '', c.phone || '', c.email || '', c.group || '', ag?.service || '', ag ? String(ag.price).replace('.', ',') : '', ag?.intervalWeeks ?? '', route(ag?.routeId)?.name || '']); }
+      for (const ag of ags.length ? ags : [null]) rows.push([c.customerNo || '', c.name, a0?.street || '', c.phone || '', c.email || '', c.group || '', ag?.service || '', ag ? String(D.priceAt(ag, todayIso())).replace('.', ',') : '', ag?.intervalWeeks ?? '', route(ag?.routeId)?.name || '']); }
     const csv = rows.map((r) => r.map((x) => `"${String(x).replace(/"/g, '""')}"`).join(';')).join('\r\n');
     const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['﻿' + csv], { type: 'text/csv' })); a.download = `kunder-${todayIso()}.csv`; a.click(); S.audit(db, ui.user.id, 'customers.export', '-', { n }); return; }
   if (kind === 'sms') return openDlg(`<h2>📱 SMS til ${n} kunder</h2><label><span>Besked ({navn} = fornavn)</span><textarea name="text" required rows="4">Hej {navn}. </textarea></label><p class="small mute">Næste skridt: tryk på hver kunde – telefonens SMS-app åbner med teksten.</p>`, (f) => {
@@ -425,8 +426,8 @@ function priceDialog(preset) {
       <label><span>Afrunding</span><select name="round"><option value="1">hele kr</option><option value="5">nærmeste 5 kr</option><option value="0">ingen</option></select></label><label><span>Fra dato</span><input name="from" type="date" value="${iso}"></label></div>
     <label><span>Gælder</span><select name="filter">${preset?.type === 'customers' ? `<option value="customers|">Valgte kunder (${preset.ids.length})</option>` : ''}<option value="all|">Alle aktive aftaler</option>${GROUPS.map((g) => `<option value="group|${esc(g)}">Kundegruppe: ${esc(g)}</option>`).join('')}${db.routes.map((r) => `<option value="route|${r.id}">Rute: ${esc(r.name)}</option>`).join('')}</select></label>
     <div id="pvOut"></div>`, (f) => {
-    const opt = optsOf(f); const { rows } = S.priceAdjust(db, ui.user, opt); if (!rows.length) return 'Ingen aftaler ændres';
-    if (!confirm(`Ændr prisen på ${rows.length} aftaler fra ${fmt(opt.from)}? Planlagte besøg fra datoen får den nye pris.`)) return false;
+    const opt = optsOf(f); if (!opt.from) return 'Vælg en dato'; const { rows } = S.priceAdjust(db, ui.user, opt); if (!rows.length) return 'Ingen aftaler ændres';
+    if (!confirm(`Ændr prisen på ${rows.length} aftaler fra ${fmt(opt.from)}? Besøg fra datoen får den nye pris. Besøg før datoen beholder den gamle, også hvis de bookes senere.`)) return false;
     const r = S.priceAdjust(db, ui.user, { ...opt, apply: true }); save();
     toast(`${r.sum.n} aftaler og ${r.sum.visits} planlagte besøg opdateret`);
     setTimeout(() => priceSmsDialog(r.rows, opt.from), 50);
@@ -449,14 +450,17 @@ function priceSmsDialog(rows, from) {
 }
 /** Næste åbne (planlagte/udsatte) besøg for en aftale */
 const nextOpen = (agId) => db.visits.filter((v) => v.agreementId === agId && (v.status === 'planlagt' || v.status === 'udsat')).sort((x, y) => x.plannedDate.localeCompare(y.plannedDate))[0] || null;
+/** Kommende priser på en aftale, fx "222 kr fra man. 1/2 2027" */
+const comingTxt = (a) => D.comingPrices(a, todayIso()).map((x) => `${kr(x.price)} fra ${fmt(x.from)} ${x.from.slice(0, 4)}`).join(', ');
 function agreementFields(a) {
   const dm = a.durationMin ?? 15;
   return `<label style="display:block"><span>Opgave (beskrivelse af arbejdet – vises i dagsruten)</span><input name="service" value="${esc(a.service ?? 'Vinduespudsning ude')}" style="width:100%;box-sizing:border-box"></label>
   <label style="display:block"><span>🧾 Tekst på faktura (tom = samme som opgaven)</span><input name="invoiceText" value="${esc(a.invoiceText || '')}" placeholder="Vinduesvask" style="width:100%;box-sizing:border-box"></label>
-  <div class="row"><label><span>Pris ekskl. moms</span><input name="price" type="number" min="0" step="1" value="${a.price ?? 300}" style="width:110px"></label>
+  <div class="row"><label><span>Pris ekskl. moms</span><input name="price" type="number" min="0" step="any" value="${a.id ? D.priceAt(a, todayIso()) : a.price ?? 300}" style="width:110px"></label>${a.id ? `<input type="hidden" name="priceWas" value="${D.priceAt(a, todayIso())}">` : ''}
   <label><span>Interval</span><select name="intervalWeeks">${[0, 1, 2, 3, 4, 6, 8, 10, 12, 16, 26, 52].map((n) => `<option value="${n}" ${n === (a.intervalWeeks ?? 4) ? 'selected' : ''}>${n ? 'Hver ' + n + '. uge' : 'Ikke fast'}</option>`).join('')}</select></label>
   <label><span>Tid</span><span class="row" style="gap:4px;align-items:center"><input name="durH" type="number" min="0" max="99" value="${Math.floor(dm / 60)}" style="width:64px"> t <input name="durM" type="number" min="0" max="59" step="1" value="${dm % 60}" style="width:64px"> min</span></label>
   <label><span>Rute</span><select name="routeId"><option value="">Ingen</option>${db.routes.map((r) => `<option value="${r.id}" ${r.id === a.routeId ? 'selected' : ''}>${esc(r.name)} (hver ${r.intervalWeeks}. uge)</option>`).join('')}</select></label></div>
+  ${a.id && D.comingPrices(a, todayIso()).length ? `<div class="warnbox small">💰 Ny pris: ${comingTxt(a)}. Ændrer du prisen ovenfor, gælder den med det samme, og den nye pris bortfalder.<label class="chk"><input type="checkbox" name="dropNext"> Fjern den nye pris</label></div>` : ''}
   <div class="row">${a.id ? `<input type="hidden" name="anchorDate" value="${a.anchorDate ?? ''}">` : `<label><span>Første besøg (tom = næste gang ruten kører)</span><input name="anchorDate" type="date" value="${a.anchorDate ?? ''}"></label>`}
   <label><span>Sæson fra–til (måned)</span><input name="sFrom" type="number" min="1" max="12" value="${D.seasonRange(a.seasonMonths)[0]}" style="width:60px"> – <input name="sTo" type="number" min="1" max="12" value="${D.seasonRange(a.seasonMonths)[1]}" style="width:60px"></label></div>
   ${a.id ? `<label><input type="checkbox" name="active" ${a.active ? 'checked' : ''}> Aktiv</label>` : `<label><span>Adgangsforhold</span><input name="access" placeholder="Nøgle, kode, hund …"></label>`}`;
@@ -468,7 +472,7 @@ function saveAgreement(a, customerId, addressId, f) {
   const dur = f.durH != null || f.durM != null ? (+f.durH || 0) * 60 + (+f.durM || 0) : +f.durationMin;
   const vals = { service: f.service.trim(), invoiceText: (f.invoiceText || '').trim(), price, intervalWeeks: +f.intervalWeeks, durationMin: Math.max(1, dur || 15), routeId: f.routeId || null, anchorDate, seasonMonths: months.length >= 12 ? [] : months };
   if (!a) { a = { id: S.uid('ag'), customerId, addressId, active: true, ...vals }; db.agreements.push(a); }
-  else S.updateAgreement(db, a, { ...vals, active: !!f.active }, todayIso());
+  else S.updateAgreement(db, a, { ...vals, price: price === Number(f.priceWas) ? undefined : price, dropNext: !!f.dropNext, active: !!f.active }, todayIso()); // urørt prisfelt ændrer ikke prisen
   if (a.active) { const mine = db.visits.filter((v) => v.agreementId === a.id); db.visits.push(...D.generateVisits(a, todayIso() > a.anchorDate ? todayIso() : a.anchorDate, D.addDays(todayIso(), 120), mine, db.closedDays)); }
   S.audit(db, ui.user.id, 'agreement.save', a.id, vals);
   if (!D.agreementFitsRoute(a, route(a.routeId))) setTimeout(() => toast(`Bemærk: aftalen følger ikke rutens rytme (${routeWhen(route(a.routeId))}). Tjek interval/startdato.`), 50);
@@ -1124,7 +1128,7 @@ function routeOrderView(r, head, master = false) {
       const ags = master ? db.agreements.filter((g) => g.addressId === id && g.routeId === r.id && g.active !== false) : [];
       const nv = master ? db.visits.filter((v) => v.addressId === id && v.routeId === r.id && v.status === 'planlagt' && v.plannedDate >= todayIso()).map((v) => v.plannedDate).sort()[0] : null;
       return `<li data-id="${id}" class="${id === fixedFirst ? 'fixed' : ''} ${ui.ordSel?.has(id) ? 'ksel' : ''}"><span class="handle" title="Træk">⋮⋮</span>${master ? `<input type="checkbox" data-osel="${id}" ${ui.ordSel?.has(id) ? 'checked' : ''}>` : ''}<span class="num">${i + 1}</span><div class="sp"><b><a href="#" data-cust="${a.customerId}">${esc(name(id))}</a></b><div class="small">${esc(a.street)}</div>${leg?.sec != null ? `<div class="small mute">🚗 ${Math.round(leg.sec / 60)} min · ${(leg.m / 1000).toFixed(1)} km hertil</div>` : ''}</div>
-        ${master ? `<div class="small" style="text-align:right;min-width:180px">${ags.map((g) => `${esc(g.service)} · ${kr(g.price)} · ${D.hm(g.durationMin ?? 15)}<br><span class="mute">${g.intervalWeeks ? 'hver ' + g.intervalWeeks + '. uge' : 'ikke fast'}</span>`).join('<br>')}${nv ? `<br><span class="mute">næste ${fmt(nv)}</span>` : ''}</div>` : ''}${id === fixedFirst ? '<span class="pill">start</span>' : ''}</li>`; }).join('')}</ol>
+        ${master ? `<div class="small" style="text-align:right;min-width:180px">${ags.map((g) => `${esc(g.service)} · ${kr(D.priceAt(g, todayIso()))} · ${D.hm(g.durationMin ?? 15)}<br><span class="mute">${g.intervalWeeks ? 'hver ' + g.intervalWeeks + '. uge' : 'ikke fast'}</span>`).join('<br>')}${nv ? `<br><span class="mute">næste ${fmt(nv)}</span>` : ''}</div>` : ''}${id === fixedFirst ? '<span class="pill">start</span>' : ''}</li>`; }).join('')}</ol>
     <p class="small mute">Gemmes som rutens faste rækkefølge (bruges på alle fremtidige dage). En enkelt dag ændres i stedet under dagsplanen (🗺 på dagen).</p></div>`;
   makeSortable(document.getElementById('ordList'), (order) => { ui._ord = order; if (fixedFirst && order[0] !== fixedFirst) ui._ordStart = { type: 'stop', id: order[0] }; render(); });
   const set = () => render();
