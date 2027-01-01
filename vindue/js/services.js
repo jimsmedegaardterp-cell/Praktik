@@ -1022,13 +1022,13 @@ export function relinkCarriedNotes(db) {
   const addrOf = (c, street) => { const st = norm(String(street || '').split(',')[0]); return st ? db.addresses.find((a) => a.customerId === c.id && norm(a.street.split(',')[0]) === st) : null; };
   for (const x of db.customerNotes || []) {
     if (x.customerId || !x.carryName) continue;
-    const c = find(x.carryNo, x.carryName); if (!c) continue;
+    const c = find(x.carryNo, x.unsure ? null : x.carryName); if (!c) continue; // unsure: kun på kundenummer, aldrig på navnet
     x.customerId = c.id; x.addressId = addrOf(c, x.carryStreet)?.id || null;
-    delete x.carryNo; delete x.carryName; delete x.carryStreet; n++;
+    delete x.carryNo; delete x.carryName; delete x.carryStreet; delete x.unsure; n++;
   }
   const left = [];
   for (const x of db.settings.carryObs || []) {
-    const c = find(x.no, x.name); const a = c && (x.street ? addrOf(c, x.street) || db.addresses.find((y) => y.customerId === c.id) : null);
+    const c = find(x.no, x.unsure ? null : x.name); const a = c && (x.street ? addrOf(c, x.street) || db.addresses.find((y) => y.customerId === c.id) : null);
     if (!c || (x.obs && !a)) { left.push(x); continue; }
     if (x.obs && !String(a.obs || '').includes(x.obs)) a.obs = [a.obs, x.obs].filter(Boolean).join(' · ');
     if (x.rememberNext && !String(c.rememberNext || '').includes(x.rememberNext)) c.rememberNext = [c.rememberNext, x.rememberNext].filter(Boolean).join(' · ');

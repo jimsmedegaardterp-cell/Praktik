@@ -168,7 +168,7 @@ test('Løs note om Y kobles på en offline enhed efter sletningen af X: X kommer
 
 test('Flueben, der er sat på en offline enhed, går ikke tabt, når en kunde slettes imens; kontrolsummen indeholder ingen tekst', async () => {
   const { a, b, A, B, id } = await looseTwo(); b.settings.flagOk.push('f:Ny|x'); b.settings.dblOk = ['s:Ny|x']; await new Promise((r) => setTimeout(r, 5)); S.deleteCustomer(a, admin, id); await A.sync(a); await B.sync(b); await A.sync(a); await B.sync(b);
-  for (const d of [a, b]) { assert.deepEqual([...d.settings.flagOk].sort(), ['f:Anden|x', 'f:Ny|x']); assert.deepEqual(d.settings.dblOk, ['s:Ny|x']); assert.ok(d.settings.looseGone.length >= 2 && d.settings.looseGone.every((h) => /^[0-9a-z]{1,7}$/.test(h))); clean(d); }
+  for (const d of [a, b]) { assert.deepEqual([...d.settings.flagOk].sort(), ['f:Anden|x', 'f:Ny|x']); assert.deepEqual(d.settings.dblOk, ['s:Ny|x']); assert.ok(d.settings.looseGone.length >= 2 && d.settings.looseGone.every((h) => /^[0-9a-z]{1,7}-[0-9a-z]{1,7}$/.test(h))); clean(d); }
 });
 
 test('Backup gendannes, efter at Y er koblet på: Y venter igen og overlever næste synk, X gør ikke, og Z står kun én gang', async () => {
@@ -181,4 +181,35 @@ test('Samme OBS gemt igen ved en ny rydning forveksles ikke med den, der tidlige
   const { a, b, A, B, y } = await looseTwo(); a.settings.carryObs = []; const adr = a.addresses.find((x) => x.customerId === y.id); adr.obs = 'Y-obs'; a.addresses.filter((x) => x !== adr).forEach((x) => { x.obs = ''; }); a.customers.forEach((x) => { x.rememberNext = ''; });
   const before = clone([a.customers, a.addresses]); S.clearCustomerData(a, admin); [a.customers, a.addresses] = clone(before); S.relinkCarriedNotes(a); assert.deepEqual(a.settings.carryObs, []); S.clearCustomerData(a, admin);
   b.settings.stopMin = 7; await B.sync(b); await A.sync(a); await B.sync(b); for (const d of [a, b]) assert.ok(obsOf(d).includes('Y-obs'));
+});
+
+/* ---- Tredje runde i review af #131 ---- */
+test('Navnebroder efter sletningen: det, der var tvetydigt, bliver ikke udleveret til eller koblet på den, der er tilbage – heller ikke efter synk og genindlæsning', async () => {
+  const server = new SY.MemoryBackend(); const eng = () => new SY.SyncEngine({ backend: server.as('admin'), state: { orgId: 'o' }, role: 'admin' });
+  const { db: a, id, v, c, o } = twins(); bill(a, v); o.phone = c.phone; const st = a.addresses.find((x) => x.customerId === o.id).street; a.settings.carryObs.forEach((x) => { x.street = st; }); a.smsMessages = [{ id: 's1', customerId: null, phone: '+4520991199', text: 'hvem skrev?' }, { id: 's2', customerId: o.id, phone: '+4520991199', text: 'min egen' }];
+  const before = E.exportCustomer(a, o.id); assert.equal(before.uncertainSms, 1); assert.match(E.deleteCheck(a, id).warn.join(), /SMS.*samme telefonnummer/); const A = eng(), B = eng(); const b = freshDb(); await A.sync(a); await B.sync(b); b.settings.stopMin = 4;
+  S.deleteCustomer(a, admin, id); await A.sync(a); await B.sync(b); await A.sync(a); const fresh = freshDb(); await eng().sync(fresh); const re = JSON.parse(JSON.stringify(a));
+  for (const [d, n] of [[a, 'A'], [b, 'B'], [fresh, 'ny enhed'], [re, 'genindlæst']]) { const ok = (x, w) => { assert.deepEqual(x.carried.map((y) => y.obs), ['andens obs'], `${n} ${w}`); assert.deepEqual(x.notes.map((y) => y.text), ['andens note'], `${n} ${w}`); assert.deepEqual(x.sms.map((y) => y.text), ['min egen'], `${n} ${w}`); assert.deepEqual([x.uncertainLooseNotes, x.uncertainSms], [4, 1], `${n} ${w}`); };
+    ok(E.exportCustomer(d, o.id), 'udtræk'); S.relinkCarriedNotes(d); assert.deepEqual(d.settings.carryObs.map((x) => x.obs), ['uden nummer', 'ukendt nummer'], n + ' genkobling'); assert.equal(d.customerNotes.filter((x) => !x.customerId).length, 2, n); }
+  // kommer kunden med netop det nummer ved en ny import, er tilhøret sikkert
+  const q = clone(fresh); q.customers.push({ id: 'ny', name: 'Helt Andet', customerNo: '999', phone: '' }); S.relinkCarriedNotes(q); assert.equal(q.customerNotes.find((x) => x.id === 'l3').customerId, 'ny');
+  // er begge slettet, er der ingen tilbage, det kan tilhøre
+  S.deleteCustomer(fresh, admin, o.id); assert.ok(!JSON.stringify([fresh.settings.carryObs, fresh.customerNotes, fresh.smsMessages]).match(/uden n|hvem skrev/));
+});
+
+test('Flueben og løs note om X, der kun findes på en offline enhed, ryddes, når enheden hører om sletningen – også hvis nettet ryger midtvejs', async () => {
+  for (const drop of [false, true]) {
+    const { server, eng, a, b, A, B, id } = await looseTwo(); const x = b.customers.find((y) => y.id === id); b.settings.flagOk.push(`f:${x.customerNo}|kun på B hemmelig`, 'f:Ny|x'); b.settings.carryObs.push({ id: 'kunB', no: x.customerNo, name: x.name, obs: 'hemmelig kun B' }); x.notes = 'hemmelig rettet';
+    S.deleteCustomer(a, admin, id); await A.sync(a);
+    if (drop) { const real = B.b.pull; B.b.pull = async () => { throw new Error('net'); }; await assert.rejects(() => B.sync(b)); B.b.pull = real; }
+    await B.sync(b); await A.sync(a); await B.sync(b); const c = freshDb(); await eng().sync(c);
+    for (const [d, n] of [[a, 'A'], [b, 'B'], [c, 'ny enhed'], [A.s.conflicts, 'konflikter A'], [B.s.conflicts, 'konflikter B'], [await server.as('admin').pull('o', null), 'server']]) clean(d, `${n} ${drop}`);
+    for (const d of [a, b, c]) assert.deepEqual([...d.settings.flagOk].sort(), ['f:Anden|x', 'f:Ny|x']); for (const [e, d] of [[A, a], [B, b]]) assert.deepEqual(await e.sync(d), { pushed: 0, pulled: 0 });
+  }
+});
+
+test('To forskellige linjer med samme 32-bit kontrolsum: fjernes den ene, bliver den anden', () => {
+  const old = (x) => { let h = 0x811c9dc5; for (const ch of 'flagOk' + JSON.stringify(x)) h = Math.imul(h ^ ch.codePointAt(0), 0x01000193); return h >>> 0; };
+  const seen = new Map(); let p; for (let i = 0; !p; i++) { const x = `f:${i}|x`, h = old(x); if (seen.has(h)) p = [seen.get(h), x]; seen.set(h, x); }
+  const s = { flagOk: [...p] }; const other = clone(s); E.setLoose(s, 'flagOk', [p[1]]); assert.deepEqual(E.mergeLoose(s, other).flagOk, [p[1]]); assert.deepEqual(E.mergeLoose({ flagOk: [p[0]] }, { flagOk: [p[1]] }).flagOk, p);
 });
