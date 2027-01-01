@@ -59,11 +59,12 @@ async function load() {
 // Gemmer hele db i IndexedDB. Flere gem lige efter hinanden slås sammen; rækkefølgen bevares.
 let saving = null, again = false;
 let dbKey = KEY; // indlogget: hver bruger har sine egne lokale data (KEY:brugerid)
+/** → true, når det er gemt på enheden */
 function persist() {
   if (saving) { again = true; return saving; }
   saving = (async () => {
-    try { do { again = false; await KV.set(dbKey, db); } while (again); }
-    catch (e) { toast('⚠️ Kunne ikke gemme på enheden (' + (e?.name === 'QuotaExceededError' ? 'lageret er fuldt' : e?.message || e) + '). Tag en backup under Admin.'); console.error(e); }
+    try { do { again = false; await KV.set(dbKey, db); } while (again); return true; }
+    catch (e) { toast('⚠️ Kunne ikke gemme på enheden (' + (e?.name === 'QuotaExceededError' ? 'lageret er fuldt' : e?.message || e) + '). Tag en backup under Admin.'); console.error(e); return false; }
     finally { saving = null; }
   })();
   return saving;
@@ -659,7 +660,7 @@ function visitDialog(id) {
 /** "+ Ny opgave" på kundekortet: skriv opgave og pris, og fakturér med det samme, læg i køen, eller planlæg den. */
 function taskDialog(customerId) {
   const c = cust(customerId); const adrs = db.addresses.filter((a) => a.customerId === customerId && !a.archived); if (!adrs.length) return toast('Kunden mangler en adresse – tryk "+ Adresse" først');
-  const real = ecoReal(); const drafts = onlyDrafts(); const payer = S.payerOf(db, c);
+  const real = ecoReal(); const drafts = onlyDrafts(); const payer = S.payerOf(db, c); const shown = S.taskIntent(db, customerId, ecoApi()); const taskId = S.uid('ag');
   openDlg(`<h2>Ny opgave – ${esc(c.name)}</h2>
     <label style="display:block"><span>Opgave (står på fakturaen)</span><input name="text" required placeholder="Fx rens af tagrender" style="width:100%;box-sizing:border-box"></label>
     <div class="row"><label><span>Pris ekskl. moms</span><input name="price" type="number" min="0" step="any" required style="width:120px"></label><span class="small mute" id="tGross"></span>
@@ -676,15 +677,14 @@ function taskDialog(customerId) {
     const go = f.how === 'now'; const done = go || f.how === 'queue';
     if (go && !(Number(f.price) > 0)) return 'Skriv en pris';
     if (go && real && S.economicLeftovers(db)) return 'Der ligger data fra en tidligere e-conomic-opsætning. Ryd dem først under Admin → e-conomic.';
-    if (go && real && !drafts && !confirm(`Lav fakturaen til ${payer.name} nu? Den bogføres${db.settings.economic.sendEmail === false ? '' : ' og sendes'} med det samme.`)) return false;
+    if (go && shown.book && !confirm(`Lav fakturaen til ${payer.name} nu? Den bogføres${db.settings.economic.sendEmail === false ? '' : ' og sendes'} med det samme.`)) return false;
     const pct = Math.round((emp(f.employeeId)?.commissionRate ?? db.settings.commissionRate) * 1000) / 10;
-    const v = S.addTask(db, ui.user, { customerId, addressId: f.addressId || adrs[0].id, text: f.text, price: f.price, date: f.date, durationMin: f.durationMin, routeId: done ? null : f.routeId, done, employeeId: f.employeeId || null, pct });
-    await save(); if (!go) return void toast(done ? 'Opgaven ligger i fakturakøen' : `Opgaven er sat i kalenderen ${fmt(f.date)}`);
-    // opgaven er gemt: går fakturaen galt, ligger den under Fakturering med fejlen og kan prøves igen – den må ikke blive oprettet to gange herfra
-    ui.customer = null; ui.tab = 'faktura';
-    try { const [l] = await S.approveAndBook(db, ui.user, [v.id], ecoApi(), { book: real }); await save();
-      toast(l?.status === 'kladde' ? `Kladde ${l.draftNumber ?? ''} er oprettet` : l?.status === 'bogført' ? `Faktura ${l.invoiceNumber} er lavet` : l?.status === 'kobling' ? 'Vælg, hvilken kunde i e-conomic det er' : `Ikke faktureret: ${l?.error || 'se listen'}`); }
-    catch (e) { toast('Opgaven ligger i fakturakøen. ' + e.message); }
+    const task = { taskId, customerId, addressId: f.addressId || adrs[0].id, text: f.text, price: f.price, date: f.date, durationMin: f.durationMin, routeId: done ? null : f.routeId, done, employeeId: f.employeeId || null, pct };
+    if (!go) { S.addTask(db, ui.user, task); await save(); return void toast(done ? 'Opgaven ligger i fakturakøen' : `Opgaven er sat i kalenderen ${fmt(f.date)}`); }
+    const sync = async () => { if (!syncer) return true; for (let i = 0; i < 40 && syncInfo.status === 'syncing'; i++) await new Promise((r) => setTimeout(r, 250)); await doSync(true); return syncInfo.status === 'ok'; };
+    const r = await S.invoiceTask(db, ui.user, task, { shown, economic: ecoApi, persist, sync }); await save(); const l = r.link;
+    ui.customer = null; ui.tab = 'faktura'; // går fakturaen galt, ligger opgaven her og kan prøves igen
+    toast(!l ? `Opgaven ligger i fakturakøen, men er ikke faktureret: ${r.queued}` : l.status === 'kladde' ? `Kladde ${l.draftNumber ?? ''} er oprettet` : l.status === 'bogført' ? `Faktura ${l.invoiceNumber} er lavet` : l.status === 'kobling' ? 'Vælg, hvilken kunde i e-conomic det er' : `Ikke faktureret: ${l.error || 'se listen'}`);
   });
   const body = document.getElementById('dlgBody'); const upd = () => { const p = Number(body.elements.price.value); const plan = body.elements.how.value === 'plan'; document.getElementById('tGross').textContent = p > 0 ? `= ${kr(S.grossOf(db, c, p))} ${D.isVatFree(payer) ? '(momsfri)' : 'inkl. moms'}` : '';
     document.getElementById('tPlan').hidden = !plan; document.getElementById('tDone').hidden = plan; }; body.oninput = upd; upd();

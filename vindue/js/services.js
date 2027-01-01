@@ -141,20 +141,41 @@ export function forgetMissed(db, user, rid) {
  * flytning, fortryd og løn virker som for alle andre besøg. Alt kontrolleres, før noget ændres. → besøget
  * task: { customerId, addressId, text, price, date, durationMin, routeId, done, employeeId (får provision; ellers ingen), pct }
  */
-export function addTask(db, user, { customerId, addressId, text, price, date, durationMin = 60, routeId = null, done = false, employeeId = null, pct = 0 }, { nowIso = now() } = {}) {
-  require_(user, 'agreement.edit'); const today = D.dkDate(nowIso); const service = String(text || '').trim(); const p = D.round2(Number(price));
+export function addTask(db, user, { customerId, addressId, text, price, date, durationMin = 60, routeId = null, done = false, employeeId = null, pct = 0, taskId = uid('ag') }, { nowIso = now() } = {}) {
+  require_(user, 'agreement.edit'); const had = db.visits.find((x) => x.agreementId === taskId); if (had) return had; // samme dialog sendt to gange → samme besøg, og dermed samme faktura
+  const today = D.dkDate(nowIso); const service = String(text || '').trim(); const p = D.round2(Number(price));
   if (!db.customers.some((c) => c.id === customerId && !c.deleted)) throw new Error('Kunden findes ikke længere');
   if (!db.addresses.some((a) => a.id === addressId && a.customerId === customerId)) throw new Error('Vælg en adresse');
-  if (!service) throw new Error('Skriv, hvad opgaven er'); if (price === '' || price == null || !(p >= 0)) throw new Error('Skriv en pris');
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) throw new Error('Vælg en dato');
+  if (!service) throw new Error('Skriv, hvad opgaven er'); if (price === '' || price == null || !Number.isFinite(p) || p < 0) throw new Error('Skriv en pris');
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(date || '') ? new Date(date + 'T00:00:00Z') : null; if (!day || Number.isNaN(+day) || day.toISOString().slice(0, 10) !== date) throw new Error('Vælg en dato');
   const at = date === today ? nowIso : `${date}T11:00:00.000Z`; const from = db.settings.economic?.enabled ? db.settings.economic.invoiceFrom : null;
   if (done && date > today) throw new Error('En udført opgave kan ikke ligge i fremtiden – vælg "Skal laves"');
   if (done && from && at < from) throw new Error(`Datoen er før, e-conomic blev taget i brug (${D.dkDate(from)}). Arbejdet faktureres i SkvizBiz`);
-  const ag = { id: uid('ag'), customerId, addressId, routeId: routeId || null, service, invoiceText: '', price: p, intervalWeeks: 0, durationMin: Math.max(1, Math.round(Number(durationMin)) || 60), anchorDate: date, seasonMonths: [], active: true, oneOff: true };
+  const ag = { id: taskId, customerId, addressId, routeId: routeId || null, service, invoiceText: '', price: p, intervalWeeks: 0, durationMin: Math.max(1, Math.round(Number(durationMin)) || 60), anchorDate: date, seasonMonths: [], active: true, oneOff: true };
   const v = { ...D.manualVisit(ag, date), oneOff: true }; db.agreements.push(ag); db.visits.push(v); audit(db, user.id, 'task.add', v.id, { price: p, date, done });
   // split med 0 % = udtrykkeligt ingen provision (en tom fordeling ville give den, der registrerer, sin sats)
   if (done) registerVisit(db, user, v.id, { result: 'udfoert', opId: uid('op'), at, split: [{ employeeId: employeeId || user.employeeId || user.id, pct: employeeId ? pct : 0 }] });
   return db.visits.find((x) => x.id === v.id);
+}
+/** Det, brugeren får at vide i dialogen: øve eller rigtig, kladde eller bogføring, hvem der betaler, og hvilket regnskab. Ændrer det sig (synk), gælder svaret ikke længere. */
+export function taskIntent(db, customerId, economic) {
+  const c = db.customers.find((x) => x.id === customerId); const e = db.settings.economic || {}; const real = !!economic?.real;
+  return { book: real && !draftsOnly(db, economic), key: JSON.stringify([real, draftsOnly(db, economic), payerOf(db, c)?.id ?? null, real ? economic.agreement : null, e.sendEmail !== false]) };
+}
+/**
+ * "Udført – lav fakturaen nu". Opgaven skal være gemt på enheden og hos serveren, FØR e-conomic kaldes: ellers kunne den forsvinde, mens fakturaen blev stående,
+ * og blive lavet igen som en ny opgave. shown = taskIntent, da dialogen blev åbnet. persist/sync → true ved succes. → { visit, link } eller { visit, queued: hvorfor }
+ */
+export async function invoiceTask(db, user, task, { shown, economic, persist, sync }) {
+  const same = () => taskIntent(db, task.customerId, economic()).key === shown.key;
+  if (!same()) throw new Error('Opsætningen eller betaleren er ændret, mens vinduet var åbent. Luk det, og prøv igen. Intet er gemt');
+  const visit = addTask(db, user, { ...task, done: true });
+  if (!(await persist())) { // ikke gemt: fjernes igen, så skærmen ikke viser noget, der er væk ved næste start
+    db.visits = db.visits.filter((v) => v.id !== visit.id); db.agreements = db.agreements.filter((a) => a.id !== visit.agreementId); audit(db, user.id, 'task.drop', visit.id, {});
+    throw new Error('Opgaven kunne ikke gemmes på enheden. Intet er sendt'); }
+  if (!(await sync())) return { visit, queued: 'der er ikke synkroniseret' };
+  if (!same()) return { visit, queued: 'opsætningen eller betaleren er lige blevet ændret' };
+  const [link] = await approveAndBook(db, user, [visit.id], economic(), { book: shown.book }); return link ? { visit, link } : { visit, queued: 'den er ændret på en anden enhed' };
 }
 /** Som registerVisit, men en fejl (fx besøget er fjernet på en anden enhed) bliver til en konflikt, så resten af en samlet handling fortsætter. */
 export function tryRegister(db, user, visitId, payload) { try { return registerVisit(db, user, visitId, payload); } catch (e) { return { changed: false, conflict: e.message }; } }
