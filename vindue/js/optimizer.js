@@ -220,6 +220,8 @@ function insertCost(S, t, pt) { // billigste indsættelse
 const removeGain = (S, t, i) => { const a = i ? t[i - 1].pt : 0, b = i < t.length - 1 ? t[i + 1].pt : 0; return S.dist(a, t[i].pt) + S.dist(t[i].pt, b) - S.dist(a, b); };
 const total = (dy) => dy.work + dy.drive;
 
+/** Pris for afstanden til kundens næste planlagte besøg: pr. kalenderdag, og dyrere senere end tidligere. */
+const distCost = (shift, o) => (shift < 0 ? -shift * (o.earlierW ?? 0) : shift * (o.laterW ?? 0));
 /** Samlet strafværdi for alle dage. */
 function objective(S, o) { let s = S.gapAll(); for (const dy of S.days.values()) s += dy.drive + dayCost(dy, dy.work, dy.drive, o); return s; }
 
@@ -265,7 +267,7 @@ export function runOptimizer(P, { seed = 1, now = () => Date.now() } = {}) {
   if (!P.items.some((x) => x.isRoute)) for (const a of P.items) { if (a.pt < 0 || !a.cands.length) continue;
     nb.set(a.key, P.items.filter((b) => b !== a && b.pt >= 0 && b.cands.length && S.dist(a.pt, b.pt) <= nearMin)); }
   /** Fast pris for et valg: flytning (+ ekstra for at skifte uge, da kunden én gang får kortere/længere interval). */
-  const extra = (it, c) => (c ? (it.isRoute ? o.routeMoveCost : o.moveCost) + (c.phase ? o.phaseCost ?? 0 : 0) : 0);
+  const extra = (it, c) => (c ? (it.isRoute ? o.routeMoveCost : o.moveCost) + (c.phase ? o.phaseCost ?? 0 : 0) + distCost(c.shift, o) : 0);
   const curOcc = (x) => (choice.get(x.key)?.occ || x.cur); const sig = (x) => curOcc(x).map((c) => c.date).sort().join();
   let pass = 0;
   const greedy = (ms, only = null) => { const t0 = now(); let improved = true, p = 0;
@@ -444,7 +446,7 @@ export function explain(P, moves, customerId) {
     const stay = mine ? evaluate(P, others) : base;
     const opts = it.cands.map((c) => { const ev = mine && mine.toRoute === c.routeId && mine.shift === c.shift ? base : evaluate(P, [...others, { key: it.key, toRoute: c.routeId, shift: c.shift }]);
       const days = [...new Set([...it.cur.map((x) => x.date), ...c.occ.map((x) => x.date)])].sort().map((d) => ({ d, before: T(stay.perDate[d]), after: T(ev.perDate[d]) }));
-      return { routeId: c.routeId, shift: c.shift, phase: !!c.phase, toDate: D.addDays(it.ref, c.shift), delta: Math.round(ev.objective - stay.objective + P.opts.moveCost + (c.phase ? P.opts.phaseCost ?? 0 : 0)), drive: ev.drive - stay.drive, chosen: mine?.toRoute === c.routeId && mine?.shift === c.shift, days }; })
+      return { routeId: c.routeId, shift: c.shift, phase: !!c.phase, toDate: D.addDays(it.ref, c.shift), delta: Math.round(ev.objective - stay.objective + P.opts.moveCost + distCost(c.shift, P.opts) + (c.phase ? P.opts.phaseCost ?? 0 : 0)), drive: ev.drive - stay.drive, chosen: mine?.toRoute === c.routeId && mine?.shift === c.shift, days }; })
       .sort((a, b) => a.delta - b.delta);
     out.push({ addressId: it.addressId, routeId: it.routeId, ref: it.ref, moved: !!mine, opts, why: it.why });
   }
@@ -468,8 +470,9 @@ export function capacity(P) {
  *  grovere skøn over grænsen, klarer udjævningen det, og Gennemfør kontrollerer hele kalenderen. minDay/underW: hvert minut under 6 t koster ½ minut, så korte
  *  dage samles. Målt på syntetiske data (uge 5–44): ingen dage under 5 t, 0–3 % flere dage og ca. samme kørsel. Dobbelt så hård straf gav 3–8 % flere dage, og en
  *  hård straf ved 5 t gav langt flere dage på 5–6 t. friFix/friMax/friW: en brugt fredag koster 60 min. ekstra og hvert minut over 7 t ½ minut, så fridage helst lægges
- *  på fredag, og fredage helst er kortere (Jims ønske 1/1-2027). swapRate: andel af søgningens træk, der bytter to hele dage i rytmen. */
-export const FREE = { lns: true, overW: 400, overRamp: 0, dayFix: 60, early: 0, gap: 0, moveCost: 2, horizonDays: 336, margin: 0, minDay: 360, underW: 0.5, friFix: 60, friMax: 420, friW: 0.5, swapRate: 0.05 };
+ *  på fredag, og fredage helst er kortere (Jims ønske 1/1-2027). swapRate: andel af søgningens træk, der bytter to hele dage i rytmen.
+ *  earlierW/laterW: minutter pr. kalenderdag, en kunde flyttes tidligere/senere end sit næste besøg. Kunden holdes tæt på, og senere er dyrest, fordi det udskyder omsætning. */
+export const FREE = { lns: true, overW: 400, overRamp: 0, dayFix: 60, early: 0, gap: 0, moveCost: 2, horizonDays: 336, margin: 0, minDay: 360, underW: 0.5, friFix: 60, friMax: 420, friW: 0.5, swapRate: 0.05, earlierW: 1, laterW: 2 };
 /** Fri optimering: ruterne ignoreres – hver kunde må lægges på enhver hverdag i sit vindue (højst windowBack dage før / windowFwd efter
  *  næste besøg, rytmen bevares). Dagens maksimum (arbejde + kørsel) er en hård grænse. Nye ruter bygges bagefter ud fra kalenderen. */
 /** Præcis det problem, motoren løser for disse data og indstillinger (fri tilstand, eller ruter med givne ruteflytninger). */
@@ -485,7 +488,7 @@ export function problemHash(P) {
   return (h >>> 0).toString(36) + ':' + str.length;
 }
 /** Samlet pris for et forslag (lavest er bedst) – til at vælge mellem flere beregninger af samme problem. */
-export const score = (res) => res.after.objective + res.moves.length * (res.P.opts.moveCost ?? 0);
+export const score = (res) => res.after.objective + res.moves.reduce((a, m) => a + (res.P.opts.moveCost ?? 0) + distCost(m.shift, res.P.opts), 0);
 export function optimizeFree(db, opts, { now } = {}) {
   const P = problemFor(db, opts); const fp = problemHash(P); const r = runOptimizer(P, { now, seed: opts.seed ?? 1 });
   return { P, fp, routeShifts: {}, routeMoves: [], moves: r.moves, before: r.before, after: r.after };
