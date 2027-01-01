@@ -158,6 +158,9 @@ export function resolveConflict(local, server) {
     const loose = mergeLoose(L.settings, Sv.settings); // løse noter og flueben kan nævne en slettet kunde: det, der er fjernet på en enhed, kommer ikke igen fra en anden
     if (Object.keys(loose).some((k) => canon(loose[k]) !== canon(settings[k] ?? null))) { Object.assign(settings, loose); kept.push('tilføjede og fjernede løse noter og flueben fra begge'); }
     if (kept.length) return { take: 'merge', data: { ...L, settings }, deleted: false, note: `ændret begge steder – enhedens ændring vinder, men ${kept.join(' og ')} er beholdt` }; }
+  // koblet på én enhed og fundet usikker på en anden: usikker vinder; er nummeret entydigt, kobles den på igen ved næste import
+  if (local.kind === 'note' && Sv && L.unsure && Sv.customerId) return { take: 'local', data: L, deleted: false, note: 'noten er markeret usikker og kobles ikke på' };
+  if (local.kind === 'note' && Sv?.unsure && L.customerId) return { take: 'server', note: 'noten er markeret usikker og kobles ikke på' };
   if (local.kind === 'note' && Sv && !L.customerId && !Sv.customerId) { const d = sharper(L, Sv); if (d !== L) return { take: 'merge', data: d, deleted: false, note: 'ændret begge steder – enhedens ændring vinder, men markeringen som usikker er beholdt' }; }
   // det, der er fjernet om en slettet kunde i en import, kommer ikke igen fra den anden side
   if (local.kind === 'import' && Sv) { const d = { ...L };
