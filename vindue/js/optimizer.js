@@ -26,7 +26,7 @@ const legMin = (a, b, f) => { const k = km(a, b); return k == null ? 0 : (k * 1.
 export function dayPenalty(T, o = DEFAULTS) {
   if (T <= 0) return o.emptyDay ?? 0; // tom hverdag
   const over = Math.max(0, T - o.maxDay), under = Math.max(0, o.minDay - T);
-  return (o.dayFix ?? 0) + over * (o.overW ?? 10) + over * over * (o.overQ ?? 0.2) + under * (o.underW ?? 0.02); // over målet straffes hårdt; korte dage næsten ikke (kørslen hjem tæller i forvejen)
+  return (o.dayFix ?? 0) + over * (o.overW ?? 10) + over * over * (o.overQ ?? 0.2) + under * (o.underW ?? 0.02); // over målet straffes hårdt; korte dage kun i fri tilstand (FREE.underW)
 }
 /** Dagens samlede straf: kørsel betales særskilt; her længde + "tidlighed" (arbejde senere i perioden koster lidt, så alt rykker frem mod startdatoen). */
 const dayCost = (dy, work, drive, o) => (dy.tail ? (work + drive > 0 ? Math.max(0, work + drive - o.maxDay) * (o.overW ?? 10) : 0) : dayPenalty(work + drive, o)) + (o.early ?? 0) * work * dy.idx;
@@ -454,8 +454,11 @@ export function capacity(P) {
 }
 /** Standard for fri optimering (målt på syntetiske data, se tests): fast pris pr. brugt dag, ingen hul-straf, lineær periode på 48 uger
  *  (4/8/12/16 uger går op), LNS-søgning. early er slået fra (Jims valg 1a, #120): den gælder alle besøg i hele perioden, ikke kun starten,
- *  og kostede ca. 11 % flere dage og 20 % mere kørsel (syntetiske data) for ca. 15 timer mere i de første to uger. margin = planlægningsbuffer i min. under maks. (appens dagsskøn er lidt grovere end motorens). */
-export const FREE = { lns: true, overW: 400, overRamp: 0, dayFix: 60, early: 0, gap: 0, moveCost: 2, horizonDays: 336, margin: 10 };
+ *  og kostede ca. 11 % flere dage og 20 % mere kørsel (syntetiske data) for ca. 15 timer mere i de første to uger. margin = planlægningsbuffer i min. under maks.: 0, så 9 t er 9 t (Jims valg 1/1-2027); lander kalenderens
+ *  grovere skøn over grænsen, klarer udjævningen det, og Gennemfør kontrollerer hele kalenderen. minDay/underW: hvert minut under 6 t koster ½ minut, så korte
+ *  dage samles. Målt på syntetiske data (uge 5–44): ingen dage under 5 t, 0–3 % flere dage og ca. samme kørsel. Dobbelt så hård straf gav 3–8 % flere dage, og en
+ *  hård straf ved 5 t gav langt flere dage på 5–6 t. */
+export const FREE = { lns: true, overW: 400, overRamp: 0, dayFix: 60, early: 0, gap: 0, moveCost: 2, horizonDays: 336, margin: 0, minDay: 360, underW: 0.5 };
 /** Fri optimering: ruterne ignoreres – hver kunde må lægges på enhver hverdag i sit vindue (højst windowBack dage før / windowFwd efter
  *  næste besøg, rytmen bevares). Dagens maksimum (arbejde + kørsel) er en hård grænse. Nye ruter bygges bagefter ud fra kalenderen. */
 /** Præcis det problem, motoren løser for disse data og indstillinger (fri tilstand, eller ruter med givne ruteflytninger). */
