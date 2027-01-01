@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-01 #144';
+export const VERSION = '2027-01-01 #145';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -670,15 +670,12 @@ function bulkDialog(vs, title, presetDate) {
     <label><input type="checkbox" name="sms" checked> Vis SMS-liste bagefter (ved flyt/aflys)</label>`,
   (f) => {
     const sn = S.dateSnap(db);
-    for (const v of vs) {
-      if (f.mode === 'skip') S.registerVisit(db, ui.user, v.id, { result: 'aflyst', opId: 'bulk:' + v.id + ':' + v.plannedDate, note: f.note });
-      else if (f.mode === 'udfoert') S.registerVisit(db, ui.user, v.id, { result: 'udfoert', opId: 'bulk:' + v.id + ':' + v.plannedDate, note: f.note });
-      else S.moveVisit(db, ui.user, v.id, f.date, f.mode);
-    }
+    if (f.mode === 'udfoert') { const r = S.finishBulk(db, ui.user, vs, { note: f.note, splitOf: defaultSplit }); toast(`${r.done} af ${vs.length} besøg er meldt udført`); showFailed(r.failed, vs); }
+    else { const r = S.moveBulk(db, ui.user, vs, f); showFailed(r.failed, vs); const no = new Set(r.failed.map((x) => x.visitId)); vs = vs.filter((v) => !no.has(v.id)); } // kun de gennemførte får SMS
     S.audit(db, ui.user.id, 'visits.bulk', '-', { mode: f.mode, n: vs.length });
     ui.sel = new Set();
     if (f.mode === 'keep' || f.mode === 'shift') { const n = overCapNote(S.changedDates(db, sn)); if (n) toast(`${vs.length} besøg flyttet til ${fmt(f.date)}` + n); }
-    if (f.sms && f.mode !== 'udfoert') setTimeout(() => smsListDialog(vs, f.mode === 'skip' ? null : f.date), 50);
+    if (f.sms && vs.length && f.mode !== 'udfoert') setTimeout(() => smsListDialog(vs, f.mode === 'skip' ? null : f.date), 50);
   });
 }
 /** Liste med ét tryk pr. kunde → åbner telefonens SMS-app. Logges på kundekortet. */
@@ -1203,18 +1200,25 @@ const statusSeg = (v, res, big) => `<div class="seg st ${big ? 'big' : ''}">${ST
 const fastPill = (x) => !x.fast ? '' : x.fast.done === 'ok' ? ' <span class="pill ok">fast</span>' : x.fast.done === 'nej' ? ' <span class="pill">ikke fast</span>' : ' <span class="pill warn">fast – afventer godkendelse</span>';
 const extrasHtml = (v, d, done) => { const xs = done ? (v.extras || []) : (d.extras || []);
   return `${xs.map((x, i) => `<div class="extra">➕ ${esc(x.text)} · ${kr(Number(x.price) || 0)}${x.min ? ` · ${x.min} min` : ''}${fastPill(x)}${done ? '' : ` <a href="#" data-act="extraDel" data-id="${v.id}" data-i="${i}" title="Fjern">✕</a>`}</div>`).join('')}${done ? '' : `<button type="button" class="link small" data-act="extraAdd" data-id="${v.id}">+ Ekstra opgave</button>`}`; };
+/** Besøg, der ikke blev registreret (fx fordi en anden enhed nåede det først): vis hvilke og hvorfor – og den ekstraopgave, der ikke kom med. Kladden bevares. */
+function showFailed(failed, vs) {
+  if (!failed.length) return;
+  alert(`${failed.length} besøg blev IKKE ændret:\n\n${failed.map((x) => { const v = vs.find((y) => y.id === x.visitId); const ex = S.keepDraft(vdraft()[x.visitId])?.extras || [];
+    return `• ${cust(v?.customerId)?.name || 'Ukendt kunde'} ${v ? fmt(v.plannedDate) : ''}: ${x.reason}${ex.length ? `\n   Ekstraopgave, der ikke er registreret: ${ex.map((e) => `${e.text} (${kr(Number(e.price) || 0)})`).join(', ')}` : ''}`; }).join('\n')}`);
+}
 /** Udfør beslutninger for besøg: [{ v, d }] → { done, moved, conflicts } */
 function applyDecisions(pairs) {
-  const ent = []; let moved = 0;
+  const ent = []; let moved = 0; const bad = []; const keep = new Map(); // flyttede besøg beholder ekstraopgaver og ændret opgave
   for (const { v, d } of pairs) {
     const split = d.split ?? defaultSplit(v); const extras = (d.extras || []).filter((x) => x.text);
     if (d.result === 'udfoert') ent.push({ visitId: v.id, result: 'udfoert', service: d.service, split, extras });
     else if (d.result === 'kontant') ent.push({ visitId: v.id, result: 'udfoert', service: d.service, split, extras, cashAmount: d.cashAmount ?? Math.round(D.visitTotal({ ...v, extras }) * 125) / 100, payMethod: 'kontant' });
     else if ((d.skip || 'skip') === 'skip') ent.push({ visitId: v.id, result: 'aflyst', note: 'Sprunget over' });
     else if (d.skip === 'forgaeves') ent.push({ visitId: v.id, result: 'forgaeves', note: 'Forgæves besøg' });
-    else { S.moveVisit(db, ui.user, v.id, d.skip === 'reinsert' ? D.nextWorkday(D.addDays(v.plannedDate, 1), db.closedDays) : d.moveDate, d.skip === 'shift' ? 'shift' : 'keep'); moved++; }
+    else { const m = S.moveBulk(db, ui.user, [v], { date: d.skip === 'reinsert' ? D.nextWorkday(D.addDays(v.plannedDate, 1), db.closedDays) : d.moveDate, mode: d.skip === 'shift' ? 'shift' : 'keep' }); if (m.failed.length) bad.push(...m.failed); else { moved++; keep.set(v.id, S.keepDraft(d)); } }
   }
-  const r = S.finishRoute(db, ui.user, ent); for (const { v } of pairs) { delete vdraft()[v.id]; if (isAdmin()) { const nv = db.visits.find((x) => x.id === v.id); if (nv?.flag) delete nv.flag; } }
+  const r = S.finishRoute(db, ui.user, ent); r.failed.push(...bad); r.conflicts.push(...bad.map((x) => x.reason)); const failed = new Set(r.failed.map((x) => x.visitId)); showFailed(r.failed, pairs.map((p) => p.v));
+  for (const { v } of pairs) { if (failed.has(v.id)) continue; const k = keep.get(v.id); if (k) vdraft()[v.id] = k; else delete vdraft()[v.id]; if (isAdmin()) { const nv = db.visits.find((x) => x.id === v.id); if (nv?.flag) delete nv.flag; } }
   return { ...r, moved };
 }
 const doneRes = (v) => (v.status === 'udfoert' || v.status === 'delvis' ? (v.completion?.cashPaid ? 'kontant' : 'udfoert') : 'spring');
@@ -2269,7 +2273,7 @@ document.addEventListener('click', async (e) => {
       case 'sendSms': { const tx = document.getElementById('smsText'); if (!tx.value.trim()) return; b.disabled = true; const m = await S.sendSms(db, ui.user, { customerId: id, text: tx.value.trim(), clientRef: b.dataset.ref || (b.dataset.ref = S.uid('sms')) }, sms); toast(m.status === 'fejlet' ? 'Fejl: ' + m.error : 'Sendt (mock)'); setTimeout(() => S.markDelivered(db, m.providerId, 'leveret') || save(), 1500); break; }
       case 'visit': return visitDialog(id);
       case 'moveFromDlg': document.getElementById('dlg').close(); return moveDialog(id);
-      case 'cancelVisit': { const v = db.visits.find((x) => x.id === id); document.getElementById('dlg').close(); return openDlg(`<h2>Aflys besøg ${fmt(v.plannedDate)}</h2><label><span>Årsag</span><input name="note" required></label><label><input type="checkbox" name="notify"> Send SMS til kunden (mock)</label>`, async (f) => { S.registerVisit(db, ui.user, id, { result: 'aflyst', opId: S.uid('op'), note: f.note }); if (f.notify) await S.sendSms(db, ui.user, { customerId: v.customerId, text: `Hej ${cust(v.customerId).name.split(' ')[0]}. Vi må desværre aflyse besøget ${fmt(v.plannedDate)}. Mvh. Sindal Vinduespolering` }, sms); }); }
+      case 'cancelVisit': { const v = db.visits.find((x) => x.id === id); document.getElementById('dlg').close(); return openDlg(`<h2>Aflys besøg ${fmt(v.plannedDate)}</h2><label><span>Årsag</span><input name="note" required></label><label><input type="checkbox" name="notify"> Send SMS til kunden (mock)</label>`, async (f) => { const r = S.tryRegister(db, ui.user, id, { result: 'aflyst', opId: S.uid('op'), note: f.note }); if (r.conflict) return r.conflict; if (f.notify) await S.sendSms(db, ui.user, { customerId: v.customerId, text: `Hej ${cust(v.customerId).name.split(' ')[0]}. Vi må desværre aflyse besøget ${fmt(v.plannedDate)}. Mvh. Sindal Vinduespolering` }, sms); }); }
       case 'wk': ui.weekStart = b.dataset.d === '0' ? mondayOf(todayIso()) : D.addDays(ui.weekStart, +b.dataset.d); break;
       case 'dd': ui.day = D.addDays(ui.day, +b.dataset.d); break;
       case 'notifyWeek': { const vs = db.visits.filter((v) => v.status === 'planlagt' && v.plannedDate >= ui.weekStart && v.plannedDate <= D.addDays(ui.weekStart, 6) && (!ui.calRoute || v.routeId === ui.calRoute));
@@ -2376,7 +2380,7 @@ document.addEventListener('click', async (e) => {
         return openDlg(`<h2>Flyt nogle kunder fra ${esc(route(rid).name)} ${fmt(day)}</h2><p class="small mute">Kun denne gang: kundernes plads i ruten og rytmen fremover ændres ikke.</p>
           ${vs2.map((v) => `<label class="chk"><input type="checkbox" name="v_${v.id}"> ${esc(cust(v.customerId).name)} <span class="small mute">${esc(addr(v.addressId)?.street)}</span></label>`).join('')}
           <label><span>Ny dato</span><input type="date" name="date" required value="${D.nextWorkday(D.addDays(day, 1), db.closedDays)}"></label>`,
-          (f) => { const pick = vs2.filter((v) => f['v_' + v.id]); if (!pick.length) return 'Vælg mindst én kunde'; const sn = S.dateSnap(db); for (const v of pick) S.moveVisit(db, ui.user, v.id, f.date, 'keep'); toast(`${pick.length} kunder flyttet til ${fmt(f.date)} (kun denne gang)` + overCapNote(S.changedDates(db, sn))); }); }
+          (f) => { const pick = vs2.filter((v) => f['v_' + v.id]); if (!pick.length) return 'Vælg mindst én kunde'; const sn = S.dateSnap(db); const r = S.moveBulk(db, ui.user, pick, { mode: 'keep', date: f.date }); showFailed(r.failed, pick); toast(`${r.done} kunder flyttet til ${fmt(f.date)} (kun denne gang)` + overCapNote(S.changedDates(db, sn))); }); }
       case 'gForgot': { const em = document.querySelector('#gform input[name=email]')?.value.trim(); if (!em) return toast('Skriv din e-mail først'); await cloud.resetPassword(em); toast('Vi har sendt et link til ' + em); return; }
       case 'gBack': gate = 'login'; break;
       case 'gLogout': case 'logout': return logout();
@@ -2489,7 +2493,7 @@ document.addEventListener('click', async (e) => {
       case 'phraseFind': return phraseDialog();
       case 'phraseFind2': return phraseDialog(document.getElementById('phQ').value);
       case 'dblOk': { (db.settings.dblOk ||= []).push(dblStable(id.split(',')) || id); if (db.settings.dblOk.length > 500) db.settings.dblOk = db.settings.dblOk.slice(-500); save(); document.getElementById('dlg').close(); render(); return dblGroups().length ? dblDialog() : toast('Ingen flere mulige dobbeltbookinger'); }
-      case 'dblCancel': { const v = db.visits.find((x) => x.id === id); if (!confirm(`Aflys ${v.service} ${fmt(v.plannedDate)}?`)) return; S.registerVisit(db, ui.user, id, { result: 'aflyst', opId: 'dbl:' + id, note: 'Dobbeltbooking' }); save(); document.getElementById('dlg').close(); render(); return dblDialog(); }
+      case 'dblCancel': { const v = db.visits.find((x) => x.id === id); if (!confirm(`Aflys ${v.service} ${fmt(v.plannedDate)}?`)) return; const r = S.tryRegister(db, ui.user, id, { result: 'aflyst', opId: 'dbl:' + id, note: 'Dobbeltbooking' }); if (r.conflict) alert(r.conflict); save(); document.getElementById('dlg').close(); render(); return dblDialog(); }
       case 'showIssues': return issuesDialog(id);
       case 'issueDone': { const [bid, k] = b.dataset.k.split(':'); const it = db.imports.find((x) => x.batchId === bid).issues[+k]; it.done = !it.done; save(); b.textContent = it.done ? '✓ Løst' : 'Markér løst'; b.closest('tr').style.opacity = it.done ? .45 : 1; return; }
       case 'empAdd': return empDialog(null);

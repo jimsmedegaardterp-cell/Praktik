@@ -64,18 +64,50 @@ export function registerVisit(db, user, visitId, payload) {
   return r;
 }
 
+/** Som registerVisit, men en fejl (fx besøget er fjernet på en anden enhed) bliver til en konflikt, så resten af en samlet handling fortsætter. */
+export function tryRegister(db, user, visitId, payload) { try { return registerVisit(db, user, visitId, payload); } catch (e) { return { changed: false, conflict: e.message }; } }
+
 /**
  * Færdigmelding af en hel rute (som i SkvizBiz). entries: [{ visitId, result, cashAmount, service, note, split }]
  * result 'aaben' = ikke udført endnu (røres ikke). opId er fast pr. besøg → gentagelse giver ingen dobbeltregistrering.
  */
 export function finishRoute(db, user, entries) {
-  const out = { done: 0, skipped: 0, conflicts: [] };
+  const out = { done: 0, skipped: 0, conflicts: [], failed: [] };
   for (const e of entries) {
     if (!e.result || e.result === 'aaben') { out.skipped++; continue; }
-    const r = registerVisit(db, user, e.visitId, { result: e.result, opId: 'fm:' + e.visitId, cashAmount: Number(e.cashAmount) || 0, payMethod: e.payMethod, service: e.service, note: e.note, split: e.split, extras: e.extras });
-    if (r.conflict) out.conflicts.push(r.conflict); else if (r.changed) out.done++;
+    const r = tryRegister(db, user, e.visitId, { result: e.result, opId: 'fm:' + e.visitId, cashAmount: Number(e.cashAmount) || 0, payMethod: e.payMethod, service: e.service, note: e.note, split: e.split, extras: e.extras });
+    if (r.conflict) { out.conflicts.push(r.conflict); out.failed.push({ visitId: e.visitId, reason: r.conflict }); } else if (r.changed) out.done++;
   }
   audit(db, user.id, 'route.finish', '-', out);
+  return out;
+}
+
+/** Det, der er skrevet på et besøg, før det er udført (kladden), og som skal følge med, når besøget flyttes: opgave og ekstraopgaver. */
+export function keepDraft(draft) {
+  const extras = (draft?.extras || []).filter((x) => x?.text); const out = {};
+  if (draft?.service) out.service = draft.service; if (extras.length) out.extras = extras;
+  return Object.keys(out).length ? out : null;
+}
+/** Marker flere besøg udført på én gang: ekstraopgaver, ændret opgave og provision fra kladden kommer med (faktura og løn). splitOf(v) = rutens normale provision. */
+export function finishBulk(db, user, visits, { note = '', splitOf = () => undefined } = {}) {
+  const out = { done: 0, conflicts: [], failed: [] }; const drafts = (db.vdraft ||= {});
+  for (const v of visits) {
+    const d = drafts[v.id] || {};
+    const r = tryRegister(db, user, v.id, { result: 'udfoert', opId: 'bulk:' + v.id + ':' + v.plannedDate, note, ...keepDraft(d), split: d.split ?? splitOf(v) });
+    if (r.conflict) { out.conflicts.push(r.conflict); out.failed.push({ visitId: v.id, reason: r.conflict }); } else { if (r.changed) out.done++; delete drafts[v.id]; }
+  }
+  return out;
+}
+
+/** Flyt (mode keep/shift) eller aflys (mode skip) flere besøg. Kan ét ikke (fx ændret på en anden enhed), fortsætter resten. → { done, failed } */
+export function moveBulk(db, user, visits, { mode, date, note = '' }) {
+  const out = { done: 0, failed: [] };
+  for (const v of visits) {
+    let why, changed = true;
+    if (mode === 'skip') ({ conflict: why, changed } = tryRegister(db, user, v.id, { result: 'aflyst', opId: 'bulk-aflys:' + v.id + ':' + v.plannedDate, note }));
+    else try { moveVisit(db, user, v.id, date, mode); } catch (e) { why = e.message; }
+    if (why) out.failed.push({ visitId: v.id, reason: why }); else if (changed) out.done++;
+  }
   return out;
 }
 
@@ -93,6 +125,7 @@ export function updateAgreement(db, a, vals, todayIso) {
 
 export function moveVisit(db, user, visitId, newDate, mode) {
   require_(user, 'visit.move');
+  if (!db.visits.some((x) => x.id === visitId)) throw new Error('Besøg findes ikke');
   const v = db.visits.find((x) => x.id === visitId);
   const ai = db.agreements.findIndex((a) => a.id === v.agreementId);
   const r = D.moveVisit(db.visits, db.agreements[ai], visitId, newDate, mode, { by: user.id, at: now() }, db.closedDays);
