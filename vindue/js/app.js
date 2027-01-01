@@ -1483,15 +1483,16 @@ async function optCompute(o, keepRoutes) {
 }
 const optPoint = (x) => (x.visitId ? addr(db.visits.find((v) => v.id === x.visitId)?.addressId) : addr(x.addressId)) || {};
 const gStopKey = (p) => O.ptKey(p) || p.street;
-const gPts = (stops) => [...new Map(stops.map(optPoint).filter((p) => p.lat != null || p.street).map((p) => [gStopKey(p), p])).values()];
+const gPts = (stops) => O.distinctStops(stops, optPoint);
 /** En dags måling hører til dens stop (og startadressen), ikke til datoen: ændres valget, gælder den kun for de dage, der stadig har præcis de samme stop. */
-const gDayId = (pts) => [gStopKey(startPoint()), ...pts.map(gStopKey).sort()].join(';');
+const gDayId = (pts) => pts && [gStopKey(startPoint()), ...pts.map(gStopKey).sort()].join(';');
 /** Google for en dags stop i bedste rækkefølge fra startadressen og hjem: { min, legs: [[bennøgle, min]], id }. Samme stop spørges der kun om én gang, så længe appen er åben. */
 async function optGoogleDay(stops, onCall) {
-  const pts = gPts(stops);
-  const st = startPoint(); const id = gDayId(pts); const mem = (ui._gDays ||= new Map()); if (mem.has(id)) return mem.get(id); if (!pts.length) { mem.set(id, { min: 0, legs: [], id }); return mem.get(id); }
+  const pts = gPts(stops); if (!pts) return { min: null, legs: [], id: null }; // et besøg uden adresse: dagen kan ikke måles
+  const st = startPoint(); const id = gDayId(pts); const mem = (ui._gDays ||= new Map()); if (mem.has(id)) return mem.get(id);
   const fake = pts.map((p, i) => ({ id: i, p })); const ord = DP.localOptimal(fake, (v) => v.p, st); onCall?.();
   const r = await DP.googleDay(db.settings.googleKey, { start: st, stops: ord.map((i) => pts[i]), optimize: true });
+  if (!DP.completeDay(r, pts.length)) return { min: null, legs: [], id: null }; // ufuldstændigt svar: gemmes ikke, så der kan spørges igen
   const seq = [st, ...r.order.map((i) => pts[ord[i]]), st]; const legs = [];
   for (let i = 1; i < seq.length; i++) { const a = O.ptKey(seq[i - 1]), b = O.ptKey(seq[i]), sec = r.legs[i - 1]?.sec; if (a && b && a !== b && sec != null) legs.push([O.legKey(a, b), sec / 60]); }
   const out = { min: DP.sumLegs(r.legs).sec / 60, legs, id }; mem.set(id, out); return out;
@@ -1501,7 +1502,7 @@ function optimView() {
   const h = (m) => D.hm(Math.round(m));
   const res = o.res; const sel = res ? res.moves.filter((m) => !o.off?.has(m.key)) : [];
   const ev = res ? (o.evalFor === sel.length + '|' + [...(o.off || [])].join() ? o.ev : (o.ev = O.evaluate(o.P, sel), o.gIds = new Map([...O.stopsByDate(o.P, sel)].map(([d, x]) => [d, gDayId(gPts(x))])), o.evalFor = sel.length + '|' + [...(o.off || [])].join(), o.ev)) : null;
-  const gOf = (d) => (res && hasG ? ui._gDays?.get(o.gIds.get(d))?.min ?? null : null); const gr = res && hasG ? O.googleReceipt(o.P, ev, gOf) : null; o.gr = gr;
+  const gOf = (d) => (res && hasG ? ui._gDays?.get(o.gIds.get(d))?.min ?? null : null); const gr = res && hasG ? O.googleReceipt(o.P, ev, gOf) : null; o.gr = gr; const noAddr = gr ? [...o.gIds].filter(([d, id]) => !id && d <= o.P.end).length : 0;
   const tot = (x) => (x ? x.work + x.drive : 0);
   const cls = (m) => (m > o.maxH * 60 ? 'color:var(--bad);font-weight:700' : m && m < optMinH(o) * 60 ? 'color:#b7791f' : '');
   const town = (a) => (a?.street?.match(/\d{4}\s+([^,]+)$/) || [])[1] || '';
@@ -1537,7 +1538,7 @@ function optimView() {
     <div class="row"><label>Beregningstid <select id="optMin2">${[[0.25, '15 sek.'], [1, '1 min'], [5, '5 min'], [20, '20 min'], [60, '1 time'], [180, '3 timer']].map(([m, t]) => `<option value="${m}" ${(o.minutes || 1) === m ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
       <button class="pri" data-act="optRun" ${o.busy || !st?.lat ? 'disabled' : ''}>${o.busy === 'run' ? 'Beregner …' : res ? '🔄 Beregn igen' : '✨ Beregn forslag'}</button>${o.busy === 'run' ? `<span class="small" id="optTick"></span><button class="small" data-act="optStop">Stop</button>` : ''}${o.busy && o.busy !== 'run' ? `<span class="small mute">${esc(o.busy)}</span>` : ''}</div>
     ${o.free && hasG ? `<div class="row small"><label><input type="checkbox" id="optGAuto" ${o.gAuto !== false ? 'checked' : ''} ${o.busy ? 'disabled' : ''}> <b>Kontrollér alle dage med Google, og ret dage over ${o.maxH} t</b> – lægges oven i beregningstiden</label></div>` : ''}
-    ${gr && (o.gInfo || gr.missing < gr.days) ? `<div class="${gr.over || gr.missing ? 'warnbox' : 'card'} small">${[gr.over ? `⚠️ ${gr.over} ${gr.over === 1 ? 'dag' : 'dage'} over ${o.maxH} t med Googles køretider (røde i tabellen)` : '', gr.missing ? `⚠️ Ikke fuldt kontrolleret med Google: ${gr.missing} af ${gr.days} dage mangler` : '', !gr.over && !gr.missing ? `✓ Kontrolleret med Google: ingen dage over ${o.maxH} t` : '', gr.missing ? '' : `kørsel i alt ${h(gr.drive)}`, o.gInfo?.stopped ? 'stoppet før tid' : '', o.gInfo?.error ? `Google svarede med en fejl: ${esc(o.gInfo.error)}` : ''].filter(Boolean).join(' · ')}</div>` : ''}
+    ${gr && (o.gInfo || gr.missing < gr.days) ? `<div class="${gr.over || gr.missing ? 'warnbox' : 'card'} small">${[gr.over ? `⚠️ ${gr.over} ${gr.over === 1 ? 'dag' : 'dage'} over ${o.maxH} t med Googles køretider (røde i tabellen)` : '', gr.missing ? `⚠️ Ikke fuldt kontrolleret med Google: ${gr.missing} af ${gr.days} dage mangler${noAddr ? ` (${noAddr} med besøg uden adresse kan ikke måles)` : ''}` : '', !gr.over && !gr.missing ? `✓ Kontrolleret med Google: ingen dage over ${o.maxH} t` : '', gr.missing ? '' : `kørsel i alt ${h(gr.drive)}`, o.gInfo?.stopped ? 'stoppet før tid' : '', o.gInfo?.error ? `Google svarede med en fejl: ${esc(o.gInfo.error)}` : ''].filter(Boolean).join(' · ')}</div>` : ''}
     ${res ? `<div class="grid" style="margin-top:8px"><div class="card"><div class="mute">Nu (${Math.round((D.diffDays(o.P.start, o.P.end) + 1) / 7)} uger)</div><div>${kpi(res.before)}</div><div class="small mute">${nOver(res.before)} dage over ${o.maxH} t</div></div>
       ${(() => { const cm = S.hardCapMin(o.maxH); const ow = S.overWorkDays(db, o.start, D.plannedFor(o.P.end, db.closedDays), cm, { stopMin: Number(db.settings.stopMin) || 0, isOther, only: (v) => !o.ign.has(v.routeId) }); if (!ow.length) return ''; // bevidste manuelle valg må gå over grænsen – advarsel, ingen blokering
         return `<div class="warnbox small" style="grid-column:1/-1">⚠️ ${ow.length} dag(e) har allerede mere end ${D.hm(cm)} arbejde <b>før kørsel</b> – typisk bevidste manuelle besøg. Det er tilladt og bevares; optimeringen gør dem ikke værre: ${ow.slice(0, 6).map((x) => `${fmt(x.date)} ${h(x.work)} (+${h(x.over)})`).join(', ')}${ow.length > 6 ? ' …' : ''}</div>`; })()}
@@ -1648,7 +1649,7 @@ async function optCalibrate() {
   const P1 = O.buildProblem(db, { ...P.opts, factor: 1 }); const est = O.evaluate(P1, []);
   const ratios = [];
   for (const [i, d] of days.entries()) { o.busy = `Måler dag ${i + 1}/${days.length} med Google …`; render();
-    const g = (await optGoogleDay(O.dayStops(P1, [], d))).min; const e = est.perDate[d].drive; if (e > 5) ratios.push(g / e); }
+    const g = (await optGoogleDay(O.dayStops(P1, [], d))).min; const e = est.perDate[d].drive; if (e > 5 && g != null) ratios.push(g / e); }
   ratios.sort((a, b) => a - b); const med = ratios.length ? ratios[Math.floor(ratios.length / 2)] : 1;
   o.factor = Math.round(Math.min(2.5, Math.max(0.6, med)) * 100) / 100; db.settings.driveFactor = o.factor; save(); o.calib = { n: ratios.length, txt: ratios.map((r) => r.toFixed(2)).join(', ') }; o.res = null;
   S.audit(db, ui.user.id, 'routes.optimize.calibrate', '-', { factor: o.factor, days: ratios.length });
@@ -2313,7 +2314,7 @@ document.addEventListener('click', async (e) => {
         const staleMsg = 'Kalenderen eller indstillingerne er ændret, siden forslaget blev beregnet (fx synk fra en anden enhed, et udført besøg, en ny fridag eller en anden maks.-dag).\n\nBeregn forslaget igen, før det gennemføres.';
         if (stale()) return alert(staleMsg);
         const fm = O.finalMoves(o.P, sel); const nR = o.routeMoves.filter((m) => !o.routeOff.has(m.key)).length;
-        if (!confirm(`${o.free ? `Flyt ${fm.moves.length} kunder til nye dage permanent fra ${fmt(o.start)}? Bagefter bygges nye ruter ud fra kalenderen.` : `Flyt ${nR} hele ruter og ${sel.length} enkeltkunder permanent (${fm.moves.length} kunder i alt) fra ${fmt(o.start)}?`}${o.gr && (o.gr.over || (o.gInfo && o.gr.missing)) ? `\n\n⚠️ ${[o.gr.over ? `${o.gr.over} ${o.gr.over === 1 ? 'dag' : 'dage'} over ${o.maxH} t med Googles køretider` : '', o.gr.missing ? `${o.gr.missing} dage er ikke kontrolleret med Google` : ''].filter(Boolean).join(', og ')}.` : ''}\n\nDet kan fortrydes bagefter med "Fortryd optimering", og backup-filen kan altid gendannes.`)) return;
+        if (!confirm(`${o.free ? `Flyt ${fm.moves.length} kunder til nye dage permanent fra ${fmt(o.start)}? Bagefter bygges nye ruter ud fra kalenderen.` : `Flyt ${nR} hele ruter og ${sel.length} enkeltkunder permanent (${fm.moves.length} kunder i alt) fra ${fmt(o.start)}?`}${o.gr && (o.gr.over || (o.gInfo && o.gr.missing)) ? `\n\n⚠️ ${[o.gr.over ? `${o.gr.over} ${o.gr.over === 1 ? 'dag' : 'dage'} over ${o.maxH} t med Googles køretider` : '', o.gr.missing ? `${o.gr.missing} ${o.gr.missing === 1 ? 'dag' : 'dage'} er ikke kontrolleret med Google` : ''].filter(Boolean).join(', og ')}.` : ''}\n\nDet kan fortrydes bagefter med "Fortryd optimering", og backup-filen kan altid gendannes.`)) return;
         // beskeden skal nå at blive vist, før kontrollen optager siden. Imens er Gennemfør låst, og det, der blev bekræftet, skal stadig være det valgte
         const resNow = o.res; const chosen = () => JSON.stringify([[...(o.off || [])].sort(), [...o.routeOff].sort()]); const chosenNow = chosen();
         toast('Kontrollerer hele kalenderen – det kan tage lidt tid …'); o.applying = true; try { await new Promise((r) => setTimeout(r, 60)); } finally { o.applying = false; }

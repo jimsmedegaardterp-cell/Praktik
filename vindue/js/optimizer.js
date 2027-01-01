@@ -444,6 +444,11 @@ export function googleReceipt(P, ev, googleMin) {
   for (const [d, x] of Object.entries(ev.perDate)) { if (d > P.end) continue; out.days++; const g = googleMin(d); if (g == null) { out.missing++; continue; } out.drive += g; if (x.work + g > P.opts.maxDay + 0.5) out.over++; }
   return out;
 }
+/** Dagens forskellige stop (ét pr. sted), eller null, hvis bare ét besøg hverken har koordinater eller adresse: så ville en måling kun dække en del af dagen. */
+export function distinctStops(stops, pointOf) {
+  const out = new Map(); for (const x of stops) { const p = pointOf(x); const k = ptKey(p) || p?.street?.trim(); if (!k) return null; out.set(k, p); }
+  return [...out.values()];
+}
 /** Alle dages stop på én gang: dato → stop (som dayStops). */
 export function stopsByDate(P, moves) {
   const chosen = new Map(moves.map((m) => [m.key, m])); const out = new Map(); const add = (d, x) => { if (!out.has(d)) out.set(d, []); out.get(d).push(x); };
@@ -522,23 +527,23 @@ export function optimizeFree(db, opts, { now } = {}) {
 }
 /**
  * Efterregn et forslag med rigtige køretider: mål alle dage, lær benenes tider, og søg kort videre fra forslaget, til ingen dag er over maks. – højst `rounds` gange.
- * first = { P, moves, after, … } · solve({ legs, legBias, init, lnsT0 }) → nyt forslag · measure(stops, dato) → { min, legs: [[nøgle, min]] }.
+ * first = { P, moves, after, … } · solve({ legs, legBias, init, lnsT0 }) → nyt forslag · measure(stops, dato) → { min, legs: [[nøgle, min]] }; min = null: dagen kan ikke måles (tælles i missing).
  * Dage, der allerede er over maks. med motorens eget mål (fx manuelle besøg), kan søgningen ikke rette; de udløser ikke en ny runde.
- * Returnerer det bedste MÅLTE forslag: færrest minutter over maks., derefter mindst samlet pris. Fejler eller stoppes det undervejs, gælder det bedste målte (eller det første, umålt).
+ * Returnerer det bedste MÅLTE forslag: færrest umålte dage, så færrest minutter over maks., derefter mindst samlet pris. Fejler eller stoppes det undervejs, gælder det bedste målte (eller det første, umålt).
  */
 export async function refine(first, { solve, measure, rounds = 4, onStep = () => {} }) {
   const legs = {}, seen = new Map(); let cur = first, best = null, error = null, r = 0; const bin = (k, m) => { const x = (seen.get(k) || seen.set(k, [0, 0]).get(k)); x[0] += m; x[1]++; legs[k] = x[0] / x[1]; };
   const done = new Set();
   for (; ; r++) {
-    const max = cur.P.opts.maxDay; const google = {}; let over = 0, drive = 0, todo = 0;
+    const max = cur.P.opts.maxDay; const google = {}; let over = 0, drive = 0, todo = 0, missing = 0;
     try {
       const ds = Object.entries(cur.after.perDate).filter(([d]) => d <= cur.P.end); const at = stopsByDate(cur.P, cur.moves);
       const ms = []; for (let i = 0; i < ds.length; i += 4) { onStep({ round: r, i, n: ds.length, cur }); ms.push(...await Promise.all(ds.slice(i, i + 4).map(([d]) => measure(at.get(d) || [], d)))); }
-      for (const [i, [d, x]] of ds.entries()) { const m = ms[i]; google[d] = m.min; drive += m.min;
+      for (const [i, [d, x]] of ds.entries()) { const m = ms[i]; if (m.min == null) { missing++; continue; } google[d] = m.min; drive += m.min;
         for (const [k, min] of m.legs) { const id = m.id + '#' + k; if (m.id == null || !done.has(id)) { if (m.id != null) done.add(id); bin(k, min); } }
         const o = x.work + m.min - max; if (o > 0.5) { over += o; if (x.work + x.drive <= max + 1) todo++; } }
     } catch (e) { error = e; break; }
-    const cand = { ...cur, google, overMin: over, googleDrive: drive, round: r }; if (!best || over < best.overMin - 0.5 || (Math.abs(over - best.overMin) <= 0.5 && drive < best.googleDrive)) best = cand;
+    const cand = { ...cur, google, missing, overMin: over, googleDrive: drive, round: r }; if (!best || missing < best.missing || (missing === best.missing && (over < best.overMin - 0.5 || (Math.abs(over - best.overMin) <= 0.5 && drive < best.googleDrive)))) best = cand;
     if (!todo || r >= rounds) break;
     onStep({ round: r + 1, solving: true, cur: best });
     try { cur = await solve({ legs: { ...legs }, legBias: legBias(legs, cur.P.opts.factor), init: cur.moves.map((m) => [m.key, m.shift]), lnsT0: 3 }); } catch (e) { error = e; break; }

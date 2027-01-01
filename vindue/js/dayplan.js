@@ -133,6 +133,9 @@ export async function googleDay(key, { start, end, stops, optimize: opt }, fetch
   return { order, legs, polylines };
 }
 
+/** Dækker Googles svar hele dagen? Hvert af de n stop præcis én gang, og ét ben mere end stop (fra start og hjem igen) med en gyldig tid. */
+export const completeDay = (r, n) => r?.order?.length === n && new Set(r.order).size === n && r.order.every((i) => Number.isInteger(i) && i >= 0 && i < n) && r.legs?.length === n + 1 && r.legs.every((l) => Number.isFinite(l.sec) && l.sec >= 0);
+
 /* ---------------- Koordinater for adresser (via Routes API – samme nøgle) ----------------
  * computeRoutes med adresser som stop returnerer start/slut-koordinat for hvert ben → op til 26 adresser pr. kald.
  * Fejler en bid (fx en adresse Google ikke kender), slås adresserne op én ad gangen, så kun den ukendte mangler.

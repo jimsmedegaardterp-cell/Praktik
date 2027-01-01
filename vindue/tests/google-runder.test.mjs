@@ -49,3 +49,13 @@ test('kvittering: følger det valgte forslag – fravalg kræver ny måling, og 
   const E = O.evaluate(r.P, r.moves), m = O.stopsByDate(r.P, r.moves), tot = Object.entries(E.perDate).filter(([d]) => d <= r.P.end).map(([d, x]) => x.work + mem.get(id(m.get(d)))).sort((a, b) => b - a); const lim = (tot[2] + tot[3]) / 2;
   assert.equal(O.googleReceipt({ ...r.P, opts: { ...r.P.opts, maxDay: lim - 0.5 } }, E, (d) => mem.get(id(m.get(d)))).over, tot.filter((x) => x > lim).length, 'dage over maks. tælles');
 });
+
+test('et besøg uden adresse eller et ufuldstændigt svar: dagen er ikke målt, og kvitteringen bliver ikke grøn', async () => {
+  const P = { a: { lat: 57, lng: 10 }, b: { lat: 57, lng: 10 }, c: { lat: null, street: 'Vej 1, 9870 Sindal' }, d: {}, e: { lat: null, street: ' ' } }; const pts = (...ks) => O.distinctStops(ks, (k) => P[k]);
+  assert.deepEqual(pts('a', 'b', 'c'), [P.b, P.c], 'samme sted tæller én gang; adresse uden koordinater kan Google finde'); assert.equal(pts('a', 'd'), null); assert.equal(pts('a', 'e'), null); assert.equal(pts('d'), null); assert.equal(O.distinctStops(['x'], () => undefined), null);
+  const L = (n) => Array.from({ length: n }, () => ({ sec: 60, m: 1 })); assert.ok(DP.completeDay({ order: [1, 0], legs: L(3) }, 2));
+  for (const r of [{ order: [0], legs: L(3) }, { order: [0, 0], legs: L(3) }, { order: [0, 2], legs: L(3) }, { order: [0, undefined], legs: L(3) }, { order: [0, 1], legs: L(2) }, { order: [0, 1], legs: [...L(2), { sec: NaN }] }, {}, null]) assert.equal(!!DP.completeDay(r, 2), false, JSON.stringify(r));
+  const t = setup(); const first = await t.solve({}); const bad = Object.keys(first.after.perDate).filter((d) => d <= first.P.end)[3];
+  const r = await O.refine(first, { solve: t.solve, measure: async (x, d) => (d === bad ? { min: null, legs: [], id: null } : { min: 0, legs: [], id: d }) }); assert.equal(r.error, null); assert.equal(r.missing, 1); assert.equal(r.google[bad], undefined);
+  assert.equal(O.googleReceipt(r.P, r.after, (d) => r.google[d]).missing, 1);
+});
