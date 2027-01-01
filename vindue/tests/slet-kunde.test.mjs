@@ -261,3 +261,26 @@ test('To enheder mærker samme note forskelligt: den skarpeste markering vinder 
   for (const [x, y, best] of [[true, 'nr', 'nr'], ['nr', true, 'nr'], [undefined, true, true], [undefined, 'nr', 'nr'], [true, undefined, true]]) {
     assert.deepEqual(E.mergeLoose(o(x), o(y)).carryObs.map((z) => z.unsure), [best]); const m = SY.resolveConflict({ kind: 'note', id: 'l', data: note(x) }, { data: note(y) }); assert.equal((m.take === 'server' ? note(y) : m.data).unsure, best, `${x} ${y}`); }
 });
+
+/* ---- 8285395208: samtidige markeringer, og navnet på en linje, der allerede er usikker ---- */
+test('Usikker note med et nummer, to kunder deler: navnet afgør ikke længere noget – heller ikke ved sletning', async () => {
+  const { db, id, v, c, o } = twins(); bill(db, v); Object.assign(c, { customerNo: '101', skvizbizId: null }); Object.assign(o, { name: 'Et Andet Navn', customerNo: '202', skvizbizId: '101' }); const street = db.addresses.find((x) => x.customerId === o.id).street;
+  const put = (unsure) => { db.settings.carryObs = [{ id: 'o1', no: '101', name: c.name, street, obs: 'O', ...(unsure ? { unsure } : {}) }]; db.customerNotes = [{ id: 'l', customerId: null, carryNo: '101', carryName: c.name, text: 'N', ...(unsure ? { unsure } : {}) }]; };
+  put(); const plain = clone(db); S.deleteCustomer(plain, admin, id); assert.deepEqual([plain.settings.carryObs.length, plain.customerNotes.length], [0, 0], 'uden markering afgør navnet det stadig');
+  put(true); assert.match(E.deleteCheck(db, id).warn.join(), /2 løse noter/); S.deleteCustomer(db, admin, id);
+  for (const d of await fresh2(db)) { assert.deepEqual([d.settings.carryObs.map((x) => x.unsure), d.customerNotes.map((x) => x.unsure)], [['nr'], ['nr']]); assert.deepEqual(got(d, o.id), [0, 0, 2]); assert.equal(S.relinkCarriedNotes(d), 0); assert.deepEqual(got(d, o.id), [0, 0, 2]); S.deleteCustomer(d, admin, o.id); assert.deepEqual([d.settings.carryObs.length, d.customerNotes.length], [0, 0], 'ingen tilbage, den kan tilhøre'); }
+});
+test('OBS mærket og skærpet på én enhed, mens en anden fjerner eller mærker den: én linje, ingen dubletter, og fjernet er fjernet', () => {
+  for (const orig of [{ no: '101', name: 'Test', obs: 'O' }, { id: 'o1', no: '101', name: 'Test', obs: 'O' }]) {
+    const mk = () => { const db = S.emptyDb(); db.customers = [{ id: 'A', name: 'Test', customerNo: '202', phone: '' }, { id: 'B', name: 'Test', customerNo: '303', phone: '' }]; db.settings.carryObs = [clone(orig)]; return db; };
+    const one = mk(); S.deleteCustomer(one, admin, 'A'); assert.equal(one.settings.carryObs[0].unsure, true); const two = clone(one); two.customers.push({ id: 'P', name: 'Test', customerNo: '101', phone: '' }, { id: 'Q', name: 'Test', customerNo: '404', skvizbizId: '101', phone: '' }); S.deleteCustomer(two, admin, 'P'); assert.equal(two.settings.carryObs[0].unsure, 'nr');
+    const gone = mk(); E.setLoose(gone.settings, 'carryObs', []); const goneLate = clone(one); E.setLoose(goneLate.settings, 'carryObs', []); const all = { orig: mk(), one, two };
+    for (const [x, a] of Object.entries(all)) { for (const [y, b] of Object.entries(all)) assert.deepEqual(E.mergeLoose(a.settings, b.settings).carryObs.map((z) => z.unsure), [x === 'two' || y === 'two' ? 'nr' : x === 'one' || y === 'one' ? true : undefined], `${x}+${y}`);
+      for (const g of [gone, goneLate]) { assert.deepEqual(E.mergeLoose(a.settings, g.settings).carryObs, [], x); assert.deepEqual(E.mergeLoose(g.settings, a.settings).carryObs, [], x); } }
+  }
+});
+test('Note koblet på én enhed og markeret usikker på en anden: usikker vinder uanset rækkefølge', () => {
+  const base = { id: 'l', text: 'N' }; const linked = { ...base, customerId: 'P', addressId: 'a' }; for (const unsure of [true, 'nr']) { const open = { ...base, customerId: null, carryNo: '101', carryName: 'Test', unsure };
+    for (const [x, y] of [[linked, open], [open, linked]]) { const m = SY.resolveConflict({ kind: 'note', id: 'l', data: x }, { data: y }); assert.deepEqual(m.take === 'server' ? y : m.data, open); } }
+  const rest = { ...base, customerId: null, carryNo: '101', carryName: 'Test' }; const m = SY.resolveConflict({ kind: 'note', id: 'l', data: linked }, { data: rest }); assert.deepEqual(m.data, linked, 'uden markering gælder koblingen');
+});
