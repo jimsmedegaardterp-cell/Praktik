@@ -319,9 +319,9 @@ function customerForm(c, preset = null) {
     <div class="row"><label><span>CVR nr.</span><input name="cvr" value="${esc(c.cvr || '')}" style="width:120px"></label><label><span>Kontaktperson</span><input name="contact" value="${esc(c.contact || '')}"></label></div>
     <h3>Fakturering og betaling</h3>
     <div class="row"><label><span>Fakturatype</span><select name="invoiceType">${Object.entries(INVTYPE).map(([k, v]) => `<option value="${k}" ${k === (c.invoiceType || 'email') ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
-    <label><span>Fakturainterval</span><select name="invoiceInterval"><option value="besoeg">Ved hvert besøg</option><option value="maaned" ${c.invoiceInterval === 'maaned' ? 'selected' : ''}>Samlet pr. måned</option><option value="betaler" ${c.invoiceInterval === 'betaler' ? 'selected' : ''}>Saml, til egen adresse er taget</option></select></label>
+    <label><span>Fakturainterval</span><select name="invoiceInterval"><option value="besoeg">Ved hvert besøg</option><option value="maaned" ${c.invoiceInterval === 'maaned' ? 'selected' : ''}>Samlet pr. måned</option><option value="betaler" ${c.invoiceInterval === 'betaler' ? 'selected' : S.jointAllowed(db, !!cloud?.economic) ? '' : 'disabled'}>Saml, til egen adresse er taget</option></select></label>
     <label><span>Betalingsbetingelser: d.d. +</span><input name="paymentDays" type="number" min="0" value="${c.paymentDays ?? 8}" style="width:70px"> dage</label></div>
-    <p class="small mute">"Saml, til egen adresse er taget" er til kunder, der betaler for flere adresser: alle husene kommer på én faktura, dagen efter at kundens egen adresse er taget. Fristen regnes derfra, så 8 dage er normalt nok.</p>
+    <p class="small mute">"Saml, til egen adresse er taget" er til kunder, der betaler for flere adresser: alle husene kommer på én faktura, dagen efter at kundens egen adresse er taget. Fristen regnes derfra, så 8 dage er normalt nok.${S.jointAllowed(db, !!cloud?.economic) ? '' : ' <b>Kan vælges, når den nye serverfunktion er lagt ind i Supabase, og Admin → e-conomic har været åbnet.</b>'}</p>
     <div class="row"><label><span>Betaling</span><select name="paymentMethod">${Object.entries(PAY).map(([k, v]) => `<option value="${k}" ${k === (c.paymentMethod || 'bank') ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
     <label><input type="checkbox" name="vatLiable" ${D.isVatFree(c) ? '' : 'checked'}> Momspligtig</label></div>
     ${c.billTo && cust(c.billTo) ? `<p class="small">💳 Faktureres via <b>${esc(cust(c.billTo).name)}</b> – fakturaen går til betalerens adresse, og betalerens kundekort afgør, om der er moms på.</p>` : ''}
@@ -419,7 +419,7 @@ function bulkCustomers(kind) {
     ui._smsList = cs.filter((c) => D.normalizePhone(c.phone)).map((c) => ({ c, text: D.renderTemplate(f.text, { navn: c.name.split(' ')[0] }) }));
     setTimeout(() => openDlg(`<h2>Send SMS (${ui._smsList.length})</h2>${ui._smsList.map((x, i) => `<div class="row" style="border-bottom:1px solid var(--line);padding:6px 0"><div class="sp"><b>${esc(x.c.name)}</b><div class="small mute">${esc(x.text)}</div></div><a class="btn pri" data-smsi="${i}" href="${smsLink(D.normalizePhone(x.c.phone), x.text)}">📱 Send</a></div>`).join('')}`, null, 'Luk'), 50); });
   if (kind === 'group') return openDlg(`<h2>👥 Kundegruppe for ${n} kunder</h2><label><span>Ny gruppe</span><select name="g">${GROUPS.map((g) => `<option>${esc(g)}</option>`).join('')}</select></label>`, (f) => { cs.forEach((c) => (c.group = f.g)); S.audit(db, ui.user.id, 'customers.group', '-', { n, group: f.g }); toast(`${n} kunder flyttet til ${f.g}`); });
-  if (kind === 'interval') return openDlg(`<h2>🧾 Fakturainterval for ${n} kunder</h2><label><span>Faktura</span><select name="iv"><option value="besoeg">Ved hvert besøg</option><option value="maaned">Samlet pr. måned</option><option value="betaler">Saml, til egen adresse er taget</option></select></label>`, (f) => { cs.forEach((c) => (c.invoiceInterval = f.iv)); S.audit(db, ui.user.id, 'customers.invoiceInterval', '-', { n, v: f.iv }); toast('Fakturainterval opdateret'); });
+  if (kind === 'interval') return openDlg(`<h2>🧾 Fakturainterval for ${n} kunder</h2><label><span>Faktura</span><select name="iv"><option value="besoeg">Ved hvert besøg</option><option value="maaned">Samlet pr. måned</option>${S.jointAllowed(db, !!cloud?.economic) ? '<option value="betaler">Saml, til egen adresse er taget</option>' : ''}</select></label>`, (f) => { cs.forEach((c) => (c.invoiceInterval = f.iv)); S.audit(db, ui.user.id, 'customers.invoiceInterval', '-', { n, v: f.iv }); toast('Fakturainterval opdateret'); });
   if (kind === 'remember') return openDlg(`<h2>📝 Husk næste gang – ${n} kunder</h2><label><span>Tekst (udskrives på ruteseddel én gang)</span><input name="t" required></label>`, (f) => { cs.forEach((c) => (c.rememberNext = f.t.trim())); S.audit(db, ui.user.id, 'customers.remember', '-', { n }); toast('Gemt på ' + n + ' kunder'); });
   if (kind === 'route') { const ags = db.agreements.filter((a) => a.active && ids.includes(a.customerId));
     return openDlg(`<h2>🗺 Flyt ${n} kunder til rute</h2><label><span>Rute</span><select name="r">${db.routes.map((r) => `<option value="${r.id}">${esc(r.name)} (hver ${r.intervalWeeks}. uge · næste ${fmt(D.nextRouteDate(r, todayIso()) || todayIso())})</option>`).join('')}</select></label>
@@ -2005,7 +2005,7 @@ function strandedCard() {
 }
 /** Ventende besøg i køen: hvem og hvad der ventes på. Uden et planlagt besøg hos betaleren ville husene vente for evigt – det skal ses. */
 function waitText(p) {
-  if (!p) return ''; const t = todayIso(); if (db.visits.some((v) => v.customerId === p.id && D.isBillable(v) && v.completion?.at.slice(0, 10) === t)) return '<div class="small mute">⏳ samles på én faktura i morgen</div>';
+  if (!p) return ''; if (db.visits.some((v) => v.customerId === p.id && D.isBillable(v) && v.completion?.at && D.dkDate(v.completion.at) === D.dkDate(Date.now()))) return '<div class="small mute">⏳ samles på én faktura i morgen</div>';
   const next = db.visits.filter((v) => v.customerId === p.id && (v.status === 'planlagt' || v.status === 'udsat')).map((v) => v.plannedDate).sort()[0];
   return next ? `<div class="small mute">⏳ venter på ${esc(p.name)}s egen adresse (${fmt(next)})</div>` : `<div class="small" style="color:var(--bad)">⚠️ venter på ${esc(p.name)}, som ikke har noget planlagt besøg – vælg selv til fakturering</div>`;
 }
@@ -2909,6 +2909,7 @@ async function ecoCard() {
   catch (e) { el.innerHTML = head + `<p class="warn-t">${esc(e.message)}</p><p class="small">Opsætning: se <b>vindue/supabase/OPSÆTNING.md → e-conomic</b>. Fakturering kører i øve-udgave, indtil forbindelsen virker.</p><button data-act="ecoRetry">Prøv igen</button>`; return; }
   const sel = (key, list, label, fmt = (x) => `${x.id} · ${x.name}`) => `<label><span>${label}</span><select data-eco="${key}"><option value="">– vælg –</option>${list.map((x) => `<option value="${esc(x.id)}" ${String(cfg[key] ?? '') === String(x.id) ? 'selected' : ''}>${esc(fmt(x))}</option>`).join('')}</select></label>`;
   // nyt regnskab? (fx skift fra prøveregnskab til det rigtige) – gamle fakturaer og kundenumre må ikke blandes med det nye
+  if ((info.minApp ?? null) !== (cfg.minApp ?? null)) { cfg.minApp = info.minApp ?? null; save(); } // S.jointAllowed
   const ag = String(info.agreementNumber || '');
   if (ag && S.confirmAgreement(db, ag)) save(); // helt ny opsætning uden gamle data
   const known = cfg.confirmedAgreement || cfg.agreementNumber;

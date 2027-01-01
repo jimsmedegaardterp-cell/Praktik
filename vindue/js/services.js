@@ -567,10 +567,12 @@ export function mayRunAuto(settings, device, nowMs = Date.now()) {
  * → (besøg) => betaleren, der ventes på, eller null
  */
 export function payerWait(db, nowMs = Date.now()) {
-  const today = new Date(nowMs).toISOString().slice(0, 10); const byId = new Map(db.customers.map((c) => [c.id, c])); const last = new Map();
-  for (const v of db.visits) if (byId.get(v.customerId)?.invoiceInterval === 'betaler' && D.isBillable(v) && v.completion?.at) { const d = v.completion.at.slice(0, 10); if (d < today && d > (last.get(v.customerId) || '')) last.set(v.customerId, d); }
-  return (v) => { const p = payerOf(db, byId.get(v.customerId)); return p?.invoiceInterval === 'betaler' && v.completion.at.slice(0, 10) > (last.get(p.id) || '') ? p : null; };
+  const today = D.dkDate(nowMs); const byId = new Map(db.customers.map((c) => [c.id, c])); const last = new Map();
+  for (const v of db.visits) if (byId.get(v.customerId)?.invoiceInterval === 'betaler' && D.isBillable(v) && v.completion?.at) { const d = D.dkDate(v.completion.at); if (d < today && d > (last.get(v.customerId) || '')) last.set(v.customerId, d); }
+  return (v) => { const p = payerOf(db, byId.get(v.customerId)); return p?.invoiceInterval === 'betaler' && D.dkDate(v.completion.at) > (last.get(p.id) || '') ? p : null; };
 }
+/** Ældre apps kender ikke "saml" og ville fakturere husene enkeltvis. Valget åbnes derfor først, når serverfunktionen har oplyst, at den afviser dem (ping → minApp). */
+export const jointAllowed = (db, online) => !online || Number(db.settings.economic?.minApp) >= 165;
 /** Besøg, som automatikken burde have faktureret for mere end `hours` timer siden (fx fordi den valgte enhed ikke har været åben). */
 export function autoBacklog(db, { nowMs = Date.now(), hours = 2, graceMin = 5 } = {}) {
   const from = db.settings.economic?.autoFrom; if (!from) return 0;

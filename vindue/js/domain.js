@@ -131,6 +131,9 @@ export function generateVisits(agreement, fromIso, toIso_, existing = [], extraC
 export const RESULTS = { udfoert: 'Udført', delvis: 'Delvist udført', forgaeves: 'Forgæves besøg', udsat: 'Udsat', aflyst: 'Aflyst' };
 const FINAL = new Set(['udfoert', 'delvis', 'forgaeves', 'aflyst']);
 const BILLABLE = new Set(['udfoert', 'delvis']);
+const DK_DAY = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Copenhagen', year: 'numeric', month: '2-digit', day: '2-digit' });
+/** Dansk kalenderdag (åååå-mm-dd) for et tidspunkt, uanset enhedens tidszone og sommertid. */
+export const dkDate = (t) => DK_DAY.format(new Date(t));
 export const isBillable = (v) => BILLABLE.has(v.status);
 
 /**

@@ -50,7 +50,7 @@ export function serve(rest, lock = rest.lock) {
   const createClient = () => ({ auth: { getUser: async () => ({ data: { user: { id: 'u' } } }) }, from: () => ({ select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: { org_id: 'o', role: 'admin' } }) }) }) }), rpc: async (fn, { o, ...args }) => { if (fn === 'is_admin') return { data: true }; if (!lock) return { error: { code: 'PGRST202', message: 'Could not find the function' } }; return { data: lock[fn](args) }; } });
   new Function('Deno', 'createClient', 'fetch', js)(Deno, createClient, rest.fetch);
   // direkte kald i testene sker som standard fra en app, der er bekræftet til regnskabet (EconomicApi sender altid selv sit aftalenummer)
-  return async (op, p = {}) => { const r = await (await handler(new Request('http://x', { method: 'POST', body: JSON.stringify({ op, app: 164, agreement: '1', ...p }) }))).json(); if (!r.ok) throw new Error(r.error); return r.data; };
+  return async (op, p = {}) => { const r = await (await handler(new Request('http://x', { method: 'POST', body: JSON.stringify({ op, app: 165, agreement: '1', ...p }) }))).json(); if (!r.ok) throw new Error(r.error); return r.data; };
 }
 export function setup(over = {}) {
   const db = seedDb('2026-11-02'); db.settings.economic = { ...cfg, ...over }; const rest = fakeRest(); const call = serve(rest); const api = new EconomicApi(call, db.settings.economic);

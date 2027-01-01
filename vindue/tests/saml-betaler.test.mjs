@@ -5,7 +5,8 @@ import * as S from '../js/services.js';
 import * as D from '../js/domain.js';
 import * as G from '../js/gdpr.js';
 import { seedDb } from '../js/seed.js';
-import { MockEconomic } from '../js/adapters.js';
+import { MockEconomic, EconomicApi } from '../js/adapters.js';
+import { setup as server } from './helpers/economic-server.mjs';
 
 const admin = { id: 'u1', role: 'admin', employeeId: 'e1' };
 function setup(interval = 'betaler') {
@@ -53,4 +54,30 @@ test('et nyt udtræk fra SkvizBiz overskriver ikke valget eller fristen', () => 
   const db = seedDb('2026-11-02'); const c = db.customers[0]; c.customerNo = '00000018'; const files = [{ name: 'p', json: { id: 500, number: 18, name: c.name, deleted: 'no', payment_2: 35 } }];
   const ups = () => G.gdprUpdates(G.buildGdprPlan(files, db, { today: '2026-11-02' }), db)[0]?.set || {};
   Object.assign(c, { paymentDays: 8, paymentTerms: 'Netto 8 dage' }); assert.equal(ups().paymentDays, 35, 'kontrol'); c.invoiceInterval = 'betaler'; for (const k of ['invoiceInterval', 'paymentDays', 'paymentTerms']) assert.ok(!(k in ups()), k);
+});
+
+test('dansk kalenderdag afgør det omkring midnat, både sommer og vinter', async () => {
+  for (const [t, d] of [['2027-07-01T21:59:59Z', '2027-07-01'], ['2027-07-01T22:00:00Z', '2027-07-02'], ['2027-01-01T22:59:59Z', '2027-01-01'], ['2027-01-01T23:00:00Z', '2027-01-02'], ['2027-03-28T22:00:00Z', '2027-03-29'], ['2027-10-31T22:30:00Z', '2027-10-31']]) assert.equal(D.dkDate(t), d, t);
+  for (const [early, late, before, after] of [['2027-06-30T22:30:00Z', '2027-07-01T20:00:00Z', '2027-07-01T21:59:00Z', '2027-07-01T22:01:00Z'], ['2027-01-04T23:30:00Z', '2027-01-05T20:00:00Z', '2027-01-05T22:59:00Z', '2027-01-05T23:01:00Z']]) {
+    const t = setup(); const reg = (c, at, opId) => { const v = t.db.visits.find((x) => x.customerId === c.id && x.status === 'planlagt'); S.registerVisit(t.db, admin, v.id, { result: 'udfoert', opId, at }); return v.id; };
+    const p = reg(t.p, early, 'p'); const a = reg(t.a, late, 'a'); reg(t.b, new Date(Date.parse(after) + 60e3).toISOString(), 'b'); // b: lige efter dansk midnat = næste dag, så den venter
+    assert.equal((await t.auto(before)).length, 0, 'samme danske dag er ikke slut'); assert.deepEqual(ids(await t.auto(after)), [[a, p].sort()]); }
+});
+
+test('to enheder med forskellig kø samtidig: hvert besøg på præcis én faktura, også når den ene mangler et hus', async () => {
+  for (const order of ['samtidig', 'den med færrest først', 'den med flest først']) { const t = server(); const { db } = t; const [p, a, b] = db.customers; a.billTo = b.billTo = p.id; p.invoiceInterval = 'betaler'; p.customerNo = '1234';
+    const reg = (d, c) => { const v = d.visits.find((x) => x.customerId === c.id && x.status === 'planlagt'); S.registerVisit(d, admin, v.id, { result: 'udfoert', opId: 'z' + v.id, at: '2026-11-03T10:00:00Z' }); return v.id; };
+    const all = [reg(db, p), reg(db, a)]; const few = JSON.parse(JSON.stringify(db)); all.push(reg(db, b));
+    const run = (d, at) => S.autoInvoice(d, admin, new EconomicApi(t.call, d.settings.economic), { from: '2000-01-01', nowMs: Date.parse(at) }); const at = '2026-11-04T08:00:00Z';
+    if (order === 'samtidig') await Promise.all([run(db, at), run(few, at)]); else for (const d of order === 'den med færrest først' ? [few, db] : [db, few]) await run(d, at);
+    // synk: enhederne får hinandens fakturaer; det manglende hus når frem til den anden
+    const links = new Map(); for (const l of [...few.invoiceLinks, ...db.invoiceLinks]) if (!links.has(l.id) || l.status === 'kladde') links.set(l.id, l); db.invoiceLinks = [...links.values()];
+    await run(db, '2026-11-04T09:00:00Z'); await run(db, '2026-11-04T10:00:00Z');
+    const live = db.invoiceLinks.filter((l) => l.status === 'kladde'); assert.deepEqual(live.flatMap((l) => l.visitIds).sort(), [...all].sort(), order); assert.equal(Object.keys(t.rest.st.drafts).length, live.length, 'ingen ukendte kladder i e-conomic'); assert.ok(live.length <= 2);
+    assert.equal(S.billableQueue(db).length, 0); }
+});
+
+test('valget er låst, til serverfunktionen selv oplyser, at den afviser ældre apps', async () => {
+  const t = server(); const r = await t.api.ping(); assert.equal(r.minApp, 165); await assert.rejects(t.call('ping', { app: r.minApp - 1 }), /for gammel/);
+  const db = { settings: {} }; assert.equal(S.jointAllowed(db, true), false); db.settings.economic = { minApp: null }; assert.equal(S.jointAllowed(db, true), false); db.settings.economic.minApp = r.minApp; assert.equal(S.jointAllowed(db, true), true); assert.equal(S.jointAllowed({ settings: {} }, false), true, 'øve-udgaven');
 });
