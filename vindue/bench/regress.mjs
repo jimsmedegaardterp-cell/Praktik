@@ -25,14 +25,16 @@ const START = '2027-01-06', ST = { lat: 57.4705, lng: 10.2005 }, CAP = 540, TOL 
 const user = { id: 'u', role: 'admin' }; const isOther = (v) => v.routeId === 'RT';
 
 D.setHolidayShift(START); // som appen: transportbåndet for helligdage er slået til
-const db = gen({ mode, scale, durMul });
+const db = gen({ mode, scale, durMul, season: Number(arg('season', 0)) }); // --season 0.25: en fjerdedel af kunderne holder vinterpause (dec.–feb.)
+// vægte til sammenligning, fx --margin 10 --underw 0 --minday 300 (ellers motorens standard)
+const weights = Object.fromEntries([['margin', 'margin'], ['underw', 'underW'], ['minday', 'minDay'], ['dayfix', 'dayFix']].filter(([k]) => process.argv.includes('--' + k)).map(([k, n]) => [n, Number(arg(k))]));
 const leg = (a, b) => (DP.km(a, b) * 1.3) / 50 * 60;
 const live = (v) => !v.manual && (v.status === 'planlagt' || v.status === 'udsat') && !isOther(v);
 const rhythmOf = () => { const m = new Map(); for (const v of db.visits) if (live(v) && v.rhythmDate >= START && v.rhythmDate <= END) (m.get(v.agreementId) || m.set(v.agreementId, []).get(v.agreementId)).push(v.rhythmDate); for (const a of m.values()) a.sort(); return m; };
 const r0 = rhythmOf();
 
 const t0 = Date.now();
-const optOpts = { mode: 'free', start: START, startPoint: ST, ignoreRouteIds: ['RT'], maxDay: CAP, factor: 1, timeMs: 3000, saMs: secs * 1000, seed, windowBack: 4, windowFwd: 10, ...(Number.isNaN(early) ? {} : { early }) };
+const optOpts = { mode: 'free', start: START, startPoint: ST, ignoreRouteIds: ['RT'], maxDay: CAP, factor: 1, timeMs: 3000, saMs: secs * 1000, seed, windowBack: 4, windowFwd: 10, ...(Number.isNaN(early) ? {} : { early }), ...weights };
 /** Tilføj kandidater, hvor en ren 8-ugers kunde skifter omgang: tidligere, hvis der er plads efter START, ellers senere. Samme antal besøg. */
 function addPhase8(P) {
   const iv = new Map(db.agreements.map((a) => [a.id, a.intervalWeeks]));
@@ -72,8 +74,8 @@ const days = Object.entries(tots).sort().map(([d, x]) => ({ d, min: x.total, dri
 // perioden – kanterne (14 dage i hver ende) udelades, fordi en forskydning på op til +10 dage flytter en gang ind/ud af perioden
 const IN0 = D.addDays(START, 14), IN1 = D.addDays(END, -14); let seriesWrong = 0; const seriesEx = [];
 for (const a of db.agreements.filter((g) => g.active && g.intervalWeeks && g.routeId !== 'RT')) {
-  const P = a.intervalWeeks * 7; const k0 = Math.ceil(D.diffDays(a.anchorDate, IN0) / P); const exp = [];
-  for (let k = k0; ; k++) { const d = D.addDays(a.anchorDate, k * P); if (d > IN1) break; if (d >= IN0) exp.push(d); }
+  const P = a.intervalWeeks * 7; const k0 = Math.max(0, Math.ceil(D.diffDays(a.anchorDate, IN0) / P)); /* aldrig før aftalens dato */ const exp = [];
+  for (let k = k0; ; k++) { const d = D.addDays(a.anchorDate, k * P); if (d > IN1) break; if (d >= IN0 && D.inSeason(a, d)) exp.push(d); }
   const got = db.visits.filter((v) => v.agreementId === a.id && !v.manual && v.status !== 'aflyst' && v.rhythmDate >= IN0 && v.rhythmDate <= IN1).map((v) => v.rhythmDate).sort();
   if (JSON.stringify(exp) !== JSON.stringify(got)) { seriesWrong++; if (seriesEx.length < 3) seriesEx.push({ id: a.id, exp, got }); }
 }
@@ -90,7 +92,7 @@ const T = days.map((x) => x.min);
 // Uden randeffekter: uge 5–44 (5 hele 8-ugers cyklusser) – kun her kan planer med forskellig forskydning sammenlignes direkte
 const inner = days.filter((x) => x.d >= D.addDays(START, 28) && x.d < D.addDays(START, 28 + 280)); const sum = (xs, f) => xs.reduce((a, x) => a + f(x), 0);
 const first = days.filter((x) => x.d < D.addDays(START, 14));
-const steady = { usedDays: inner.length, workH: +(sum(inner, (x) => x.min - x.drive) / 60).toFixed(1), driveH: +(sum(inner, (x) => x.drive) / 60).toFixed(1), under6h: inner.filter((x) => x.min < 360).length, first2wH: +(sum(first, (x) => x.min) / 60).toFixed(1), first2wDays: first.length };
+const steady = { usedDays: inner.length, workH: +(sum(inner, (x) => x.min - x.drive) / 60).toFixed(1), driveH: +(sum(inner, (x) => x.drive) / 60).toFixed(1), under6h: inner.filter((x) => x.min < 360).length, under5h: inner.filter((x) => x.min < 300).length, under4h: inner.filter((x) => x.min < 240).length, first2wH: +(sum(first, (x) => x.min) / 60).toFixed(1), first2wDays: first.length };
 const out = {
   version: optPath, secs, seed, mode, ms, phase8, early: res.P.opts.early, phaseCost: phase8 ? phaseCost : undefined, w8Halves: { before: halvesBefore, after: halves },
   optimizer: { objective: ev.objective, usedDays: optDays.length, over530: optOver(530), over540: optOver(CAP), driveH: +(optDays.reduce((s, [, x]) => s + x.drive, 0) / 60).toFixed(1) },
