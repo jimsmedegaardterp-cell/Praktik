@@ -6,6 +6,6 @@ test('alle appens filer kan læses som moduler', () => {
 
 test('hver knap, der kalder e-conomic, er med i spærren for data fra en tidligere opsætning', () => {
   const src = readFileSync(new URL('../js/app.js', import.meta.url), 'utf8'); const list = new Set([...src.match(/const ECO_ACTS = new Set\(\[(.*?)\]\)/)[1].matchAll(/'(\w+)'/g)].map((m) => m[1]));
-  const body = src.slice(src.indexOf('switch (act) {')); const found = new Set(); for (const part of body.split(/\n      (?=case ')/).slice(1)) if (/ecoApi\(\)|ecoLinkDialog\(|ecoPushDialog\(/.test(part)) for (const m of part.match(/^(case '\w+':\s*)+/)[0].matchAll(/'(\w+)'/g)) found.add(m[1]);
+  /* kun knapperne – automatikken har sin egen spærre */ const from = src.indexOf('switch (act) {'); const body = src.slice(from, src.indexOf('\n  } catch (err)', from)); const found = new Set(); for (const part of body.split(/\n      (?=case ')/).slice(1)) if (/ecoApi\(\)|ecoLinkDialog\(|ecoPushDialog\(/.test(part)) for (const m of part.match(/^(case '\w+':\s*)+/)[0].matchAll(/'(\w+)'/g)) found.add(m[1]);
   assert.ok(found.size >= 8, [...found].join()); for (const a of found) assert.ok(list.has(a), a);
 });
