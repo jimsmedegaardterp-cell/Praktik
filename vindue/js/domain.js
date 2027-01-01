@@ -89,11 +89,19 @@ export function rhythmStart(iso, extraClosed = []) { return !SHIFT_FROM || iso <
  * Helligdag/lukkedag → næste arbejdsdag (grundrytmen ændres ikke).
  */
 export function rhythmDate(agreement, k) { return addDays(agreement.anchorDate, k * agreement.intervalWeeks * 7); }
+/** Sæson som fra–til. Går den over nytår (fx okt–mar = [10,11,12,1,2,3]), er fra > til. Tom = hele året. */
+export function seasonRange(months) {
+  if (!months?.length || months.length >= 12) return [1, 12];
+  const has = new Set(months); const from = months.find((m) => !has.has(m === 1 ? 12 : m - 1)); let to = from; while (has.has((to % 12) + 1)) to = (to % 12) + 1;
+  return [from, to];
+}
 export function inSeason(agreement, iso) { return !agreement.seasonMonths?.length || agreement.seasonMonths.includes(month(iso)); }
 
 export function generateVisits(agreement, fromIso, toIso_, existing = [], extraClosed = []) {
   if (!agreement.active || !agreement.intervalWeeks) return []; // 0 = "Ikke fast"
   const have = new Set(existing.map((v) => v.id));
+  // en dag, hvor aftalen allerede er registreret, får ikke et nyt planlagt besøg (fx når rytmen ændres, efter at dagens besøg er udført)
+  const taken = new Set(existing.filter((v) => v.agreementId === agreement.id && v.status !== 'planlagt').map((v) => v.plannedDate));
   const out = [];
   const step = agreement.intervalWeeks * 7;
   let k = Math.max(0, Math.ceil(diffDays(agreement.anchorDate, fromIso) / step));
@@ -103,9 +111,10 @@ export function generateVisits(agreement, fromIso, toIso_, existing = [], extraC
     if (!inSeason(agreement, r)) continue;
     const id = `${agreement.idPrefix || agreement.id}#${k}`; // idPrefix sættes når rytmen/startdatoen ændres, så nye besøg ikke får gamle besøgs id
     if (have.has(id)) continue;
+    const plannedDate = plannedFor(r, extraClosed); if (taken.has(plannedDate)) continue;
     out.push({
       id, agreementId: agreement.id, customerId: agreement.customerId, addressId: agreement.addressId,
-      routeId: agreement.routeId, seriesIndex: k, rhythmDate: r, plannedDate: plannedFor(r, extraClosed),
+      routeId: agreement.routeId, seriesIndex: k, rhythmDate: r, plannedDate,
       status: 'planlagt', price: agreement.price, service: agreement.service, durationMin: agreement.durationMin ?? 15, completion: null, history: [],
     });
   }
@@ -262,6 +271,9 @@ export function smsParts(text) {
 export function renderTemplate(tpl, vars) {
   return tpl.replace(/\{(\w+)\}/g, (_, k) => (vars[k] ?? `{${k}}`));
 }
+
+/** Varsel-skabelonen siger "i morgen". Er besøget ikke i morgen (fx fredag → mandag), står der kun datoen. */
+export const warnTemplate = (tpl, dateIso, todayIso) => (dateIso === addDays(todayIso, 1) ? tpl : tpl.replace(/i morgen[\s,–-]*(\(\{dato\}\)|\{dato\})/gi, '{dato}').replace(/i morgen/gi, '{dato}'));
 
 /** Indgående SMS → kunde via normaliseret nummer. Flere kunder med samme nummer → manuel. */
 export function matchInbound(phone, customers) {

@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2026-12-31 #143';
+export const VERSION = '2027-01-01 #144';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -178,7 +178,7 @@ function varselCard() {
   const sent = new Set(db.smsMessages.filter((m) => m.clientRef?.startsWith('varsel:')).map((m) => m.clientRef.slice(7)));
   const left = vs.filter((v) => !sent.has(v.id)).length;
   return `<div class="card"><h2>SMS før besøg – ${fmt(nd)} ${left ? `<span class="pill warn">${left} mangler</span>` : '<span class="pill ok">alle sendt</span>'}</h2>
-    ${vs.map((v) => { const c = cust(v.customerId); const tel = D.normalizePhone(c.phone); const text = D.renderTemplate(db.templates.varsel, { navn: c.name.split(' ')[0], dato: fmt(nd) });
+    ${vs.map((v) => { const c = cust(v.customerId); const tel = D.normalizePhone(c.phone); const text = D.renderTemplate(D.warnTemplate(db.templates.varsel, nd, todayIso()), { navn: c.name.split(' ')[0], dato: fmt(nd) });
       return `<div class="row" style="border-bottom:1px solid var(--line);padding:6px 0"><div class="sp"><b>${esc(c.name)}</b> <span class="small mute">${esc(addr(v.addressId)?.street)}</span></div>${sent.has(v.id) ? '<span class="pill ok">✓ Sendt</span>' : tel ? `<a class="btn pri" data-varsel="${v.id}" data-text="${esc(text)}" href="${smsLink(tel, text)}">📱 Send varsel</a>` : '<span class="pill bad">intet mobilnr.</span>'}</div>`; }).join('')}</div>`;
 }
 function dayTable(vs, withDate) {
@@ -263,7 +263,7 @@ function kundekort(c) {
       <label class="btn small">📷 Tilføj billede<input type="file" accept="image/*" multiple data-photo="${a.id}" hidden></label></div></div>`).join('')}<button data-act="addAddress" data-id="${c.id}">+ Adresse</button></div>
   </div>
   <div class="card"><h2>Serviceaftaler</h2><table><tr><th>Ydelse</th><th>Adresse</th><th>Interval</th><th>Sæson</th><th>Rute</th><th>Pris</th><th>Næste gang</th></tr>
-    ${ags.map((a) => `<tr class="rowlink" data-act="editAgreement" data-id="${a.id}" title="Klik for at rette aftalen"><td>${esc(a.service)}${a.active ? '' : ' <span class="pill">inaktiv</span>'}<div class="small mute">🧾 Faktura: ${esc(a.invoiceText || a.service)}</div></td><td>${esc(addr(a.addressId)?.street)}</td><td>${agrDesc(a)} · ${D.hm(a.durationMin ?? 15)} t</td><td class="small">${a.seasonMonths?.length ? `md. ${Math.min(...a.seasonMonths)}–${Math.max(...a.seasonMonths)}` : 'Hele året'}</td><td>${esc(route(a.routeId)?.name ?? '–')}</td><td>${kr(a.price)}</td><td class="small" style="white-space:nowrap">${(() => { const nv = nextOpen(a.id); return nv ? (nv.plannedDate < todayIso() ? `<span style="color:var(--bad)">${fmt(nv.plannedDate)} ikke færdigmeldt</span>` : 'næste ' + fmt(nv.plannedDate)) : '<span class="mute">ingen planlagt</span>'; })()} <span class="mute">›</span></td></tr>`).join('')}
+    ${ags.map((a) => `<tr class="rowlink" data-act="editAgreement" data-id="${a.id}" title="Klik for at rette aftalen"><td>${esc(a.service)}${a.active ? '' : ' <span class="pill">inaktiv</span>'}<div class="small mute">🧾 Faktura: ${esc(a.invoiceText || a.service)}</div></td><td>${esc(addr(a.addressId)?.street)}</td><td>${agrDesc(a)} · ${D.hm(a.durationMin ?? 15)} t</td><td class="small">${a.seasonMonths?.length ? `md. ${D.seasonRange(a.seasonMonths).join('–')}` : 'Hele året'}</td><td>${esc(route(a.routeId)?.name ?? '–')}</td><td>${kr(a.price)}</td><td class="small" style="white-space:nowrap">${(() => { const nv = nextOpen(a.id); return nv ? (nv.plannedDate < todayIso() ? `<span style="color:var(--bad)">${fmt(nv.plannedDate)} ikke færdigmeldt</span>` : 'næste ' + fmt(nv.plannedDate)) : '<span class="mute">ingen planlagt</span>'; })()} <span class="mute">›</span></td></tr>`).join('')}
   </table><button data-act="addAgreement" data-id="${c.id}" style="margin-top:8px">+ Aftale</button></div>
   <div class="grid">
     <div class="card"><h2>SMS</h2><div class="msgs">${msgs.map(msgHtml).join('') || '<p class="mute">Ingen beskeder</p>'}</div>
@@ -449,7 +449,7 @@ function agreementFields(a) {
   <label><span>Tid</span><span class="row" style="gap:4px;align-items:center"><input name="durH" type="number" min="0" max="99" value="${Math.floor(dm / 60)}" style="width:64px"> t <input name="durM" type="number" min="0" max="59" step="1" value="${dm % 60}" style="width:64px"> min</span></label>
   <label><span>Rute</span><select name="routeId"><option value="">Ingen</option>${db.routes.map((r) => `<option value="${r.id}" ${r.id === a.routeId ? 'selected' : ''}>${esc(r.name)} (hver ${r.intervalWeeks}. uge)</option>`).join('')}</select></label></div>
   <div class="row">${a.id ? `<input type="hidden" name="anchorDate" value="${a.anchorDate ?? ''}">` : `<label><span>Første besøg (tom = næste gang ruten kører)</span><input name="anchorDate" type="date" value="${a.anchorDate ?? ''}"></label>`}
-  <label><span>Sæson fra–til (måned)</span><input name="sFrom" type="number" min="1" max="12" value="${a.seasonMonths?.length ? Math.min(...a.seasonMonths) : 1}" style="width:60px"> – <input name="sTo" type="number" min="1" max="12" value="${a.seasonMonths?.length ? Math.max(...a.seasonMonths) : 12}" style="width:60px"></label></div>
+  <label><span>Sæson fra–til (måned)</span><input name="sFrom" type="number" min="1" max="12" value="${D.seasonRange(a.seasonMonths)[0]}" style="width:60px"> – <input name="sTo" type="number" min="1" max="12" value="${D.seasonRange(a.seasonMonths)[1]}" style="width:60px"></label></div>
   ${a.id ? `<label><input type="checkbox" name="active" ${a.active ? 'checked' : ''}> Aktiv</label>` : `<label><span>Adgangsforhold</span><input name="access" placeholder="Nøgle, kode, hund …"></label>`}`;
 }
 function saveAgreement(a, customerId, addressId, f) {
@@ -459,14 +459,7 @@ function saveAgreement(a, customerId, addressId, f) {
   const dur = f.durH != null || f.durM != null ? (+f.durH || 0) * 60 + (+f.durM || 0) : +f.durationMin;
   const vals = { service: f.service.trim(), invoiceText: (f.invoiceText || '').trim(), price, intervalWeeks: +f.intervalWeeks, durationMin: Math.max(1, dur || 15), routeId: f.routeId || null, anchorDate, seasonMonths: months.length >= 12 ? [] : months };
   if (!a) { a = { id: S.uid('ag'), customerId, addressId, active: true, ...vals }; db.agreements.push(a); }
-  else {
-    const rhythmChanged = a.intervalWeeks !== vals.intervalWeeks || a.anchorDate !== vals.anchorDate || JSON.stringify(a.seasonMonths) !== JSON.stringify(vals.seasonMonths) || a.active !== !!f.active;
-    Object.assign(a, vals, { active: !!f.active });
-    // fremtidige planlagte besøg får ny pris/rute; ved ændret rytme genplanlægges de
-    const t = todayIso();
-    if (rhythmChanged) { a.idPrefix = `${a.id}~${a.anchorDate}~${a.intervalWeeks}`; db.visits = db.visits.filter((v) => !(v.agreementId === a.id && v.status === 'planlagt' && !v.manual && v.plannedDate >= t)); }
-    else db.visits.forEach((v) => { if (v.agreementId === a.id && v.status === 'planlagt' && v.plannedDate >= t) Object.assign(v, { price, routeId: a.routeId, service: a.service, durationMin: a.durationMin }); });
-  }
+  else S.updateAgreement(db, a, { ...vals, active: !!f.active }, todayIso());
   if (a.active) { const mine = db.visits.filter((v) => v.agreementId === a.id); db.visits.push(...D.generateVisits(a, todayIso() > a.anchorDate ? todayIso() : a.anchorDate, D.addDays(todayIso(), 120), mine, db.closedDays)); }
   S.audit(db, ui.user.id, 'agreement.save', a.id, vals);
   if (!D.agreementFitsRoute(a, route(a.routeId))) setTimeout(() => toast(`Bemærk: aftalen følger ikke rutens rytme (${routeWhen(route(a.routeId))}). Tjek interval/startdato.`), 50);
@@ -689,11 +682,11 @@ function bulkDialog(vs, title, presetDate) {
   });
 }
 /** Liste med ét tryk pr. kunde → åbner telefonens SMS-app. Logges på kundekortet. */
-function smsListDialog(visits, newDate, title, tplOverride) {
+function smsListDialog(visits, newDate, title, tplOverride, varsel = false) {
   const tpl = tplOverride || (newDate ? db.templates.aflyst : 'Hej {navn}. Vi må desværre aflyse vinduespudsningen {dato}. Vi kommer igen ved næste planlagte besøg. Mvh. Sindal Vinduespolering');
-  ui._smsList = visits.map((v) => { const c = cust(v.customerId); return { v, c, text: D.renderTemplate(tpl, { navn: c.name.split(' ')[0], dato: fmt(v.plannedDate), nydato: newDate ? fmt(newDate) : '' }) }; });
+  ui._smsList = visits.map((v) => { const c = cust(v.customerId); return { v, c, varsel, tel: D.normalizePhone(c.phone), text: D.renderTemplate(varsel ? D.warnTemplate(tpl, v.plannedDate, todayIso()) : tpl, { navn: c.name.split(' ')[0], dato: fmt(v.plannedDate), nydato: newDate ? fmt(newDate) : '' }) }; });
   openDlg(`<h2>${esc(title || 'Giv kunderne besked')}</h2><p class="small mute">Tryk på hver kunde – telefonens SMS-app åbner med teksten.</p>
-    ${ui._smsList.map((x, i) => `<div class="row" style="border-bottom:1px solid var(--line);padding:6px 0"><div class="sp"><b>${esc(x.c.name)}</b><div class="small mute">${esc(x.text)}</div></div><a class="btn pri" data-smsi="${i}" href="${smsLink(D.normalizePhone(x.c.phone), x.text)}">📱 Send</a></div>`).join('') || '<p class="mute">Ingen</p>'}`, null, 'Færdig');
+    ${ui._smsList.map((x, i) => `<div class="row" style="border-bottom:1px solid var(--line);padding:6px 0"><div class="sp"><b>${esc(x.c.name)}</b><div class="small mute">${esc(x.text)}</div></div>${x.tel ? `<a class="btn pri" data-smsi="${i}" href="${smsLink(x.tel, x.text)}">📱 Send</a>` : '<span class="pill bad">intet mobilnr.</span>'}</div>`).join('') || '<p class="mute">Ingen</p>'}`, null, 'Færdig');
 }
 function logManualSms(c, text, clientRef) {
   if (clientRef && db.smsMessages.some((m) => m.clientRef === clientRef)) return;
@@ -1377,7 +1370,7 @@ function ruteOversigt() {
     const g = shareMin ? { legs: [{ sec: shareMin * 60, m: (DL.km || 0) * 1000 * Math.min(1, myW / DL.work) }], est: !DL.google } : null;
     const nvs = next ? routeStops(r.id, next).filter((v) => v.status !== 'aflyst' && v.status !== 'forgaeves') : []; const nRev = nvs.reduce((t2, v) => t2 + D.visitTotal(v), 0);
     const nRate = wageRate(r.id);
-    return { r, nRev, nRate, n: new Set(ags.map((a) => a.customerId)).size, year: ags.reduce((s, a) => s + D.annualRevenue(a), 0), min: ags.filter((a) => next && D.generateVisits(a, next, next).length).reduce((s, a) => s + (a.durationMin ?? 15), 0), next, gk, ids, gErr: g0?.error, drive: g ? DP.sumLegs(g.legs) : null }; });
+    return { r, nRev, nRate, n: new Set(ags.map((a) => a.customerId)).size, year: ags.reduce((s, a) => s + D.annualRevenue(a), 0), min: mins(nvs), next, gk, ids, gErr: g0?.error, drive: g ? DP.sumLegs(g.legs) : null }; });
   ui._ovKeys = rows.filter((x) => x.ids.length).map((x) => ({ k: x.gk, ids: x.ids, day: x.next }));
   const tot = rows.reduce((s, x) => s + x.year, 0);
   $view.innerHTML = kTabs() + `<div class="card"><div class="row"><h2 class="sp">Faste ruter (${db.routes.length})</h2><button data-act="optOpen">✨ Optimér alle ruter (forsøg)</button><button data-act="rebuildRoutes">🧩 Byg ruter ud fra kalenderen</button><button data-act="addRoute">+ Opret rute</button></div>
@@ -1583,8 +1576,7 @@ function mobileStatus(id, val, asAdmin = false) {
     v.flag = { kind: 'udsat', note: (f.note || '').trim(), by: ui.user.id, byName: emp(ui.user.employeeId)?.name || ui.user.name, at: new Date().toISOString() };
     S.audit(db, ui.user.id, 'visit.flagUdsat', id); save(); toast('Meldt udsat – der er sendt besked');
     setTimeout(() => document.getElementById('nextStop')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50); });
-  const go = (dd) => { if (ui.offline) { const ent = { visitId: id, result: dd.result === 'kontant' ? 'udfoert' : dd.result, opId: 'm:' + id, extras: dd.extras, cashAmount: dd.cashAmount, payMethod: dd.payMethod, split: defaultSplit(v) };
-      if (dd.result === 'spring') return toast('Udsæt kræver net'); ui.outbox.push(ent); delete vdraft()[id]; toast('Gemt – sendes når der er net'); return render(); }
+  const go = (dd) => { // også uden net: der gemmes på enheden, og synkroniseringen sender det, når der er forbindelse
     const r = applyDecisions([{ v, d: dd }]); toast(r.conflicts.length ? 'Konflikt: ' + r.conflicts[0] : `${cust(v.customerId).name}: ${STLABEL[dd.result]}`); save(); render();
     setTimeout(() => document.getElementById('nextStop')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50); };
   if (val === 'udfoert') return go(d);
@@ -1604,16 +1596,17 @@ function regDialog(id, result, cashPaid) {
 }
 function doReg(op) {
   op.at = new Date().toISOString();
-  if (ui.offline) { if (!ui.outbox.some((o) => o.opId === op.opId)) ui.outbox.push(op); toast('Gemt lokalt – sendes når der er net'); render(); return; }
   const vv = db.visits.find((x) => x.id === op.visitId); if (vv && !op.split) op.split = defaultSplit(vv);
   try { const r = S.registerVisit(db, ui.user, op.visitId, op); if (r.conflict) toast('Konflikt: ' + r.conflict); else toast(D.RESULTS[op.result] + ' registreret'); }
   catch (e) { toast(e.message); }
   render();
 }
+/** Registreringer fra før version 144 kunne stå i kø på enheden ("venter på net"). De lægges ind nu; kan en ikke lægges ind, bliver den i køen. */
 function flushOutbox() {
-  const conflicts = [];
-  for (const op of ui.outbox) { try { const r = S.registerVisit(db, ui.user, op.visitId, op); if (r.conflict) conflicts.push(r.conflict); } catch (e) { conflicts.push(e.message); } }
-  const n = ui.outbox.length; ui.outbox = [];
+  const n = ui.outbox?.length; if (!n) return;
+  const conflicts = [], rest = [];
+  for (const op of ui.outbox) { try { const r = S.registerVisit(db, ui.user, op.visitId, op); if (r.conflict) conflicts.push(r.conflict); } catch (e) { conflicts.push(e.message); rest.push(op); } }
+  ui.outbox = rest; save();
   toast(conflicts.length ? `Synkroniseret ${n}, ${conflicts.length} konflikt(er): ${conflicts[0]}` : `Synkroniseret ${n} registrering(er)`);
 }
 
@@ -2127,12 +2120,14 @@ function admin() {
 function openDlg(html, onSubmit, closeLabel = 'Annuller') {
   const dlg = document.getElementById('dlg'), body = document.getElementById('dlgBody'); body.oninput = null;
   body.innerHTML = html + `<div class="row" style="margin-top:14px"><span class="sp"></span><button value="cancel" formnovalidate>${closeLabel}</button>${onSubmit ? '<button class="pri" value="ok">Gem</button>' : ''}</div><p class="small" id="dlgErr" style="color:var(--bad)"></p>`;
+  let sending = false; // dobbelttryk på Gem, mens der ventes på nettet, må ikke gemme to gange
   body.onsubmit = async (e) => {
     if (e.submitter?.value !== 'ok') return;
-    e.preventDefault();
+    e.preventDefault(); if (sending) return; sending = true;
     const f = Object.fromEntries(new FormData(body)); body.querySelectorAll('input[type=checkbox]').forEach((c) => (f[c.name] = c.checked));
     try { const r = await onSubmit(f); if (typeof r === 'string') { document.getElementById('dlgErr').textContent = r; return; } if (r === false) return; dlg.close(); render(); }
     catch (err) { document.getElementById('dlgErr').textContent = err.message; }
+    finally { sending = false; }
   };
   dlg.showModal(); wireAddr(body);
 }
@@ -2166,7 +2161,7 @@ document.addEventListener('click', async (e) => {
   const rmi = e.target.closest('[data-remi]'); if (rmi) { const x = ui._remList[+rmi.dataset.remi]; const at = new Date().toISOString();
     logManualSms(x.c, x.text, 'rem:' + x.ids.join(',') + ':' + at.slice(0, 10)); for (const id of x.ids) { const l = db.invoiceLinks.find((y) => y.id === id); if (l) (l.reminders ||= []).push({ at, by: ui.user.id }); }
     for (const id of x.ids) ui.odSel.delete(id); save(); rmi.textContent = '✓ Sendt'; rmi.classList.remove('pri'); return; }
-  const sl = e.target.closest('[data-smsi]'); if (sl) { const x = ui._smsList[+sl.dataset.smsi]; logManualSms(x.c, x.text, x.v && x.text.includes('i morgen') ? 'varsel:' + x.v.id : undefined); sl.textContent = '✓ Sendt'; sl.classList.remove('pri'); return; }
+  const sl = e.target.closest('[data-smsi]'); if (sl) { const x = ui._smsList[+sl.dataset.smsi]; logManualSms(x.c, x.text, x.varsel ? 'varsel:' + x.v.id : undefined); sl.textContent = '✓ Sendt'; sl.classList.remove('pri'); return; }
   const vs_ = e.target.closest('[data-varsel]'); if (vs_) { const v = db.visits.find((x) => x.id === vs_.dataset.varsel); const c = cust(v.customerId); logManualSms(c, vs_.dataset.text, 'varsel:' + v.id); setTimeout(render, 300); return; }
   const rmx = e.target.closest('[data-routemaster]'); if (rmx) { ui.tab = 'ruter'; ui.route = rmx.dataset.routemaster; ui.routeMaster = true; ui._ordFor = null; ui.ordSel = new Set(); return render(); }
   const rt = e.target.closest('[data-route]'); if (rt) { ui.routeMaster = false; document.getElementById('dlg').open && document.getElementById('dlg').close(); ui.tab = 'ruter'; ui.routeMode = 'fm'; if (rt.dataset.showmap) ui.hideRouteMap = false; ui.sel = new Set(); ui.route = rt.dataset.route; ui.day = rt.dataset.day || nextRouteDay(route(ui.route)) || todayIso(); return render(); }
@@ -2478,7 +2473,7 @@ document.addEventListener('click', async (e) => {
       case 'dayMenu': document.getElementById('dlg').open && document.getElementById('dlg').close(); return bulkDialog(db.visits.filter((v) => v.plannedDate === b.dataset.d && (!ui.calRoute || v.routeId === ui.calRoute)), `Hele ${fmt(b.dataset.d)}`);
       case 'bulk': return bulkDialog(ui._stops.filter((v) => ui.sel.has(v.id)), `${route(ui.route).name} ${fmt(ui.day)}`);
       case 'selAll': { const all = ui._stops.every((v) => ui.sel.has(v.id)); ui._stops.forEach((v) => (all ? ui.sel.delete(v.id) : ui.sel.add(v.id))); break; }
-      case 'bulkSms': return smsListDialog(ui._stops.filter((v) => ui.sel.has(v.id)), null, 'SMS til valgte', db.templates.varsel);
+      case 'bulkSms': return smsListDialog(ui._stops.filter((v) => ui.sel.has(v.id)), null, 'SMS til valgte', db.templates.varsel, true);
       case 'varselSent': return;
       case 'recalcRoutes': { let n = 0; const t = todayIso();
         for (const r of db.routes) { const ags = db.agreements.filter((g) => g.routeId === r.id && g.active && g.intervalWeeks); if (!ags.length) continue;
@@ -2621,7 +2616,7 @@ async function afterLogin(joined = false, created = false) {
   }
   if (dbKey !== uk) { dbKey = uk; await persist(); if (!own) KV.del(KEY); }
   gate = null; ui.user = users()[0]; ui.tab = member.role === 'admin' ? (ui.tab || 'kalender') : 'mobil'; ui._mobDayFor = null;
-  render(); await doSync(true); deepLink();
+  flushOutbox(); render(); await doSync(true); if (ui.outbox?.length) { flushOutbox(); render(); } deepLink();
 }
 /** Åbnet fra en push-besked (?do=smsTomorrow) eller besked fra service workeren, mens appen er åben. */
 function deepLink(act = new URLSearchParams(location.search).get('do')) {
@@ -2649,7 +2644,7 @@ async function doSync(force) {
 function smsTomorrowDialog() {
   const nd = D.nextWorkday(D.addDays(todayIso(), 1), db.closedDays);
   const mine = db.visits.filter((v) => v.plannedDate === nd && v.status === 'planlagt' && (isAdmin() || route(v.routeId)?.employeeId === ui.user.employeeId));
-  return smsListDialog(mine, null, `SMS til ruten ${fmt(nd)} (${mine.length})`, db.templates.varsel);
+  return smsListDialog(mine, null, `SMS til ruten ${fmt(nd)} (${mine.length})`, db.templates.varsel, true);
 }
 /** Push: læg planen op (hvilke besøg der skal have SMS hvilken dag) – kun admin, kun når push er slået til. */
 function uploadPushPlan() {
@@ -2835,4 +2830,4 @@ window.addEventListener('offline', () => { ui.offline = true; render(); });
 // planlæg løbende 120 dage frem
 S.planAhead(db, D.addDays(todayIso(), 120));
 render();
-bootCloud().then(() => { if (!cloud) deepLink(); });
+bootCloud().then(() => { if (!cloud) { if (ui.outbox?.length) { flushOutbox(); render(); } deepLink(); } });
