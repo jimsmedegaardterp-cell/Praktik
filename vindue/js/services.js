@@ -105,7 +105,7 @@ export async function approveInvoices(db, user, visitIds, economic, opts = {}) {
   return serial(db, () => approveInvoicesNow(db, user, visitIds, economic, opts));
 }
 async function approveInvoicesNow(db, user, visitIds, economic, { perCustomer } = {}) {
-  const queue = D.invoiceQueue(db.visits, db.invoiceLinks).filter((v) => visitIds.includes(v.id));
+  const queue = billableQueue(db).filter((v) => visitIds.includes(v.id));
   // betaler = den kunde der faktureres (kan være en anden konto end leveringskunden)
   const payerOf = (v) => db.customers.find((c) => c.id === v.customerId)?.billTo || v.customerId;
   const groups = D.groupForInvoicing(queue.map((v) => ({ ...v, customerId: payerOf(v), deliveryCustomerId: v.customerId })), { perCustomer: perCustomer ?? db.settings.perCustomerInvoice });
@@ -308,7 +308,7 @@ export function autoBacklog(db, { nowMs = Date.now(), hours = 2, graceMin = 5 } 
   const month = new Date(nowMs).toISOString().slice(0, 7);
   const payer = (v) => db.customers.find((c) => c.id === (db.customers.find((x) => x.id === v.customerId)?.billTo || v.customerId));
   const manual = D.releasedVisits(db.invoiceLinks);
-  return D.invoiceQueue(db.visits, db.invoiceLinks).filter((v) => !manual.has(v.id) && v.completion.at >= from && Date.parse(v.completion.at) <= nowMs - hours * 3600e3 - graceMin * 60000
+  return billableQueue(db).filter((v) => !manual.has(v.id) && v.completion.at >= from && Date.parse(v.completion.at) <= nowMs - hours * 3600e3 - graceMin * 60000
     && (payer(v)?.invoiceInterval !== 'maaned' || v.completion.at.slice(0, 7) < month)).length;
 }
 
@@ -324,7 +324,7 @@ export async function autoInvoice(db, user, economic, { nowMs = Date.now(), grac
   // #111 HUL 5: fejlede links venter mindst 10 min og højst 6 forsøg – også når køen samler deres besøg op
   const cooling = new Set(db.invoiceLinks.filter((l) => l.status === 'fejl' && !l.archived && ((l.lastTry && nowMs - l.lastTry <= 600000) || (l.attempts || 0) >= 6)).flatMap((l) => l.visitIds));
   const manual = D.releasedVisits(db.invoiceLinks); // krediteret/slettet kladde: kun i hånden, så prisen kan nå at blive rettet
-  const q = D.invoiceQueue(db.visits, db.invoiceLinks).filter((v) => !manual.has(v.id) && Date.parse(v.completion.at) <= cutoff && v.completion.at >= from && !cooling.has(v.id));
+  const q = billableQueue(db).filter((v) => !manual.has(v.id) && Date.parse(v.completion.at) <= cutoff && v.completion.at >= from && !cooling.has(v.id));
   const monthly = q.filter((v) => payer(v)?.invoiceInterval === 'maaned');
   const each = q.filter((v) => payer(v)?.invoiceInterval !== 'maaned').map((v) => v.id);
   const dueMonthly = monthly.filter((v) => v.completion.at.slice(0, 7) < month).map((v) => v.id);
@@ -835,7 +835,10 @@ export function clearCustomerData(db, user) {
     ...db.customers.filter((c) => c.rememberNext).map((c) => ({ no: no(c), name: c.name, rememberNext: c.rememberNext }))];
   db.settings.carryObs = [...(db.settings.carryObs || []), ...obs];
   const n = { customers: db.customers.length, visits: db.visits.length, routes: db.routes.length, notes: notes.length, obs: obs.length };
+  // hvem de gamle kunde-id'er var (kundenr., ellers navn): kommer der senere arbejde ind fra en enhed, der var offline, kan det genkendes
+  const cleared = [...(db.imports || []).filter((b) => b.kind === 'ryddet'), { batchId: uid('ryd'), at: now(), kind: 'ryddet', done: [], old: Object.fromEntries(db.customers.map((c) => [c.id, no(c) ? [no(c)] : [null, c.name]])) }];
   for (const k of ['customers', 'addresses', 'agreements', 'routes', 'visits', 'invoiceLinks', 'smsMessages', 'imports']) db[k] = [];
+  db.imports = cleared;
   db.customerNotes = notes; db.dayPlans = {}; db.vdraft = {};
   db.settings.dblOk = (db.settings.dblOk || []).filter((k) => String(k).startsWith('s:')); db.settings.realData = true; // "Det er i orden" (kunde+opgaver) huskes
   audit(db, user.id, 'data.clearCustomers', '-', n);
@@ -851,12 +854,49 @@ export function freshShiftFrom(db, todayIso) {
   return last ? D.nextWorkday(D.addDays(last, 1), db.closedDays || []) : todayIso;
 }
 
+/** Kunden med kundenr. (ellers entydigt navn), eller null ved tvivl. */
+function findByNo(live, no, name) { const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const byNo = no ? live.filter((c) => c.customerNo === no || c.skvizbizId === no) : []; const byName = name ? live.filter((c) => norm(c.name) === norm(name)) : [];
+  return byNo.length === 1 ? byNo[0] : byName.length === 1 ? byName[0] : null; }
+
+/**
+ * Arbejde registreret på en enhed, der var offline, da kundedata blev ryddet: hører til en kunde fra før rydningen. Enten kom besøget selv
+ * tilbage, eller også afviste databasen det (medarbejder), og det ligger i konfliktloggen. Det faktureres ikke, før admin har taget stilling.
+ * → [{ visit, inLog, customer (den nye, hvis entydig), target (planlagt besøg, det ser ud til at være), label }]
+ */
+export function strandedWork(db) {
+  const recs = (db.imports || []).filter((b) => b.kind === 'ryddet'); if (!recs.length) return [];
+  const old = Object.assign({}, ...recs.map((b) => b.old)); const done = new Set(recs.flatMap((b) => b.done || [])); const held = new Set(db.invoiceLinks.filter(D.linkHoldsVisits).flatMap((l) => l.visitIds));
+  const ok = (v) => v && old[v.customerId] && v.status && v.status !== 'planlagt' && !done.has(v.id) && !held.has(v.id); const found = new Map();
+  for (const v of db.visits) if (ok(v)) found.set(v.id, { visit: v, inLog: false });
+  for (const a of db.audit) if (a.action === 'sync.conflict' && String(a.ref).startsWith('visit/')) { const v = a.detail?.local; if (ok(v) && !found.has(v.id)) found.set(v.id, { visit: v, inLog: true }); }
+  const live = db.customers.filter((c) => !c.deleted && !old[c.id]); const used = new Set();
+  return [...found.values()].map((x) => { const [no, name] = old[x.visit.customerId]; const customer = findByNo(live, no, name || db.customers.find((c) => c.id === x.visit.customerId)?.name);
+    const gap = (v) => Math.abs(Date.parse(v.plannedDate) - Date.parse(x.visit.plannedDate)) / 864e5 + (v.service === x.visit.service ? 0 : 0.5);
+    const target = customer ? db.visits.filter((v) => v.customerId === customer.id && v.status === 'planlagt' && !used.has(v.id) && gap(v) <= 14).sort((p, q) => gap(p) - gap(q))[0] || null : null; if (target) used.add(target.id);
+    return { ...x, customer, target, label: customer?.name || name || `Kundenr. ${no}` }; });
+}
+/** Admins afgørelse: 'overfoer' = registreringen flyttes til den nye kunde (det planlagte besøg bliver til det udførte); 'slet' = den kasseres. */
+export function resolveStranded(db, user, visitId, how) {
+  require_(user, 'invoice.approve'); const x = strandedWork(db).find((s) => s.visit.id === visitId); if (!x) throw new Error('Registreringen findes ikke længere'); const v = x.visit;
+  if (how === 'overfoer') { if (!x.customer) throw new Error('Kunden findes ikke (entydigt) i de nye data');
+    const base = x.target || { id: uid('v'), customerId: x.customer.id, addressId: db.addresses.find((a) => a.customerId === x.customer.id)?.id || null, agreementId: null, routeId: null, plannedDate: v.plannedDate, durationMin: v.durationMin, manual: true };
+    const nv = { ...base, history: [...(base.history || []), ...(v.history || []), { at: now(), action: 'overført', from: v.id, by: user.id }] };
+    for (const k of ['status', 'completion', 'price', 'service', 'extras', 'split']) if (v[k] !== undefined) nv[k] = v[k];
+    db.visits = db.visits.filter((w) => w.id !== nv.id); db.visits.push(nv); }
+  db.visits = db.visits.filter((w) => w.id !== v.id); (db.imports.find((b) => b.kind === 'ryddet' && b.old[v.customerId]).done ||= []).push(v.id);
+  // den gamle kunde fjernes, hvis enheden havde genskabt den, og intet længere hører til den
+  if (![...db.visits, ...db.invoiceLinks, ...db.agreements].some((r) => r.customerId === v.customerId)) { db.customers = db.customers.filter((c) => c.id !== v.customerId); db.addresses = db.addresses.filter((a) => a.customerId !== v.customerId); }
+  audit(db, user.id, 'visit.stranded', v.id, { how, to: how === 'overfoer' ? x.target?.id || x.customer.id : null, visit: v });
+}
+/** Fakturakøen uden arbejde, der mangler admins afgørelse (se strandedWork). */
+export function billableQueue(db) { const q = D.invoiceQueue(db.visits, db.invoiceLinks); const s = new Set(strandedWork(db).map((x) => x.visit.id)); return s.size ? q.filter((v) => !s.has(v.id)) : q; }
+
 /** Efter import: kobl gemte noter og OBS (clearCustomerData) på de nye kunder – kundenr. først, ellers entydigt navn. */
 export function relinkCarriedNotes(db) {
   const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim(); let n = 0;
   const live = db.customers.filter((c) => !c.deleted);
-  const find = (no, name) => { const byNo = no ? live.filter((c) => c.customerNo === no || c.skvizbizId === no) : []; const byName = live.filter((c) => norm(c.name) === norm(name));
-    return byNo.length === 1 ? byNo[0] : byName.length === 1 ? byName[0] : null; };
+  const find = (no, name) => findByNo(live, no, name);
   const addrOf = (c, street) => { const st = norm(String(street || '').split(',')[0]); return st ? db.addresses.find((a) => a.customerId === c.id && norm(a.street.split(',')[0]) === st) : null; };
   for (const x of db.customerNotes || []) {
     if (x.customerId || !x.carryName) continue;
