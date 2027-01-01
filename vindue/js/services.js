@@ -172,7 +172,9 @@ export function moveBulk(db, user, visits, { mode, date, note = '' }) {
  * vals.price er prisen i dag. Er den ændret (eller vals.dropNext sat), gælder den fra nu af, og kommende reguleringer bortfalder; ellers består de. */
 export function updateAgreement(db, a, { price, dropNext, ...vals }, todayIso) {
   const cur = D.priceAt(a, todayIso); const newPrice = price != null && price !== cur;
-  if (newPrice || dropNext) { a.price = newPrice ? price : cur; if (a.priceHistory) a.priceHistory = a.priceHistory.filter((h) => h.from <= todayIso); } delete vals.priceHistory;
+  if (newPrice || dropNext) { a.price = newPrice ? price : cur; if (a.priceHistory) a.priceHistory = a.priceHistory.filter((h) => h.from <= todayIso);
+    if (newPrice && a.priceHistory?.length) a.priceHistory.push({ from: todayIso, old: cur, new: price, at: now(), manual: true }); } // er aftalen reguleret før, skal historikken også kende rettelsen
+  delete vals.priceHistory;
   const oldRoute = a.routeId || null; const same = (k) => JSON.stringify(a[k]) === JSON.stringify(vals[k]);
   const rhythmChanged = !['intervalWeeks', 'anchorDate', 'seasonMonths'].every(same) || a.active !== vals.active;
   Object.assign(a, vals);
@@ -188,7 +190,7 @@ export function moveVisit(db, user, visitId, newDate, mode) {
   const v = db.visits.find((x) => x.id === visitId);
   const ai = db.agreements.findIndex((a) => a.id === v.agreementId);
   const r = D.moveVisit(db.visits, db.agreements[ai], visitId, newDate, mode, { by: user.id, at: now() }, db.closedDays);
-  db.visits = r.visits; db.agreements[ai] = r.agreement;
+  db.visits = r.visits; db.agreements[ai] = r.agreement; alignPrices(db, newDate, v.agreementId); // prisen følger den nye dato med det samme
   audit(db, user.id, 'visit.move', visitId, { newDate, mode });
 }
 
@@ -658,7 +660,7 @@ export function deleteCustomer(db, user, customerId, { conflicts } = {}) {
  *   mode 'pct' (fx 3 = +3 %) eller 'kr' (fx 10 = +10 kr), filter { type: 'all'|'group'|'route', value }, from (dato), round 1|5|0 (0 = ingen afrunding)
  * Ved apply: aftalens pris ændres fra datoen (D.priceAt), og planlagte besøg fra datoen får den nye pris. Der regnes fra prisen på datoen; reguleringer, der allerede er aftalt til senere, reguleres med.
  */
-export function priceAdjust(db, user, { mode = 'pct', value = 0, filter = { type: 'all' }, from, round = 1, apply = false }) {
+export function priceAdjust(db, user, { mode = 'pct', value = 0, filter = { type: 'all' }, from, round = 1, apply = false, today = now().slice(0, 10) }) {
   if (apply) require_(user, 'agreement.edit');
   const custOf = (a) => db.customers.find((c) => c.id === a.customerId);
   const hit = db.agreements.filter((a) => a.active !== false && custOf(a) && !custOf(a).deleted
@@ -671,7 +673,7 @@ export function priceAdjust(db, user, { mode = 'pct', value = 0, filter = { type
   if (apply) {
     let visits = 0;
     for (const r of rows) {
-      const was = { price: r.a.price, priceHistory: (r.a.priceHistory || []).filter((h) => D.priceChain(r.a) || h.from <= now().slice(0, 10)) }; // en kommende regulering, der er overhalet af en rettelse i hånden, tæller ikke
+      const was = { price: r.a.price, priceHistory: (r.a.priceHistory || []).filter((h) => D.priceChain(r.a) || (h.from <= today && h.from <= from)) }; // en kommende regulering, der er overhalet af en rettelse i hånden, tæller ikke
       r.a.priceHistory = [...was.priceHistory.map((h) => (h.from > from ? { ...h, old: adj(h.old), new: adj(h.new) } : h)), { from, old: r.old, new: r.new, at: now(), by: user.id }];
       r.a.price = adj(r.a.price);
       for (const v of db.visits) if (v.agreementId === r.a.id && v.status === 'planlagt' && v.plannedDate >= from && v.price === D.priceAt(was, v.plannedDate)) { v.price = D.priceAt(r.a, v.plannedDate); visits++; }
@@ -683,8 +685,8 @@ export function priceAdjust(db, user, { mode = 'pct', value = 0, filter = { type
 }
 
 /** Planlagte besøg, der er flyttet hen over en regulerings dato (i hånden, af helligdage eller optimering), får prisen for deres nye dato. Besøg med en særlig pris røres ikke. */
-export function alignPrices(db, todayIso) {
-  const ags = new Map(db.agreements.filter((a) => a.priceHistory?.length).map((a) => [a.id, a])); let n = 0; if (!ags.size) return 0;
+export function alignPrices(db, todayIso, only = null) {
+  const ags = new Map(db.agreements.filter((a) => a.priceHistory?.length && (!only || a.id === only)).map((a) => [a.id, a])); let n = 0; if (!ags.size) return 0;
   for (const v of db.visits) { const a = ags.get(v.agreementId); if (!a || v.status !== 'planlagt' || v.plannedDate < todayIso) continue; const p = D.priceAt(a, v.plannedDate);
     if (v.price !== p && (v.price === a.price || a.priceHistory.some((h) => h.old === v.price || h.new === v.price))) { v.price = p; n++; } }
   return n;
