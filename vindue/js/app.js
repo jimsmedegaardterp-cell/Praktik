@@ -33,6 +33,8 @@ const invQueue = () => { const from = ecoReal() ? db.settings.economic?.invoiceF
 const ecoReal = () => !!(db.settings.economic?.enabled && cloud?.economic && member?.role === 'admin');
 /** Forfaldne fakturaer – ikke dem, hvor kunden har betalt kontant, og Jim blot mangler at registrere det. */
 const overdueLinks = () => { const t = todayIso(); const cash = new Set(S.cashToRegister(db).map((l) => l.id)); return liveLinks().filter((l) => l.status === 'bogført' && l.payment !== 'betalt' && l.dueDate && l.dueDate < t && !cash.has(l.id)); };
+/** Knapper, der kalder e-conomic. Spærret, så længe der ligger data fra en tidligere opsætning (S.economicLeftovers). */
+const ECO_ACTS = new Set(['approve', 'retry', 'book', 'syncPay', 'draftGone', 'creditRelease', 'ecoLink', 'ecoPush']);
 const onlyDrafts = () => S.draftsOnly(db, ecoApi());
 const ecoApi = () => (ecoReal() ? new EconomicApi((op, p) => cloud.economic(op, p), db.settings.economic, cloud.invoiceLock ? { call: (fn, a) => cloud.invoiceLock(member.orgId, fn, a), visit: (id) => cloud.visitRow(member.orgId, id) } : null) : eco);
 function setDb(nd) { db = nd; db.customerNotes ||= []; db.mock ||= { economic: {}, sms: {} }; eco = new MockEconomic(db.mock.economic); sms = new MockSms(db.mock.sms); }
@@ -2298,6 +2300,7 @@ document.addEventListener('click', async (e) => {
   const b = e.target.closest('[data-act]'); if (!b) return;
   const id = b.dataset.id; const act = b.dataset.act;
   if (b.tagName === 'A') e.preventDefault();
+  if (ECO_ACTS.has(act) && ecoReal() && S.economicLeftovers(db)) return alert('Der ligger data fra en tidligere e-conomic-opsætning. Ryd dem først under Admin → e-conomic. Intet er sendt.');
   try {
     switch (act) {
       case 'back': ui.customer = null; break;
@@ -2420,7 +2423,7 @@ document.addEventListener('click', async (e) => {
       case 'strMove': case 'strDrop': { const mv = act === 'strMove'; const x = S.strandedWork(db).find((s) => s.visit.id === id); if (!x) return render();
         if (!confirm(mv ? `Overfør registreringen til ${x.label}? Den kan derefter faktureres.` : `Slet registreringen hos ${x.label}? Den bliver ikke faktureret.`)) return;
         S.resolveStranded(db, ui.user, id, mv ? 'overfoer' : 'slet'); toast(mv ? 'Overført' : 'Slettet'); break; }
-      case 'approve': { const ids = [...$view.querySelectorAll('.qv:checked')].map((x) => x.value); if (!ids.length) return; if (ecoReal() && S.economicLeftovers(db)) return alert('Der ligger data fra en tidligere e-conomic-opsætning. Ryd dem først under Admin → e-conomic. Intet er sendt.'); b.disabled = true; b.textContent = 'Opretter…'; const real = ecoReal(); const drafts = onlyDrafts(); if (real && !confirm(drafts ? `Opret kladder for ${ids.length} besøg i e-conomic? De bogføres ikke.` : `Fakturér ${ids.length} besøg i e-conomic? Fakturaerne bogføres${db.settings.economic.sendEmail === false ? '' : ' og sendes til kunderne'} med det samme.`)) { b.disabled = false; return render(); }
+      case 'approve': { const ids = [...$view.querySelectorAll('.qv:checked')].map((x) => x.value); if (!ids.length) return; b.disabled = true; b.textContent = 'Opretter…'; const real = ecoReal(); const drafts = onlyDrafts(); if (real && !confirm(drafts ? `Opret kladder for ${ids.length} besøg i e-conomic? De bogføres ikke.` : `Fakturér ${ids.length} besøg i e-conomic? Fakturaerne bogføres${db.settings.economic.sendEmail === false ? '' : ' og sendes til kunderne'} med det samme.`)) { b.disabled = false; return render(); }
         const r = await S.approveAndBook(db, ui.user, ids, ecoApi(), { book: real });
         const n = (st) => r.filter((l) => l.status === st).length; toast((n('kobling') ? `${n('kobling')} mangler valg af kunde · ` : '') + (real && !drafts ? `${n('bogført')} faktura(er) bogført${n('kladde') ? ', ' + n('kladde') + ' kladde(r) mangler bogføring' : ''}${n('fejl') ? ', ' + n('fejl') + ' fejl' : ''}` : `${n('kladde')} kladde(r) oprettet${n('fejl') ? ', ' + n('fejl') + ' fejl' : ''}`)); break; }
       case 'retry': { b.disabled = true; const l = await S.retryInvoice(db, ui.user, id, ecoApi()); if (ecoReal() && !onlyDrafts() && l.status === 'kladde') await S.bookInvoice(db, ui.user, id, ecoApi()); break; }
