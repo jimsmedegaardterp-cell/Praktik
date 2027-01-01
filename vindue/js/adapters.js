@@ -78,7 +78,8 @@ export function splitAddress(street = '') {
  *   call(op, params) → serverfunktionen; cfg = db.settings.economic (layout, betalingsbetingelse, momszone, vare …)
  */
 export class EconomicApi {
-  constructor(call, cfg) { this.call = call; this.cfg = cfg || {}; this.real = true; }
+  /** lock (kun med fælles database): { call(fn, args) → databasens låsefunktioner, visit(id) → besøget, som det står på serveren } */
+  constructor(call, cfg, lock = null) { this.call = call; this.cfg = cfg || {}; this.real = true; this.lock = lock; }
   ping() { return this.call('ping'); }
   options() { return this.call('options'); }
   /** Betalingsbetingelse i e-conomic for en kunde: kundens antal dage (fra SkvizBiz) → valgt betingelse; ellers standard. */

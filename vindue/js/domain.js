@@ -165,6 +165,30 @@ export function completeVisit(visit, { result, opId, by, at, note = '', price, c
   return { visit: next, changed: true };
 }
 
+/** Hvorfor kan registreringen ikke fortrydes? null = den kan. Et link med fejl blokerer også: ved timeout kan kladden findes i e-conomic. */
+export function undoBlock(visit, invoiceLinks = []) {
+  if (!visit?.completion || !FINAL.has(visit.status)) return 'Besøget er ikke registreret';
+  const l = invoiceLinks.find((x) => x.visitIds.includes(visit.id) && x.status !== 'erstattet' && !isReleased(x)); if (!l) return null;
+  return l.status === 'fejl' ? 'En faktura for besøget fejlede, og den kan findes i e-conomic. Få den afklaret under Fakturering først.' : l.status === 'afventer' ? 'En faktura for besøget er ved at blive oprettet.' : 'Besøget er på en faktura. Ret det i e-conomic (kreditnota eller slet kladden).';
+}
+/** Fortryd en registrering: besøget bliver planlagt igen. Historikken gemmer præcis hvilken registrering, så synk kan skelne den fra en ny. → { visit, draft } */
+export function undoVisit(visit, { by, at, reason = '', hold = null }) {
+  const { completion: c, split, extras, ...rest } = visit;
+  const draft = { ...(extras?.length ? { extras } : {}), ...(split?.length ? { split } : {}) };
+  return { draft, visit: { ...rest, status: 'planlagt', price: c.originalPrice ?? visit.price, completion: null,
+    history: [...visit.history, { at, by, action: 'fortrudt', undone: visit.status, op: c.opId ?? null, opAt: c.at, price: visitTotal(visit), note: reason, ...(hold ? { hold } : {}) }] } };
+}
+/** Er netop registreringen på b fortrudt på a? (en ny registrering har et nyt tidspunkt og er ikke ramt) */
+export const undoes = (a, b) => !!a && !!b?.completion && (a.history || []).some((h) => h.action === 'fortrudt' && h.opAt === b.completion.at && h.op === (b.completion.opId ?? null));
+/** Det, en registrering faktureres som: [beløb ekskl. moms, dato]. Gemmes på fakturalinket, så man kan se, hvilken registrering fakturaen gælder. */
+export const billedAs = (v) => [round2(visitTotal(v)), v.completion?.at?.slice(0, 10) ?? null];
+/** Gælder fakturaen en anden registrering end den, besøget har nu? (fortrudt, eller fortrudt og registreret igen med andet beløb eller anden dato) */
+export const staleOnInvoice = (v, l) => { if (!(v.history || []).some((h) => h.action === 'fortrudt')) return false; if (!isBillable(v)) return true;
+  const b = l.billed?.[v.id], n = billedAs(v); return b === null || (!!b && (b[0] !== n[0] || b[1] !== n[1])); }; // null = uafklaret, undefined = link fra før #147
+/** Fortrudte besøg, hvis gamle registrering alligevel er på en faktura. Vises, til kladden er slettet eller fakturaen krediteret – også efter en ny registrering. */
+export const undoneInvoiced = (visits, invoiceLinks) => { const held = new Map(); for (const l of invoiceLinks) if (linkHoldsVisits(l)) for (const id of l.visitIds) held.set(id, [...(held.get(id) || []), l]);
+  return visits.filter((v) => held.get(v.id)?.some((l) => staleOnInvoice(v, l))); };
+
 /** Admin-rettelse: altid sporbar, og ikke tilladt når besøget allerede er knyttet til en faktura. */
 export function correctVisit(visit, { by, at, status, price, reason }, invoiceLinks = []) {
   if (!reason) throw new Error('Rettelse kræver begrundelse');
