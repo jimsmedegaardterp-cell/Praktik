@@ -20,7 +20,8 @@ async function eco(path: string, { method = 'GET', body, idem }: { method?: stri
   if (!app || !grant) throw new EcoError('e-conomic er ikke forbundet (hemmelighederne ECONOMIC_APP_SECRET/ECONOMIC_GRANT mangler i Supabase)', 412);
   const headers: Record<string, string> = { 'X-AppSecretToken': app, 'X-AgreementGrantToken': grant, 'Content-Type': 'application/json' };
   if (idem && method !== 'GET') headers['Idempotency-Key'] = idem.slice(0, 200);
-  const r = await fetch(API + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const r = await fetch(API + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(60000) }); // højst 5 kald pr. handling, så låsen (10 min) altid varer længere end handlingen
   const text = await r.text(); let data: any = null; try { data = text ? JSON.parse(text) : null; } catch { data = text; }
   if (!r.ok) {
     // e-conomic fejl: { message, errors: { felt: { errors: [{ errorMessage }] } } } – saml til en læsbar tekst
@@ -67,7 +68,35 @@ async function createCustomer(customer: any, settings: any, number: unknown) {
   return { customerNumber: d.customerNumber };
 }
 
-const OPS: Record<string, (p: any) => Promise<unknown>> = {
+/** Fakturakladdens indhold. */
+function draftBody({ customerNumber, recipient, lines, reference, date, heading, settings }: any) {
+  if (!Array.isArray(lines) || !lines.length || lines.length > 200) throw new EcoError('Ugyldige linjer');
+  return clean({
+    date: /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : new Date().toISOString().slice(0, 10), currency: 'DKK',
+    customer: { customerNumber: num(customerNumber, 'kundenummer') }, paymentTerms: { paymentTermsNumber: num(settings.paymentTerms, 'betalingsbetingelse') },
+    layout: { layoutNumber: num(settings.layout, 'layout') },
+    recipient: clean({ name: str(recipient?.name, 250) || 'Kunde', address: str(recipient?.address, 250), zip: str(recipient?.zip, 50), city: str(recipient?.city, 250), vatZone: { vatZoneNumber: num(settings.vatZone, 'momszone') } }),
+    references: clean({ other: str(reference, 250) }), notes: heading ? { heading: str(heading, 250) } : undefined,
+    lines: lines.map((l: any, i: number) => clean({ lineNumber: i + 1, sortKey: i + 1, description: str(l.description, 2500) || 'Vinduespolering',
+      quantity: Number(l.quantity) || 1, unitNetPrice: Math.round(Number(l.unitNetPrice) * 100) / 100, product: { productNumber: String(l.productNumber || settings.product) } })),
+  });
+}
+/** Lås mod dobbeltfakturering (#118 valg B): databasen reserverer besøgene, før e-conomic kaldes. Bruger brugerens egen session. */
+type Ctx = { rpc: (fn: string, args: Record<string, unknown>) => Promise<any> };
+const agreementOf = new Map<string, string>(); // pr. nøgle, så et skift af regnskab aldrig bruger det gamle nummer
+/** Regnskabets aftalenummer – fra e-conomic selv, ikke fra appen. */
+const agreement = async () => { const k = Deno.env.get('ECONOMIC_GRANT') || ''; if (!agreementOf.has(k)) { const n = (await eco('/self')).agreementNumber; if (!n) throw new EcoError('e-conomic oplyste ikke aftalenummeret'); agreementOf.set(k, String(n)); } return agreementOf.get(k)!; };
+const findBy = async (kind: 'drafts' | 'booked', reference: unknown) => {
+  const xs = (await eco(`/invoices/${kind}?filter=${refFilter(reference)}`)).collection || [];
+  if (xs.length > 1) throw new EcoError(`${xs.length} ${kind === 'drafts' ? 'kladder' : 'bogførte fakturaer'} har referencen ${reference} – kontrollér i e-conomic`);
+  return xs[0] || null;
+};
+const bookedOut = (x: any) => ({ invoiceNumber: x.bookedInvoiceNumber, gross: x.grossAmount, remainder: x.remainder });
+const draftOut = (x: any) => ({ draftNumber: x.draftInvoiceNumber, net: x.netAmount, gross: x.grossAmount });
+/** Har e-conomic med sikkerhed afvist kaldet? Timeout, 408 og 5xx er uafklarede: så beholdes låsen, til den udløber. */
+const rejected = (e: unknown) => e instanceof EcoError && /^e-conomic 4(?!08)\d\d:/.test(e.message);
+
+const OPS: Record<string, (p: any, ctx: Ctx) => Promise<unknown>> = {
   /** Test forbindelsen */
   async ping() { const d = await eco('/self'); return { agreementNumber: d.agreementNumber, company: d.company?.name, userName: d.userName }; },
   /** Lister til opsætningen i appen */
@@ -97,21 +126,42 @@ const OPS: Record<string, (p: any) => Promise<unknown>> = {
     if (f.byNumber || f.sameName.length) throw new EcoError('Kobling kræves: kundenummeret eller navnet findes allerede i e-conomic – opdatér appen og vælg kunden under Fakturering');
     return createCustomer(customer, settings, wanted);
   },
-  /** Fakturakladde */
-  async createDraft({ customerNumber, recipient, lines, reference, date, heading, settings, idem }) {
-    if (!Array.isArray(lines) || !lines.length || lines.length > 200) throw new EcoError('Ugyldige linjer');
-    const body = clean({
-      date: /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : new Date().toISOString().slice(0, 10), currency: 'DKK',
-      customer: { customerNumber: num(customerNumber, 'kundenummer') }, paymentTerms: { paymentTermsNumber: num(settings.paymentTerms, 'betalingsbetingelse') },
-      layout: { layoutNumber: num(settings.layout, 'layout') },
-      recipient: clean({ name: str(recipient?.name, 250) || 'Kunde', address: str(recipient?.address, 250), zip: str(recipient?.zip, 50), city: str(recipient?.city, 250), vatZone: { vatZoneNumber: num(settings.vatZone, 'momszone') } }),
-      references: clean({ other: str(reference, 250) }), notes: heading ? { heading: str(heading, 250) } : undefined,
-      lines: lines.map((l: any, i: number) => clean({ lineNumber: i + 1, sortKey: i + 1, description: str(l.description, 2500) || 'Vinduespolering',
-        quantity: Number(l.quantity) || 1, unitNetPrice: Math.round(Number(l.unitNetPrice) * 100) / 100, product: { productNumber: String(l.productNumber || settings.product) } })),
-    });
-    const d = await eco('/invoices/drafts', { method: 'POST', body, idem });
-    return { draftNumber: d.draftInvoiceNumber, net: d.netAmount, gross: d.grossAmount };
+  /** Ældre app-versioner kender ikke låsen og må derfor ikke oprette kladder. */
+  async createDraft() { throw new EcoError('Opdatér appen – denne version kan ikke længere oprette fakturaer'); },
+  /** Reservér besøgene, kontrollér e-conomic, og opret først derefter kladden. { state: busy | conflict | released | mismatch } → intet er oprettet. */
+  async createInvoiceDraft({ visitIds, ...p }, ctx) {
+    if (!Array.isArray(visitIds) || !visitIds.length) throw new EcoError('Besøg mangler');
+    refFilter(p.reference); const a = await agreement(); const body = draftBody(p);
+    const res = await ctx.rpc('invoice_reserve', { a, r: p.reference, visits: visitIds.map(String) });
+    if (res?.state !== 'ok') return { state: res?.state || 'busy', until: res?.until, refs: res?.refs, reason: res?.reason };
+    const done = () => ctx.rpc('invoice_done', { a, r: p.reference, l: res.lease }).catch(() => null); // mislykkes det, udløber låsen selv
+    let out; let sent = false;
+    try {
+      // opslag EFTER låsen: en anden enhed kan være blevet færdig lige inden
+      const b = await findBy('booked', p.reference); const d = b ? null : await findBy('drafts', p.reference);
+      if (b || d) out = b ? bookedOut(b) : draftOut(d);
+      else { sent = true; out = draftOut(await eco('/invoices/drafts', { method: 'POST', body, idem: p.idem })); }
+    } catch (e) { if (!sent || rejected(e)) await done(); throw e; }
+    await done(); return out;
   },
+  /** Frigiv besøgene fra en reference. Kun når e-conomic viser, at der hverken er kladde eller faktura – eller at en BOGFØRT faktura er krediteret af Jim. */
+  async releaseReference({ reference, reason }, ctx) {
+    if (!['erstattet', 'annulleret', 'krediteret'].includes(reason)) throw new EcoError('Ugyldig årsag');
+    refFilter(reference); const a = await agreement(); const res = await ctx.rpc('invoice_release_begin', { a, r: reference });
+    if (res?.state === 'released') return { released: true, reason: res.reason };
+    if (res?.state !== 'ok') return { state: 'busy', until: res?.until };
+    const end = (why: string | null) => ctx.rpc('invoice_release_end', { a, r: reference, l: res.lease, why });
+    let found;
+    try {
+      const b = await findBy('booked', reference);
+      if (reason === 'krediteret') { if (!b) found = { state: 'missing' }; }
+      else { const d = b ? null : await findBy('drafts', reference); const b2 = b || (d ? null : await findBy('booked', reference)); if (b2) found = { state: 'exists', ...bookedOut(b2) }; else if (d) found = { state: 'exists', ...draftOut(d) }; }
+    } catch (e) { await end(null).catch(() => null); throw e; }
+    if (found) { await end(null); return found; }
+    if (!(await end(reason))) return { state: 'busy' };
+    return { released: true, reason };
+  },
+
   /** Bogfør kladde (og send pr. mail, hvis valgt) */
   async book({ draftNumber, sendBy, idem }) {
     const n = num(draftNumber, 'kladdenummer');
@@ -158,8 +208,10 @@ Deno.serve(async (req) => {
     if (!m) throw new EcoError('Ingen adgang', 403);
     const { data: ok } = await sb.rpc('is_admin', { o: m.org_id }); if (!ok) throw new EcoError('Kun admin (med to-trinslogin) kan bruge e-conomic', 403);
     const { op, ...p } = await req.json();
-    const fn = OPS[op]; if (!fn) throw new EcoError('Ukendt handling', 400);
-    return new Response(JSON.stringify({ ok: true, data: await fn(p) }), { headers: h });
+    const ctx: Ctx = { rpc: async (name, args) => { const { data, error } = await sb.rpc(name, { o: m.org_id, ...args });
+      if (error) throw new EcoError(/PGRST202|Could not find the function/i.test(`${error.code} ${error.message}`) ? 'Kør den nye schema.sql i Supabase – låsen mod dobbeltfakturering mangler' : 'Lås mod dobbeltfakturering: ' + error.message, 409); return data; } };
+    const fn = Object.hasOwn(OPS, op) ? OPS[op] : undefined; if (!fn) throw new EcoError('Ukendt handling', 400);
+    return new Response(JSON.stringify({ ok: true, data: await fn(p, ctx) }), { headers: h });
   } catch (e) {
     const st = e instanceof EcoError ? e.status : 500;
     return new Response(JSON.stringify({ ok: false, error: (e as Error).message, detail: e instanceof EcoError ? e.detail : null }), { status: 200, headers: { ...h, 'X-Status': String(st) } });

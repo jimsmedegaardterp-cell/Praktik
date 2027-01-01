@@ -92,12 +92,16 @@ export class EconomicApi {
     return { externalId: r.customerNumber };
   }
   updateCustomer(c, { address } = {}) { return this.customerCall('updateCustomer', { number: c.economicNumber, customer: this.customerData(c, address) }); }
-  async createDraftInvoice({ idempotencyKey, customerExternalId, lines, reference, recipient, date, heading, customer }) {
+  /** Serveren reserverer besøgene først (#118 valg B). Svaret er en kladde, en allerede bogført faktura eller { state: busy | conflict | released | mismatch }. */
+  async createDraftInvoice({ customerExternalId, lines, reference, recipient, date, heading, customer, visitIds }) {
     const body = { customerNumber: customerExternalId, lines: lines.map((l) => ({ ...l, productNumber: l.productNumber || this.cfg.product })), reference, recipient, date, heading, settings: { ...this.cfg, paymentTerms: this.termFor(customer) } };
     // samme indhold → samme nøgle (e-conomic afviser dubletter i 1 time); ændret indhold (fx rettet opsætning) → ny nøgle
-    const r = await this.call('createDraft', { ...body, idem: 'draft:' + reference + ':' + fnv(JSON.stringify(body)) });
-    return { draftNumber: r.draftNumber, gross: r.gross, net: r.net };
+    return this.lockCall('createInvoiceDraft', { ...body, visitIds, idem: 'draft:' + reference + ':' + fnv(JSON.stringify(body)) });
   }
+  /** Ældre serverfunktion uden lås → fejl. Der oprettes aldrig en kladde uden reservation. */
+  async lockCall(op, p) { try { return await this.call(op, p); } catch (e) { if (/Ukendt handling/.test(e.message)) throw new Error('Læg den nye serverfunktion "economic" i Supabase – låsen mod dobbeltfakturering mangler'); throw e; } }
+  /** Frigiv en references besøg på serveren. { released, reason } | { state: busy | exists | missing } */
+  releaseReference(reference, reason) { return this.lockCall('releaseReference', { reference, reason }); }
   async bookInvoice(draftNumber, { sendBy, reference } = {}) {
     const r = await this.call('book', { draftNumber, sendBy, idem: 'book:' + reference });
     if (r.alreadyBooked) { const f = await this.call('findBooked', { reference }); if (f?.ambiguous) throw new Error(`${f.ambiguous} bogførte fakturaer har referencen ${reference} – kontrollér i e-conomic`); if (!f) throw new Error('Kladden findes ikke længere, og ingen bogført faktura har referencen ' + reference); return { invoiceNumber: f.invoiceNumber, gross: f.gross, recovered: true }; }

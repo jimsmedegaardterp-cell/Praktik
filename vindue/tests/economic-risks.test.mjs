@@ -3,14 +3,14 @@
 //  - En bogført kladde findes ikke længere som kladde (bogføring af den igen → 404 → serverfunktionen svarer alreadyBooked).
 //  - references.other kan filtreres på både /invoices/drafts og /invoices/booked.
 // Udokumenteret (hypotese, styres med dedupeInFlight): hvad der sker ved to SAMTIDIGE kald med samme nøgle.
-// Kun syntetiske data. Tests med `todo` er kendte huller, som fase 1 i docs/economic-integration.md skal lukke –
-// de fejler i dag (det viser, at de skelner) og tæller ikke som fejl i CI.
+// Kun syntetiske data. HUL 1–6 er alle lukket (4 og 6 af låsen på serveren, #118 valg B).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EconomicApi } from '../js/adapters.js';
 import * as S from '../js/services.js';
 import * as SY from '../js/sync.js';
 import { seedDb, freshDb } from '../js/seed.js';
+import { invoiceLock } from './helpers/invoice-lock.mjs';
 
 const admin = { id: 'u1', role: 'admin', employeeId: 'e1' };
 const cfg = { layout: 21, paymentTerms: 1, vatZone: 1, customerGroup: 1, product: '1', journal: 1, cashAccount: 5800, enabled: true, autoBook: true };
@@ -20,6 +20,7 @@ const tick = () => new Promise((r) => setImmediate(r));
 function fakeEconomic({ dedupeInFlight = true } = {}) {
   const st = { t: Date.parse('2026-12-01T08:00:00Z'), customers: {}, drafts: {}, booked: {}, seq: { c: 5000, d: 1, i: 100 }, cache: new Map(),
     calls: [], fail: {}, lose: {}, hang: {} };
+  const lock = invoiceLock({ now: () => st.t });
   const once = (bag, op) => (bag[op] > 0 ? (bag[op]--, true) : false);
   async function withIdem(key, run) {
     const hit = key && st.cache.get(key);
@@ -36,6 +37,16 @@ function fakeEconomic({ dedupeInFlight = true } = {}) {
       const d = st.seq.d++; const net = p.lines.reduce((s, l) => s + l.unitNetPrice * l.quantity, 0);
       st.drafts[d] = { reference: p.reference, customerNumber: p.customerNumber, net }; return { draftNumber: d, net, gross: net * 1.25 };
     }),
+    // som serverfunktionen: reservér → slå op → opret → slip låsen (selve index.ts testes i economic-lock.test.mjs)
+    async createInvoiceDraft(p) {
+      const res = lock.invoice_reserve({ a: '1', r: p.reference, visits: p.visitIds }); if (res.state !== 'ok') return res;
+      const out = ops.findBooked(p) || ops.findDraft(p) || await ops.createDraft(p); lock.invoice_done({ a: '1', r: p.reference, l: res.lease }); return out;
+    },
+    async releaseReference({ reference, reason }) {
+      const res = lock.invoice_release_begin({ a: '1', r: reference }); if (res.state === 'released') return { released: true, reason: res.reason }; if (res.state !== 'ok') return res;
+      await tick(); const found = ops.findBooked({ reference }) || ops.findDraft({ reference });
+      lock.invoice_release_end({ a: '1', r: reference, l: res.lease, why: found ? null : reason }); return found ? { state: 'exists', ...found } : { released: true, reason };
+    },
     book: (p) => withIdem(p.idem, () => {
       const d = st.drafts[p.draftNumber]; if (!d) return { alreadyBooked: true };
       const n = st.seq.i++; st.booked[n] = { ...d, gross: d.net * 1.25, remainder: d.net * 1.25 }; delete st.drafts[p.draftNumber];
@@ -79,7 +90,7 @@ const draftsWith = (st, ref) => Object.values(st.drafts).filter((d) => d.referen
 /* ---------------- Beskyttelser, der virker i dag ---------------- */
 
 test('tabt svar på kladde, genforsøg inden for 1 time → samme kladde (dokumenteret idempotens), én faktura', async () => {
-  const db = seedDb('2026-11-02'); db.settings.economic = cfg; const f = fakeEconomic(); f.st.lose.createDraft = 1;
+  const db = seedDb('2026-11-02'); db.settings.economic = cfg; const f = fakeEconomic(); f.st.lose.createInvoiceDraft = 1;
   const [l] = await S.approveAndBook(db, admin, done(db, 1), f.api());
   assert.equal(l.status, 'fejl');
   f.st.t += 30 * 60e3; await S.retryInvoice(db, admin, l.id, f.api()); await S.bookInvoice(db, admin, l.id, f.api());
@@ -109,7 +120,7 @@ test('HUL 1 (lukket): samlefaktura fejler, og en ny samlefaktura tager de samme 
     const c = db.customers[0]; c.invoiceInterval = 'maaned';
     const vs = db.visits.filter((v) => v.customerId === c.id && v.status === 'planlagt').slice(0, 3);
     vs.slice(0, 2).forEach((v, i) => S.registerVisit(db, admin, v.id, { result: 'udfoert', opId: 'm' + i, at: `2026-11-0${3 + i}T10:00:00Z` }));
-    f.st.fail.createDraft = 1; // Jim fakturerer de to besøg i hånden, mens e-conomic er nede
+    f.st.fail.createInvoiceDraft = 1; // Jim fakturerer de to besøg i hånden, mens e-conomic er nede
     const [l1] = await S.approveAndBook(db, admin, vs.slice(0, 2).map((v) => v.id), f.api(), { perCustomer: true });
     assert.equal(l1.status, 'fejl');
     S.registerVisit(db, admin, vs[2].id, { result: 'udfoert', opId: 'm2', at: '2026-11-05T10:00:00Z' }); // et tredje besøg i november
@@ -118,27 +129,26 @@ test('HUL 1 (lukket): samlefaktura fejler, og en ny samlefaktura tager de samme 
   });
 
 test('HUL 2 (lukket): appen lukkes, mens kladden oprettes → "afventer" genoptages efter 5 min, kladden findes via reference, én faktura', async () => {
-    const db = seedDb('2026-11-02'); db.settings.economic = cfg; const f = fakeEconomic(); f.st.hang.createDraft = true;
+    const db = seedDb('2026-11-02'); db.settings.economic = cfg; const f = fakeEconomic(); f.st.hang.createInvoiceDraft = true;
     const ids = done(db, 1); const t0 = Date.parse(db.visits.find((v) => v.id === ids[0]).completion.at);
     S.approveAndBook(db, admin, ids, f.api()); await tick(); await tick(); await tick();
     const other = clone(db); // tilstanden, der nåede at blive gemt/synkroniseret, før appen blev lukket
     assert.equal(other.invoiceLinks[0].status, 'afventer');
-    f.st.hang.createDraft = false;
+    f.st.hang.createInvoiceDraft = false;
     for (const m of [6, 30, 120]) { f.st.t = t0 + m * 60e3; await S.autoInvoice(other, admin, f.api(), { from: '2000-01-01', nowMs: t0 + m * 60e3 }); }
     assert.equal(other.invoiceLinks[0].status, 'bogført', 'besøget blev aldrig faktureret');
     assert.equal(Object.keys(f.st.booked).length, 1); assert.equal(draftsWith(f.st, 'SV-' + other.invoiceLinks[0].id), 0, 'forældreløs kladde');
   });
 
 test('HUL 3 (lukket): tabt svar på kladde og genforsøg efter mere end 1 time → kladden findes via reference, ingen forældreløs kladde', async () => {
-    const db = seedDb('2026-11-02'); db.settings.economic = cfg; const f = fakeEconomic(); f.st.lose.createDraft = 1;
+    const db = seedDb('2026-11-02'); db.settings.economic = cfg; const f = fakeEconomic(); f.st.lose.createInvoiceDraft = 1;
     const [l] = await S.approveAndBook(db, admin, done(db, 1), f.api());
     f.st.t += 2 * HOUR; await S.retryInvoice(db, admin, l.id, f.api()); await S.bookInvoice(db, admin, l.id, f.api());
     assert.equal(Object.keys(f.st.booked).length, 1);
     assert.equal(draftsWith(f.st, 'SV-' + l.id), 0, 'en forældreløs kladde ligger i e-conomic – bogføres den i hånden, faktureres kunden to gange');
   });
 
-test('HUL 4: to admin-enheder fakturerer samme gruppe samtidig (fx i hånden), og e-conomic deduplikerer ikke samtidige kald (udokumenteret) → to fakturaer',
-  { todo: 'valg B før fase 3: reservation pr. (org, besøg) på serveren. Fase 1 dækker kun automatikken (én enhed, se testen nedenfor)' }, async () => {
+test('HUL 4 (lukket): to admin-enheder fakturerer samme gruppe samtidig, og e-conomic deduplikerer ikke samtidige kald → én faktura', async () => {
     const a = seedDb('2026-11-02'); a.settings.economic = cfg; const f = fakeEconomic({ dedupeInFlight: false });
     const c = linked(a); f.st.customers[7001] = { name: c.name }; c.economicNumber = 7001; c.economicSynced = true;
     const ids = done(a, 1); const b = clone(a); const t = Date.parse(a.visits.find((v) => v.id === ids[0]).completion.at) + 6 * 60e3;
@@ -147,16 +157,15 @@ test('HUL 4: to admin-enheder fakturerer samme gruppe samtidig (fx i hånden), o
   });
 
 test('HUL 5 (lukket): en fejlet faktura prøves højst hvert 10. minut – også når køen samler fejlede besøg op', async () => {
-    const db = seedDb('2026-11-02'); db.settings.economic = cfg; const f = fakeEconomic(); f.st.fail.createDraft = 99;
+    const db = seedDb('2026-11-02'); db.settings.economic = cfg; const f = fakeEconomic(); f.st.fail.createInvoiceDraft = 99;
     const ids = done(db, 1); const t = Date.parse(db.visits.find((v) => v.id === ids[0]).completion.at) + 6 * 60e3;
     await S.autoInvoice(db, admin, f.api(), { from: '2000-01-01', nowMs: t });
-    const n0 = f.st.calls.filter(([op]) => op === 'createDraft').length;
+    const n0 = f.st.calls.filter(([op]) => op === 'createInvoiceDraft').length;
     for (let m = 1; m <= 5; m++) await S.autoInvoice(db, admin, f.api(), { from: '2000-01-01', nowMs: t + m * 60e3 });
-    assert.equal(f.st.calls.filter(([op]) => op === 'createDraft').length, n0, 'nye kald inden for 10 minutter');
+    assert.equal(f.st.calls.filter(([op]) => op === 'createInvoiceDraft').length, n0, 'nye kald inden for 10 minutter');
   });
 
-test('HUL 6: to enheder fakturerer samtidig OVERLAPPENDE grupper ([a,b] og [a,b,c]) → a og b faktureres to gange, også med perfekt deduplikering',
-  { todo: 'valg B før fase 3: atomisk reservation pr. (org, besøg) for hele gruppen, før e-conomic kaldes' }, async () => {
+test('HUL 6 (lukket): to enheder fakturerer samtidig OVERLAPPENDE grupper ([a,b] og [a,b,c]) → hvert besøg præcis én gang, når enhederne har synket', async () => {
     const a = seedDb('2026-11-02'); a.settings.economic = cfg; const f = fakeEconomic({ dedupeInFlight: true });
     const c = a.customers[0]; f.st.customers[7001] = { name: c.name }; c.economicNumber = 7001; c.economicSynced = true;
     const vs = a.visits.filter((v) => v.customerId === c.id && v.status === 'planlagt').slice(0, 3);
@@ -164,7 +173,10 @@ test('HUL 6: to enheder fakturerer samtidig OVERLAPPENDE grupper ([a,b] og [a,b,
     const b = clone(a); const ids = vs.map((v) => v.id);
     // enhed A har kun set de to første besøg, enhed B alle tre (synk-forsinkelse); begge fakturerer samlet for kunden
     await Promise.all([S.approveAndBook(a, admin, ids.slice(0, 2), f.api(), { perCustomer: true }), S.approveAndBook(b, admin, ids, f.api(), { perCustomer: true })]);
-    assertExactlyOnce(f.st.booked, [...a.invoiceLinks, ...b.invoiceLinks], ids);
+    const all = () => [...a.invoiceLinks, ...b.invoiceLinks]; assertExactlyOnce(f.st.booked, all(), ids.slice(0, 2)); // B fik intet: c venter
+    assert.match(b.invoiceLinks[0].error, /allerede reserveret/);
+    b.invoiceLinks.push(clone(a.invoiceLinks[0])); await S.autoInvoice(b, admin, f.api(), { from: '2000-01-01', nowMs: Date.parse('2026-12-01T08:00:00Z') });
+    await S.approveAndBook(b, admin, [ids[2]], f.api(), { perCustomer: true }); assertExactlyOnce(f.st.booked, all(), ids);
   });
 
 test('kontrol af selve tjekket: manglende besøg, dobbelt besøg og ukendt reference afvises', () => {
@@ -207,7 +219,7 @@ test('fare 6: findes fakturaen allerede som bogført (anden enhed), bogføres kl
 });
 
 test('fare 5: to kladder med samme reference → "tvetydig", ingen ny kladde og ingen bogføring', async () => {
-  const db = seedDb('2026-11-02'); db.settings.economic = cfg; const f = fakeEconomic(); f.st.fail.createDraft = 1;
+  const db = seedDb('2026-11-02'); db.settings.economic = cfg; const f = fakeEconomic(); f.st.fail.createInvoiceDraft = 1;
   const [l] = await S.approveAndBook(db, admin, done(db, 1), f.api()); assert.equal(l.status, 'fejl');
   f.st.drafts[50] = { reference: 'SV-' + l.id, net: 1 }; f.st.drafts[51] = { reference: 'SV-' + l.id, net: 1 };
   await S.retryInvoice(db, admin, l.id, f.api());
@@ -219,7 +231,7 @@ test('HUL 1: kan det fejlede link ikke afstemmes (e-conomic nede), bevares reser
   const db = seedDb('2026-11-02'); db.settings.economic = cfg; const f = fakeEconomic();
   const c = db.customers[0]; const vs = db.visits.filter((v) => v.customerId === c.id && v.status === 'planlagt').slice(0, 3);
   vs.forEach((v, i) => S.registerVisit(db, admin, v.id, { result: 'udfoert', opId: 'r' + i, at: `2026-11-0${3 + i}T10:00:00Z` }));
-  f.st.lose.createDraft = 1; // kladden blev oprettet, men svaret gik tabt → linket står som fejl
+  f.st.lose.createInvoiceDraft = 1; // kladden blev oprettet, men svaret gik tabt → linket står som fejl
   const [l1] = await S.approveAndBook(db, admin, vs.slice(0, 2).map((v) => v.id), f.api(), { perCustomer: true }); assert.equal(l1.status, 'fejl');
   f.st.fail.findBooked = 1; // afstemningen kan ikke gennemføres lige nu
   const r = await S.approveAndBook(db, admin, vs.map((v) => v.id), f.api(), { perCustomer: true });
@@ -239,7 +251,7 @@ test('HUL 1 på tværs af enheder: et fejlet link prøves ikke igen, når en and
   const a = seedDb('2026-11-02'); a.settings.economic = cfg; const f = fakeEconomic();
   const c = a.customers[0]; const vs = a.visits.filter((v) => v.customerId === c.id && v.status === 'planlagt').slice(0, 3);
   vs.forEach((v, i) => S.registerVisit(a, admin, v.id, { result: 'udfoert', opId: 'x' + i, at: `2026-11-0${3 + i}T10:00:00Z` }));
-  f.st.fail.createDraft = 1; const [l1] = await S.approveAndBook(a, admin, vs.slice(0, 2).map((v) => v.id), f.api(), { perCustomer: true }); assert.equal(l1.status, 'fejl');
+  f.st.fail.createInvoiceDraft = 1; const [l1] = await S.approveAndBook(a, admin, vs.slice(0, 2).map((v) => v.id), f.api(), { perCustomer: true }); assert.equal(l1.status, 'fejl');
   const b = clone(a); const [l2] = await S.approveAndBook(b, admin, vs.map((v) => v.id), f.api(), { perCustomer: true }); assert.equal(l2.status, 'bogført');
   a.invoiceLinks.push(clone(l2)); // A har hentet B's nye link, men endnu ikke B's ændring af l1
   await S.autoInvoice(a, admin, f.api(), { from: '2000-01-01', nowMs: Date.parse('2026-12-01T08:00:00Z') });
@@ -262,7 +274,7 @@ test('#117 R2: gammel serverfunktion (intet kladdeopslag) + tabt svar på [a,b] 
   const db = seedDb('2026-11-02'); db.settings.economic = cfg; const f = fakeEconomic();
   const c = db.customers[0]; const vs = db.visits.filter((v) => v.customerId === c.id && v.status === 'planlagt').slice(0, 3);
   vs.forEach((v, i) => S.registerVisit(db, admin, v.id, { result: 'udfoert', opId: 'o' + i, at: `2026-11-0${3 + i}T10:00:00Z` }));
-  const ids = vs.map((v) => v.id); f.st.lose.createDraft = 1;
+  const ids = vs.map((v) => v.id); f.st.lose.createInvoiceDraft = 1;
   const [l1] = await S.approveAndBook(db, admin, ids.slice(0, 2), oldServer(f), { perCustomer: true }); assert.equal(l1.status, 'fejl');
   const r = await S.approveAndBook(db, admin, ids, oldServer(f), { perCustomer: true });
   assert.deepEqual(r.flatMap((l) => l.visitIds), [ids[2]], 'a og b må ikke tages med, når det ikke kan afgøres, om deres kladde findes'); assert.equal(l1.status, 'fejl');
