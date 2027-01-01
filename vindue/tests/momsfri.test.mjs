@@ -36,3 +36,35 @@ test('øve-udgaven og skøn over beløb inkl. moms følger kunden', async () => 
   const t = setup(); t.c.vatLiable = false; t.db.settings.economic = { enabled: false }; const eco = new MockEconomic(t.db.mock.economic); done(t.db, t.v); await S.approveInvoices(t.db, admin, [t.v.id], eco);
   const l = t.db.invoiceLinks.at(-1); assert.equal(D.invoiceGross(l), l.total); await S.bookInvoice(t.db, admin, l.id, eco); assert.equal(l.status, 'bogført', l.error); assert.equal((await eco.getInvoiceStatus(l.invoiceNumber)).gross, l.total);
 });
+
+const edit = (t, l, x) => Object.assign(t.rest.st.drafts[l.draftNumber], x);
+/** Serverfunktionen fra før denne ændring: findDraft uden nettobeløb. */
+const oldServer = (t) => { const f = t.api.findDraft.bind(t.api); t.api.findDraft = async (r) => { const d = await f(r); if (d) delete d.net; return d; }; return t; };
+
+test('kladden læses altid igen før bogføring: rettet i e-conomic, efter at appen så den rigtige moms (begge retninger)', async () => {
+  for (const old of [false, true]) for (const free of [true, false]) { const t = setup(FREE); if (old) oldServer(t); t.c.vatLiable = !free; const l = await draft(t); assert.equal(l.gross, D.addVat(l.total, free), 'appens egen kopi er rigtig');
+    edit(t, l, { grossAmount: D.addVat(l.total, !free) }); await S.bookInvoice(t.db, admin, l.id, t.api); assert.equal(l.status, 'kladde'); assert.match(l.error, free ? /med moms/ : /uden moms/); assert.equal(books(t.rest).length, 0);
+    edit(t, l, { grossAmount: D.addVat(l.total, free) }); await S.bookInvoice(t.db, admin, l.id, t.api); assert.equal(l.status, 'bogført', l.error); }
+});
+
+test('forkert sats, manglende beløb eller manglende opslag: der bogføres ikke', async () => {
+  for (const free of [true, false]) { const t = setup(FREE); t.c.vatLiable = !free; const l = await draft(t); const no = async (re) => { await S.bookInvoice(t.db, admin, l.id, t.api); assert.equal(l.status, 'kladde'); assert.match(l.error, re); assert.equal(books(t.rest).length, 0); };
+    edit(t, l, { grossAmount: D.round2(l.total * 1.05) }); await no(/anden moms/); edit(t, l, { grossAmount: undefined }); await no(/beløb/); edit(t, l, { grossAmount: null }); await no(/beløb/);
+    const d = t.rest.st.drafts[l.draftNumber]; delete t.rest.st.drafts[l.draftNumber]; await no(/findes ikke længere/); t.rest.st.drafts[l.draftNumber] = d;
+    const f = t.api.findDraft; t.api.findDraft = async () => { throw new Error('e-conomic 503'); }; await no(/503/); t.api.findDraft = async () => ({ unsupported: true }); await no(/serverfunktion/); t.api.findDraft = async () => ({ draftNumber: 999, net: 1, gross: 1 }); await no(/andet nummer/); t.api.findDraft = f;
+    edit(t, l, { grossAmount: D.addVat(l.total, free) }); await S.bookInvoice(t.db, admin, l.id, t.api); assert.equal(l.status, 'bogført', l.error); }
+});
+
+test('øreafrunding pr. linje og nulbeløb afvises ikke; et beløb rettet med vilje kan bogføres, når serveren oplyser netto', async () => {
+  let t = setup(FREE); t.v.price = 99.99; t.v.extras = [{ text: 'a', price: 0.55 }, { text: 'b', price: 0.55 }, { text: 'c', price: 0.55 }]; let l = await draft(t); await S.bookInvoice(t.db, admin, l.id, t.api); assert.equal(l.status, 'bogført', l.error);
+  for (const free of [true, false]) { t = setup(FREE); t.c.vatLiable = !free; t.v.price = 0; l = await draft(t); await S.bookInvoice(t.db, admin, l.id, t.api); assert.equal(l.status, 'bogført', l.error); }
+  t = setup(FREE); l = await draft(t); edit(t, l, { netAmount: 200, grossAmount: 250 }); await S.bookInvoice(t.db, admin, l.id, t.api); assert.equal(l.status, 'bogført', l.error); assert.equal(l.gross, 250);
+  t = oldServer(setup(FREE)); l = await draft(t); edit(t, l, { netAmount: 200, grossAmount: 250 }); await S.bookInvoice(t.db, admin, l.id, t.api); assert.equal(l.status, 'kladde'); assert.match(l.error, /rettet med vilje/);
+});
+
+test('automatikken bogfører ikke den første momsfri faktura; når den er bogført i hånden, kører den selv', async () => {
+  const t = setup(FREE); t.c.vatLiable = false; done(t.db, t.v); const [l] = await S.approveAndBook(t.db, admin, [t.v.id], t.api, { auto: true }); assert.equal(l.status, 'kladde'); assert.match(l.error, /i hånden/); assert.equal(books(t.rest).length, 0);
+  await S.bookInvoice(t.db, admin, l.id, t.api); assert.equal(l.status, 'bogført', l.error);
+  const v2 = t.db.visits.find((x) => x.status === 'planlagt'); v2.customerId = t.c.id; done(t.db, v2); const [m] = await S.approveAndBook(t.db, admin, [v2.id], t.api, { auto: true }); assert.equal(m.status, 'bogført', m.error);
+  const u = setup(FREE); done(u.db, u.v); const [k] = await S.approveAndBook(u.db, admin, [u.v.id], u.api, { auto: true }); assert.equal(k.status, 'bogført', k.error); // momspligtige er uændrede
+});

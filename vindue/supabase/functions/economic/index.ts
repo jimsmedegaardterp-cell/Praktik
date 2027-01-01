@@ -183,7 +183,7 @@ const OPS: Record<string, (p: any, ctx: Ctx) => Promise<unknown>> = {
   async findDraft({ reference }) {
     const xs = (await eco(`/invoices/drafts?filter=${refFilter(reference)}`)).collection || [];
     if (xs.length > 1) return { ambiguous: xs.length };
-    const x = xs[0]; return x ? { draftNumber: x.draftInvoiceNumber, gross: x.grossAmount } : null;
+    const x = xs[0]; return x ? { draftNumber: x.draftInvoiceNumber, net: x.netAmount, gross: x.grossAmount } : null;
   },
   /** Status (restbeløb) for bogførte fakturaer */
   async status({ numbers }) {
