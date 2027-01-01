@@ -79,7 +79,10 @@ export function splitAddress(street = '') {
  */
 export class EconomicApi {
   /** lock (kun med fælles database): { call(fn, args) → databasens låsefunktioner, visit(id) → besøget, som det står på serveren } */
-  constructor(call, cfg, lock = null) { this.call = call; this.cfg = cfg || {}; this.real = true; this.lock = lock; }
+  constructor(call, cfg, lock = null) {
+    // hvert kald bærer aftalenummeret på det regnskab, appen er bekræftet til. Serveren afviser alt, når nøglen hører til et andet (eller appen er ældre og ikke sender det)
+    this.call = (op, p = {}) => call(op, op === 'ping' || op === 'options' ? p : { ...p, agreement: this.agreement }); this.cfg = cfg || {}; this.real = true; this.lock = lock; }
+  get agreement() { return this.cfg.confirmedAgreement ?? null; }
   ping() { return this.call('ping'); }
   options() { return this.call('options'); }
   /** Betalingsbetingelse i e-conomic for en kunde: kundens antal dage (fra SkvizBiz) → valgt betingelse; ellers standard. */

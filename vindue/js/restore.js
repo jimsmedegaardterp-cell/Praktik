@@ -63,7 +63,7 @@ export function restoreBackup(cur, backup) {
   db.settings = { ...db.settings, realData: true }; for (const k of ['economic', 'lastBackupAt']) if (cur.settings[k] !== undefined) db.settings[k] = cur.settings[k];
   // kundenumre i e-conomic følger de nuværende data; er regnskabet skiftet siden, gælder backuppens numre og fakturaer ikke længere
   const from = backup.settings?.economic?.agreementNumber, to = db.settings.economic?.agreementNumber; const switched = !!from && String(from) !== String(to ?? '');
-  for (const c of db.customers) { const n = cc.get(c.id); if (!n && !switched) continue; for (const k of ['economicNumber', 'economicSynced', 'economicDirty']) { if (n?.[k] !== undefined) c[k] = n[k]; else delete c[k]; } }
+  for (const c of db.customers) { const n = cc.get(c.id); if (!n && !switched) continue; for (const k of ['economicNumber', 'economicSynced', 'economicDirty', 'economicAgreement']) { if (n?.[k] !== undefined) c[k] = n[k]; else delete c[k]; } }
   const cl = byId(cur.invoiceLinks); if (switched) for (const l of db.invoiceLinks) if (!cl.has(l.id) && !l.archived) Object.assign(l, { archived: true, archivedFrom: from });
   for (const id of gone) eraseCustomer(db, id, identityOf(backup, id)); eraseDeleted(db); // også i backuppens log, importadvarsler og noter
   reviveLoose(db.settings, cur.settings);
