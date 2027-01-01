@@ -28,10 +28,13 @@ export function reviveLoose(s, cur) {
   const { looseGone } = mergeLoose(s, cur); if (!looseGone) return; s.looseGone = looseGone; const t = Date.now().toString(36);
   if (s.carryObs) s.carryObs = s.carryObs.map((x, i) => (looseGone.includes(mark('carryObs', x)) ? { ...x, id: `o_${t}_${i}` } : x));
 }
+/** Samme løse note mærket forskelligt på to enheder: 'nr' går forud for true, som går forud for ingen markering. Indholdet er ellers x's. */
+const sharp = (x) => (x?.unsure === 'nr' ? 2 : x?.unsure ? 1 : 0);
+export const sharper = (x, y) => (sharp(y) > sharp(x) ? { ...x, unsure: y.unsure } : x);
 /** Listerne fra to udgaver af indstillingerne lagt sammen, minus alt, der er fjernet på en af dem. */
 export function mergeLoose(a = {}, b = {}) {
   const out = {}; const gone = new Set([...(a.looseGone || []), ...(b.looseGone || [])]); if (gone.size) out.looseGone = [...gone].sort();
-  for (const k of LOOSE) { if (!a[k] && !b[k]) continue; const seen = new Set(); out[k] = [...(a[k] || []), ...(b[k] || [])].filter((x) => { const c = x?.id || flat(x); return !gone.has(mark(k, x)) && !seen.has(c) && seen.add(c); }); }
+  for (const k of LOOSE) { if (!a[k] && !b[k]) continue; const all = new Map(); for (const x of [...(a[k] || []), ...(b[k] || [])]) { const c = x?.id || flat(x); if (!gone.has(mark(k, x))) all.set(c, all.has(c) ? sharper(all.get(c), x) : x); } out[k] = [...all.values()]; }
   return out;
 }
 const nos = (c) => [c.customerNo, c.skvizbizId].filter(Boolean).map(String);
@@ -133,7 +136,8 @@ export function eraseCustomer(db, id, ident = identityOf(db, id)) {
   const loose = looseNotes(db, id, ident); const carried = (x) => loose.mine(x.no, x.name);
   const adr = new Set((db.addresses || []).filter(mine).map((a) => a.id));
   each('customerNotes', (x) => mine(x) || (x.addressId && adr.has(x.addressId)) || (!x.customerId && x.carryName && carried({ no: x.carryNo, name: x.carryName })), drop);
-  each('customerNotes', (x) => !x.customerId && x.carryName && !x.unsure && loose.unsure(x.carryNo, x.carryName), (x) => ({ ...x, unsure: loose.mark(x.carryNo, x.carryName) }));
+  const doubt = (x, no, m) => x.unsure !== 'nr' && loose.unsure(no, m) && loose.mark(no, m) !== x.unsure; // true kan skærpes til 'nr', aldrig omvendt
+  each('customerNotes', (x) => !x.customerId && x.carryName && doubt(x, x.carryNo, x.carryName), (x) => ({ ...x, unsure: loose.mark(x.carryNo, x.carryName) }));
   const sms = looseSms(db, id, ident.phone), texts = new Set(sms.all);
   each('smsMessages', (m) => mine(m) || texts.has(m), (m) => (sms.shared && !mine(m) ? { ...m, unsure: true } : null));
   each('invoiceLinks', (l) => !!l.error, (l) => ({ ...l, error: redact(l.error) }));
@@ -141,7 +145,7 @@ export function eraseCustomer(db, id, ident = identityOf(db, id)) {
   each('imports', () => true, (b) => { const o = b.old?.[id]; if (!o && !(b.issues && ident.texts.length)) return b; return { ...b, ...(b.issues ? { issues: redact(b.issues) } : {}), ...(o ? { old: { ...b.old, [id]: [null, ERASED_NAME] } } : {}) }; });
   const s = db.settings || {};
   if (s.carryObs?.some(carried)) { setLoose(s, 'carryObs', s.carryObs.filter((x) => !carried(x))); n++; }
-  const tell = (x) => !x.unsure && loose.unsure(x.no, x.name); // id ud fra den gamle linje, så to enheder mærker den ens
+  const tell = (x) => doubt(x, x.no, x.name); // id ud fra den gamle linje, så to enheder mærker den ens
   if (s.carryObs?.some(tell)) { setLoose(s, 'carryObs', s.carryObs.map((x) => (tell(x) ? { ...x, id: 'u-' + mark('carryObs', x), unsure: loose.mark(x.no, x.name) } : x))); n++; }
   const keys = [...ident.nos, ident.name].filter(Boolean); const key = (k) => keys.some((x) => norm(k).startsWith(`f:${norm(x)}|`) || norm(k).startsWith(`s:${norm(x)}|`));
   for (const k of ['flagOk', 'dblOk']) if (s[k]?.some(key)) { setLoose(s, k, s[k].filter((x) => !key(x))); n++; }

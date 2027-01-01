@@ -240,3 +240,24 @@ test('Noten har et nummer, som ingen kunde har: navnet alene er ikke nok – den
   db.customers.push({ id: 'k101', customerNo: '101', name: 'Nyt Efternavn', phone: '' }); db.addresses.push({ id: 'a101', customerId: 'k101', street: 'Gammel Gade 1, 9870 Sindal' }); assert.equal(S.relinkCarriedNotes(db), 4); assert.equal(db.customerNotes[0].customerId, 'k101'); // nummeret gælder, også hvis navnet er ændret
   db.customerNotes.push({ id: 'u', customerId: null, carryNo: null, carryName: o.name, text: 'uden nr' }); assert.equal(S.relinkCarriedNotes(db), 1); assert.equal(db.customerNotes.at(-1).customerId, o.id, 'uden nummer bruges navnet stadig');
 });
+
+/* ---- 8283372637: begge notetyper, før og efter genkobling og udtræk, også på en frisk enhed ---- */
+const fresh2 = async (db) => { const b = new SY.MemoryBackend().as('admin'); const e = () => new SY.SyncEngine({ backend: b, state: { orgId: 'o' }, role: 'admin' }); await e().sync(db); const f = freshDb(); await e().sync(f); return [db, f]; };
+const got = (d, k) => { const e = E.exportCustomer(d, k); return [e.carried.length, e.notes.length, e.uncertainLooseNotes || 0]; };
+test('Rydning og ny import uden den ene navnebror: den andens note og OBS kobles ikke på den, der er med', async () => {
+  const { db, c, o } = twins(); db.settings.carryObs = []; Object.assign(c, { customerNo: '101', rememberNext: 'A husk' }); Object.assign(o, { customerNo: '202', rememberNext: '' }); for (const a of db.addresses) a.obs = ''; db.addresses.find((x) => x.customerId === c.id).obs = 'A obs';
+  for (const x of db.customers) if (x !== c) x.rememberNext = ''; db.customerNotes = [{ id: 'l', customerId: c.id, text: 'A note' }]; const street = db.addresses.find((x) => x.customerId === c.id).street; S.clearCustomerData(db, admin);
+  db.customers.push({ id: 'B', customerNo: '202', skvizbizId: '202', name: o.name, phone: '' }); db.addresses.push({ id: 'aB', customerId: 'B', street, obs: '' });
+  for (const d of await fresh2(db)) { assert.deepEqual(got(d, 'B'), [0, 0, 3]); assert.equal(S.relinkCarriedNotes(d), 0); assert.deepEqual(got(d, 'B'), [0, 0, 3]); assert.equal(d.addresses.find((x) => x.id === 'aB').obs, ''); }
+});
+test('En note, der allerede er markeret usikker, får også markeret nummeret som tvetydigt, når to kunder med nummeret bliver til én', async () => {
+  const { db, id, v, c, o } = twins(); bill(db, v); const street = db.addresses.find((x) => x.customerId === o.id).street; const name = c.name; Object.assign(c, { customerNo: '303', skvizbizId: null }); o.name = 'Uden For';
+  db.settings.carryObs = [{ no: '101', name, street, obs: 'O' }]; db.customerNotes = [{ id: 'l', customerId: null, carryNo: '101', carryName: name, text: 'N' }]; S.deleteCustomer(db, admin, id); assert.deepEqual([db.settings.carryObs[0].unsure, db.customerNotes[0].unsure], [true, true]);
+  db.customers.push({ id: 'P', customerNo: '101', name, phone: '' }, { id: 'Q', customerNo: '404', skvizbizId: '101', name, phone: '' }); db.addresses.push({ id: 'aQ', customerId: 'Q', street, obs: '' });
+  for (const d of await fresh2(db)) { assert.equal(S.relinkCarriedNotes(d), 0); S.deleteCustomer(d, admin, 'P'); for (const e of await fresh2(d)) { assert.deepEqual(got(e, 'Q'), [0, 0, 2]); assert.equal(S.relinkCarriedNotes(e), 0); assert.deepEqual(got(e, 'Q'), [0, 0, 2]); assert.deepEqual([e.settings.carryObs[0].unsure, e.customerNotes[0].unsure], ['nr', 'nr']); } const s = JSON.stringify(d); assert.equal(E.eraseDeleted(d), false); assert.equal(JSON.stringify(d), s); }
+});
+test('To enheder mærker samme note forskelligt: den skarpeste markering vinder uanset rækkefølge', () => {
+  const o = (unsure) => ({ carryObs: [{ id: 'u-1', no: '101', name: 'Test', obs: 'O', ...(unsure ? { unsure } : {}) }] }); const note = (unsure) => ({ id: 'l', customerId: null, carryNo: '101', carryName: 'Test', text: 'N', ...(unsure ? { unsure } : {}) });
+  for (const [x, y, best] of [[true, 'nr', 'nr'], ['nr', true, 'nr'], [undefined, true, true], [undefined, 'nr', 'nr'], [true, undefined, true]]) {
+    assert.deepEqual(E.mergeLoose(o(x), o(y)).carryObs.map((z) => z.unsure), [best]); const m = SY.resolveConflict({ kind: 'note', id: 'l', data: note(x) }, { data: note(y) }); assert.equal((m.take === 'server' ? note(y) : m.data).unsure, best, `${x} ${y}`); }
+});
