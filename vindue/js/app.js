@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-01 #158';
+export const VERSION = '2027-01-01 #159';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -899,15 +899,13 @@ function daySheetHtml(day, rids) {
 }
 /** A4-faktura til kunder med fakturatype "Papir". Fakturanummer tildeles af e-conomic. */
 function invoiceHtml(v) {
-  const c = cust(v.customerId); const payer = (c.billTo && cust(c.billTo)) || c; const a = addr(v.addressId) || {}; const pa = db.addresses.find((x) => x.customerId === payer.id) || a;
-  const f = db.settings.firm || {}; const lines = [{ t: `${v.service} – ${a.street}`, p: v.price }, ...(v.extras || []).map((x) => ({ t: 'Ekstra: ' + x.text, p: Number(x.price) || 0 }))];
-  const net = lines.reduce((s2, l) => s2 + l.p, 0); const days = payer.paymentDays ?? 8; const due = D.addDays(v.plannedDate, days);
+  const { payer, to, delivery, lines, net, vat, gross, days } = S.paperInvoice(db, v); const f = db.settings.firm || {}; const due = D.addDays(v.plannedDate, days);
   return `<div class="sheet-page invoice"><div class="inv-head"><div><h2>${esc(f.name || 'Sindal Vinduespolering')}</h2><div class="small">${esc(f.address || '')}<br>${f.cvr ? 'CVR ' + esc(f.cvr) : ''}${f.phone ? ' · Tlf. ' + esc(f.phone) : ''}${f.email ? '<br>' + esc(f.email) : ''}</div></div>
       <div class="inv-meta"><h2>Faktura</h2><div class="small">Fakturanr.: <i>tildeles i e-conomic</i><br>Dato: ${fmt(v.plannedDate)} ${v.plannedDate.slice(0, 4)}<br>Kundenr.: ${esc(payer.customerNo || '')}<br>Forfald: ${fmt(due)} ${due.slice(0, 4)} (d.d. + ${days} dage)</div></div></div>
-    <div class="inv-to"><b>${esc(payer.name)}</b><br>${esc(pa.street || '')}${payer !== c ? `<br><span class="small">Leveringssted: ${esc(c.name)}, ${esc(a.street)}</span>` : ''}</div>
-    <table><tr><th>Beskrivelse</th><th style="text-align:right">Beløb</th></tr>${lines.map((l) => `<tr><td>${esc(l.t)}</td><td style="text-align:right">${kr(l.p)}</td></tr>`).join('')}
-      <tr><td style="text-align:right">I alt ekskl. moms</td><td style="text-align:right">${kr(net)}</td></tr><tr><td style="text-align:right">Moms 25 %</td><td style="text-align:right">${kr(Math.round(net * 25) / 100)}</td></tr>
-      <tr><td style="text-align:right"><b>At betale</b></td><td style="text-align:right"><b>${kr(Math.round(net * 125) / 100)}</b></td></tr></table>
+    <div class="inv-to"><b>${esc(to.name)}</b><br>${esc(to.address || '')}<br>${esc([to.zip, to.city].filter(Boolean).join(' '))}${delivery ? `<br><span class="small">Leveringssted: ${esc(delivery)}</span>` : ''}</div>
+    <table><tr><th>Beskrivelse</th><th style="text-align:right">Beløb</th></tr>${lines.map((l) => `<tr><td>${esc(l.description)}</td><td style="text-align:right">${kr(l.unitNetPrice)}</td></tr>`).join('')}
+      <tr><td style="text-align:right">I alt ekskl. moms</td><td style="text-align:right">${kr(net)}</td></tr><tr><td style="text-align:right">Moms 25 %</td><td style="text-align:right">${kr(vat)}</td></tr>
+      <tr><td style="text-align:right"><b>At betale</b></td><td style="text-align:right"><b>${kr(gross)}</b></td></tr></table>
     <p class="small">Betaling: ${f.bank ? 'Bank reg./konto ' + esc(f.bank) : ''}${f.mobilepay ? ' · MobilePay ' + esc(f.mobilepay) : ''}${!f.bank && !f.mobilepay ? '<i>Udfyld bank/MobilePay under Admin → Firma</i>' : ''}. Angiv kundenr. ved betaling.</p></div>`;
 }
 function printView() {

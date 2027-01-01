@@ -371,15 +371,27 @@ export async function pushCustomer(db, user, customerId, economic) {
   const { name, ...address } = billingAddress(db, c); await economic.updateCustomer(c, { address }); delete c.economicDirty; audit(db, user.id, 'economic.customerUpdated', c.id, {});
 }
 
+/** Et besøgs linjer på betalerens faktura – de samme i e-conomic og på A4-fakturaen. Et besøg, der ikke er udført endnu, står med sin planlagte dato. */
+function invoiceLines(db, v, payer) {
+  const street = db.addresses.find((x) => x.id === v.addressId)?.street ?? ''; const who = v.customerId !== payer.id ? db.customers.find((x) => x.id === v.customerId)?.name + ', ' : '';
+  return [{ description: `${invoiceTextFor(db, v)} – ${who}${street} (${(v.completion?.at || v.plannedDate).slice(0, 10)})`, quantity: 1, unitNetPrice: v.price },
+    ...(v.extras || []).filter((x) => x.text).map((x) => ({ description: `Ekstra: ${x.text} – ${street}`, quantity: 1, unitNetPrice: Number(x.price) || 0 }))];
+}
+/** Indholdet af en A4-faktura for et besøg: samme modtager, linjer og beløb som i e-conomic. `delivery` = vaskeadressen, når fakturaen sendes et andet sted hen. */
+export function paperInvoice(db, v) {
+  const c = db.customers.find((x) => x.id === v.customerId); const payer = (c.billTo && db.customers.find((x) => x.id === c.billTo)) || c;
+  const { name, ...addr } = billingAddress(db, payer); const a = db.addresses.find((x) => x.id === v.addressId); const to = { name: name || payer.name, ...addr };
+  const lines = invoiceLines(db, v, payer); const net = D.round2(lines.reduce((s, l) => s + l.unitNetPrice, 0)); const gross = D.round2(net * 1.25);
+  const other = payer !== c || JSON.stringify(addr) !== JSON.stringify(splitAddr(a));
+  return { payer, to, delivery: other && a?.street ? `${c.name}, ${a.street}` : null, lines, net, vat: D.round2(gross - net), gross, days: payer.paymentDays ?? 8 };
+}
+
 async function pushDraft(db, user, link, economic) {
   const c = db.customers.find((x) => x.id === link.customerId);
   link.attempts++;
   try {
     const { name: billName, ...addr } = billingAddress(db, c);
-    const lines = link.visitIds.map((id) => { const v = db.visits.find((x) => x.id === id); const a = db.addresses.find((x) => x.id === v.addressId);
-      const dc = v.customerId !== c.id ? db.customers.find((x) => x.id === v.customerId)?.name + ', ' : '';
-      return [{ description: `${invoiceTextFor(db, v)} – ${dc}${a?.street ?? ''} (${v.completion.at.slice(0, 10)})`, quantity: 1, unitNetPrice: v.price },
-        ...(v.extras || []).filter((x) => x.text).map((x) => ({ description: `Ekstra: ${x.text} – ${a?.street ?? ''}`, quantity: 1, unitNetPrice: Number(x.price) || 0 }))]; }).flat();
+    const lines = link.visitIds.flatMap((id) => invoiceLines(db, db.visits.find((x) => x.id === id), c));
     const total = D.round2(lines.reduce((s, l) => s + l.unitNetPrice * (l.quantity || 1), 0));
     link.billed = Object.fromEntries(link.visitIds.map((id) => [id, D.billedAs(db.visits.find((x) => x.id === id))]));
     // #111 HUL 3: findes fakturaen allerede (bogført eller som kladde, fx efter et tabt svar), bruges den – ingen ny kladde
