@@ -14,11 +14,13 @@ const same = (a, b) => a === b || flat(a) === flat(b);
 
 /**
  * Løse noter (carryObs) og flueben ligger i indstillingerne, som er én fælles post. Hver fjernet linje huskes derfor enkeltvis i settings.looseGone – kun som
- * en kort kontrolsum, aldrig teksten. Ved synk lægges listerne sammen minus det fjernede, så hverken ure eller rækkefølge kan hente en slettet kundes linjer
+ * et id eller en kontrolsum, aldrig teksten. Ved synk lægges listerne sammen minus det fjernede, så hverken ure eller rækkefølge kan hente en slettet kundes linjer
  * tilbage, og en note eller et flueben, der er tilføjet på en anden enhed, heller ikke går tabt.
  */
 const LOOSE = ['carryObs', 'flagOk', 'dblOk'];
-const mark = (k, x) => { let h = 0x811c9dc5; for (const ch of k + flat(x)) h = Math.imul(h ^ ch.codePointAt(0), 0x01000193); return (h >>> 0).toString(36); };
+const fnv = (s, h) => { for (const ch of s) h = Math.imul(h ^ ch.codePointAt(0), 0x01000193); return (h >>> 0).toString(36); };
+/** Linjens mærke: dens eget id, hvis den har et; ellers (flueben og ældre noter) to uafhængige kontrolsummer af indholdet, ens på alle enheder. */
+const mark = (k, x) => x?.id || `${fnv(k + flat(x), 0x811c9dc5)}-${fnv(flat(x) + k, 0x2f0b4c47)}`;
 /** Sæt en liste til `next`, og husk det, der blev fjernet. */
 export function setLoose(s, k, next) { const now = new Set(next.map((x) => mark(k, x))); const gone = (s[k] || []).map((x) => mark(k, x)).filter((h) => !now.has(h)); s[k] = next; if (gone.length) s.looseGone = [...new Set([...(s.looseGone || []), ...gone])].sort(); }
 /** Gendannelse: noter, der venter igen, men er koblet på siden backuppen, får et nyt id, så de ikke forveksles med de fjernede og forsvinder ved næste synk. */
@@ -29,7 +31,7 @@ export function reviveLoose(s, cur) {
 /** Listerne fra to udgaver af indstillingerne lagt sammen, minus alt, der er fjernet på en af dem. */
 export function mergeLoose(a = {}, b = {}) {
   const out = {}; const gone = new Set([...(a.looseGone || []), ...(b.looseGone || [])]); if (gone.size) out.looseGone = [...gone].sort();
-  for (const k of LOOSE) { if (!a[k] && !b[k]) continue; const seen = new Set(gone); out[k] = [...(a[k] || []), ...(b[k] || [])].filter((x) => { const h = mark(k, x); return !seen.has(h) && seen.add(h); }); }
+  for (const k of LOOSE) { if (!a[k] && !b[k]) continue; const seen = new Set(); out[k] = [...(a[k] || []), ...(b[k] || [])].filter((x) => { const c = x?.id || flat(x); return !gone.has(mark(k, x)) && !seen.has(c) && seen.add(c); }); }
   return out;
 }
 const nos = (c) => [c.customerNo, c.skvizbizId].filter(Boolean).map(String);
@@ -69,15 +71,22 @@ function redactor(texts) {
 /**
  * Løse noter/OBS fra før en ny import har kun et kundenummer og/eller et navn. Nummeret afgør, når der er et; navnet bruges kun uden nummer, og kun når
  * ingen anden kunde hedder det samme. `unsure`: samme navn, men kan ikke henføres sikkert – hverken slettet eller udleveret, kun nævnt.
+ * Slettes den ene af to navnebrødre, mærkes det tvetydige (x.unsure), for bagefter ser det ellers ud til entydigt at tilhøre den anden.
  */
 function looseNotes(db, id, { nos, name }) {
   const others = (db.customers || []).filter((c) => c.id !== id && !c.deleted); const taken = new Set(others.flatMap((c) => [c.customerNo, c.skvizbizId]).filter(Boolean).map(String));
   const unique = !others.some((c) => norm(c.name) === name); const named = (m) => !!name && norm(m) === name; const has = (no) => no != null && no !== '';
   const mine = (no, m) => (has(no) ? nos.includes(String(no)) && (!taken.has(String(no)) || named(m)) : named(m) && unique);
-  return { mine, unsure: (no, m) => named(m) && !mine(no, m) && !(has(no) && taken.has(String(no))) };
+  return { mine, named, unsure: (no, m) => named(m) && !mine(no, m) && !(has(no) && taken.has(String(no))) };
 }
-const looseOf = (db) => [...(db.customerNotes || []).filter((x) => !x.customerId && x.carryName).map((x) => [x.carryNo, x.carryName]), ...(db.settings?.carryObs || []).map((x) => [x.no, x.name])];
-const unsureLoose = (db, id) => { const { unsure } = looseNotes(db, id, identityOf(db, id)); return looseOf(db).filter(([no, m]) => unsure(no, m)).length; };
+const looseOf = (db) => [...(db.customerNotes || []).filter((x) => !x.customerId && x.carryName).map((x) => [x.carryNo, x.carryName, x.unsure]), ...(db.settings?.carryObs || []).map((x) => [x.no, x.name, x.unsure])];
+/** Antal tvetydige noter. Ved udtræk (marked) også dem, der blev mærket, da en navnebror blev slettet. */
+const unsureLoose = (db, id, marked = false) => { const { unsure, named } = looseNotes(db, id, identityOf(db, id)); return looseOf(db).filter(([no, m, x]) => unsure(no, m) || (marked && x && named(m))).length; };
+/** SMS'er uden kunde fra kundens nummer: sikre, hvis ingen anden kunde har (eller har haft) nummeret; ellers tvetydige. */
+function looseSms(db, id, phone) {
+  const all = phone?.length === 8 ? (db.smsMessages || []).filter((m) => !m.customerId && digits(m.phone) === phone) : []; const shared = db.customers.some((c) => c.id !== id && !c.deleted && digits(c.phone) === phone);
+  return { all, shared, sure: new Set(shared ? [] : all.filter((m) => !m.unsure)) };
+}
 
 /** Hører en post (type + id + evt. indhold) til kunden? */
 function owner(db, id) {
@@ -120,19 +129,30 @@ export function eraseCustomer(db, id, ident = identityOf(db, id)) {
   const loose = looseNotes(db, id, ident); const carried = (x) => loose.mine(x.no, x.name);
   const adr = new Set((db.addresses || []).filter(mine).map((a) => a.id));
   each('customerNotes', (x) => mine(x) || (x.addressId && adr.has(x.addressId)) || (!x.customerId && x.carryName && carried({ no: x.carryNo, name: x.carryName })), drop);
-  const shared = ident.phone && db.customers.some((c) => c.id !== id && !c.deleted && digits(c.phone) === ident.phone);
-  each('smsMessages', (m) => mine(m) || (!m.customerId && !!ident.phone && !shared && digits(m.phone) === ident.phone), drop);
+  each('customerNotes', (x) => !x.customerId && x.carryName && !x.unsure && loose.unsure(x.carryNo, x.carryName), (x) => ({ ...x, unsure: true }));
+  const sms = looseSms(db, id, ident.phone), texts = new Set(sms.all);
+  each('smsMessages', (m) => mine(m) || texts.has(m), (m) => (sms.shared && !mine(m) ? { ...m, unsure: true } : null));
   each('invoiceLinks', (l) => !!l.error, (l) => ({ ...l, error: redact(l.error) }));
   each('audit', () => true, (a) => bareAudit(a, owns, redact));
   each('imports', () => true, (b) => { const o = b.old?.[id]; if (!o && !(b.issues && ident.texts.length)) return b; return { ...b, ...(b.issues ? { issues: redact(b.issues) } : {}), ...(o ? { old: { ...b.old, [id]: [null, ERASED_NAME] } } : {}) }; });
   const s = db.settings || {};
   if (s.carryObs?.some(carried)) { setLoose(s, 'carryObs', s.carryObs.filter((x) => !carried(x))); n++; }
+  const tell = (x) => !x.unsure && loose.unsure(x.no, x.name); // id ud fra den gamle linje, så to enheder mærker den ens
+  if (s.carryObs?.some(tell)) { setLoose(s, 'carryObs', s.carryObs.map((x) => (tell(x) ? { ...x, id: 'u-' + mark('carryObs', x), unsure: true } : x))); n++; }
   const keys = [...ident.nos, ident.name].filter(Boolean); const key = (k) => keys.some((x) => norm(k).startsWith(`f:${norm(x)}|`) || norm(k).startsWith(`s:${norm(x)}|`));
   for (const k of ['flagOk', 'dblOk']) if (s[k]?.some(key)) { setLoose(s, k, s[k].filter((x) => !key(x))); n++; }
   return n > 0;
 }
 /** Kør sletningen igen for alle slettede kunder (efter synk, gendannelse og fortrydelse). Returnerer true, hvis noget blev ændret. */
 export function eraseDeleted(db) { let any = false; for (const c of [...(db.customers || [])]) if (c.deleted && eraseCustomer(db, c.id)) any = true; return any; }
+/**
+ * Husk, hvem kunderne er, før synk. Returnerer en funktion, der bagefter rydder alt om dem, der viste sig at være slettet på en anden enhed – også det,
+ * som kun fandtes her (fx et nyt flueben), og som ikke kan genkendes, når navn og nummer er væk.
+ */
+export function watchDeleted(db) {
+  const was = { customers: (db.customers || []).filter((c) => !c.deleted), addresses: [...(db.addresses || [])] }; const old = new Map(was.customers.map((c) => [c.id, c]));
+  return () => { let any = false; for (const c of [...(db.customers || [])]) if (c.deleted && old.has(c.id) && old.get(c.id) !== c && eraseCustomer(db, c.id, identityOf(was, c.id))) any = true; return any; };
+}
 /** Enhedens egen konfliktliste (ligger uden for de fælles data). */
 export function eraseConflicts(list, db) { for (const c of db.customers || []) if (c.deleted) { const owns = owner(db, c.id); list.forEach((x, i) => { const y = bareConflict(x, x.kind, x.id, owns); if (y !== x) list[i] = y; }); } return list; }
 
@@ -151,6 +171,7 @@ export function deleteCheck(db, id) {
   const due = links.filter((l) => l.status === 'bogført' && l.payment !== 'betalt').length; if (due) warn.push(`${n(due, 'faktura står', 'fakturaer står')} som ubetalt. Du kan ikke sende påmindelser fra appen bagefter.`);
   const freed = queue.filter((v) => rel.has(v.id)).length; if (freed) warn.push(`${n(freed, 'besøg', 'besøg')} fra en krediteret faktura eller slettet kladde bliver ikke faktureret igen.`);
   const loose = unsureLoose(db, id); if (loose) warn.push(`${n(loose, 'løs note', 'løse noter')} fra en tidligere import står under samme navn, men kan tilhøre en anden kunde og slettes ikke. Se dem under Import.`);
+  const sms = looseSms(db, id, identityOf(db, id).phone); if (sms.shared && sms.all.length) warn.push(`${n(sms.all.length, 'SMS', 'SMS\'er')} fra samme telefonnummer som en anden kunde slettes ikke, fordi afsenderen er usikker. Se dem under Beskeder.`);
   return { block, warn };
 }
 
@@ -163,14 +184,14 @@ function issuesOf(db, id, ident) {
 }
 /** Alt, appen har om kunden (indsigt/dataudtræk). Andre kunders navne og oplysninger er ikke med. */
 export function exportCustomer(db, id) {
-  const c = db.customers.find((x) => x.id === id); const owns = owner(db, id); const mine = (x) => x.customerId === id; const own = new Set(db.visits.filter(mine).map((v) => v.id)); const ident = identityOf(db, id); const loose = looseNotes(db, id, ident); const unsure = unsureLoose(db, id);
-  const adr = new Set(db.addresses.filter(mine).map((a) => a.id)); const ph = digits(c?.phone);
+  const c = db.customers.find((x) => x.id === id); const owns = owner(db, id); const mine = (x) => x.customerId === id; const own = new Set(db.visits.filter(mine).map((v) => v.id)); const ident = identityOf(db, id); const loose = looseNotes(db, id, ident); const unsure = unsureLoose(db, id, true);
+  const adr = new Set(db.addresses.filter(mine).map((a) => a.id)); const sms = looseSms(db, id, ident.phone), smsUnsure = sms.all.length - sms.sure.size;
   return {
     customer: c, addresses: db.addresses.filter(mine), agreements: db.agreements.filter(mine), visits: db.visits.filter(mine),
     drafts: Object.fromEntries(Object.entries(db.vdraft || {}).filter(([k]) => owns(k))),
-    notes: (db.customerNotes || []).filter((x) => mine(x) || (x.addressId && adr.has(x.addressId)) || (!x.customerId && x.carryName && loose.mine(x.carryNo, x.carryName))),
-    carried: (db.settings?.carryObs || []).filter((x) => loose.mine(x.no, x.name)), ...(unsure ? { uncertainLooseNotes: unsure } : {}), importIssues: issuesOf(db, id, ident),
-    sms: db.smsMessages.filter((m) => mine(m) || (!m.customerId && ph.length === 8 && digits(m.phone) === ph && !db.customers.some((x) => x.id !== id && !x.deleted && digits(x.phone) === ph))),
+    notes: (db.customerNotes || []).filter((x) => mine(x) || (x.addressId && adr.has(x.addressId)) || (!x.customerId && x.carryName && !x.unsure && loose.mine(x.carryNo, x.carryName))),
+    carried: (db.settings?.carryObs || []).filter((x) => !x.unsure && loose.mine(x.no, x.name)), ...(unsure ? { uncertainLooseNotes: unsure } : {}), importIssues: issuesOf(db, id, ident),
+    sms: db.smsMessages.filter((m) => mine(m) || sms.sure.has(m)), ...(smsUnsure ? { uncertainSms: smsUnsure } : {}),
     // på en samlefaktura er kun kundens egne besøg med
     invoiceLinks: db.invoiceLinks.filter((l) => mine(l) || l.visitIds.some((x) => own.has(x))).map((l) => (mine(l) && !l.visitIds.some((x) => !own.has(x)) ? l : { ...pick(l, ['id', 'status', 'createdAt', 'invoiceNumber', 'payment']), visitIds: l.visitIds.filter((x) => own.has(x)) })),
     log: (db.audit || []).filter((a) => { if (a.action !== 'sync.conflict') return owns(a.ref); const [, ...r] = String(a.ref).split('/'); return owns(r.join('/'), a.detail?.local || a.detail?.server); }),

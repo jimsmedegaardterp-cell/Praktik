@@ -4,7 +4,7 @@
 // serveren imens, flettes den efter faste regler (fx: en faktisk udførelse overskrives aldrig af planlægning eller udsættelse),
 // og konflikten logges med begge versioner (state.conflicts på enheden; appen skriver dem også i auditloggen på serveren).
 import { undoes } from './domain.js';
-import { eraseDeleted, eraseConflicts, isErasedText, mergeLoose, ERASED_NAME } from './erase.js';
+import { eraseDeleted, eraseConflicts, watchDeleted, isErasedText, mergeLoose, ERASED_NAME } from './erase.js';
 
 // Samlinger der er lister med id
 const LISTS = { customers: 'customer', addresses: 'address', agreements: 'agreement', routes: 'route', employees: 'employee', visits: 'visit',
@@ -367,9 +367,10 @@ export class SyncEngine {
   }
   /** Skub lokale ændringer op og hent andres ned. Returnerer { pushed, pulled }. */
   async sync(db) {
-    const r = await this.syncOnce(db);
+    const clean = this.role === 'admin' ? watchDeleted(db) : () => false; let r, gone;
+    try { r = await this.syncOnce(db); } finally { gone = clean(); } // også når nettet ryger midtvejs: bagefter kendes kunden ikke længere
     // GDPR: kom der noget om en slettet kunde (fra en enhed, der var offline, eller i konfliktloggen), fjernes det igen – også på serveren
-    if (this.role === 'admin' && eraseDeleted(db)) r.pushed += await this.push(db);
+    if (this.role === 'admin' && (eraseDeleted(db) || gone)) r.pushed += await this.push(db);
     eraseConflicts(this.s.conflicts, db); return r;
   }
   async syncOnce(db) {
