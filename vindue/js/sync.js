@@ -4,7 +4,7 @@
 // serveren imens, flettes den efter faste regler (fx: en faktisk udførelse overskrives aldrig af planlægning eller udsættelse),
 // og konflikten logges med begge versioner (state.conflicts på enheden; appen skriver dem også i auditloggen på serveren).
 import { undoes } from './domain.js';
-import { eraseDeleted, eraseConflicts, watchDeleted, isErasedText, mergeLoose, ERASED_NAME } from './erase.js';
+import { eraseDeleted, eraseConflicts, watchDeleted, isErasedText, mergeLoose, sharper, ERASED_NAME } from './erase.js';
 
 // Samlinger der er lister med id
 const LISTS = { customers: 'customer', addresses: 'address', agreements: 'agreement', routes: 'route', employees: 'employee', visits: 'visit',
@@ -158,6 +158,7 @@ export function resolveConflict(local, server) {
     const loose = mergeLoose(L.settings, Sv.settings); // løse noter og flueben kan nævne en slettet kunde: det, der er fjernet på en enhed, kommer ikke igen fra en anden
     if (Object.keys(loose).some((k) => canon(loose[k]) !== canon(settings[k] ?? null))) { Object.assign(settings, loose); kept.push('tilføjede og fjernede løse noter og flueben fra begge'); }
     if (kept.length) return { take: 'merge', data: { ...L, settings }, deleted: false, note: `ændret begge steder – enhedens ændring vinder, men ${kept.join(' og ')} er beholdt` }; }
+  if (local.kind === 'note' && Sv && !L.customerId && !Sv.customerId) { const d = sharper(L, Sv); if (d !== L) return { take: 'merge', data: d, deleted: false, note: 'ændret begge steder – enhedens ændring vinder, men markeringen som usikker er beholdt' }; }
   // det, der er fjernet om en slettet kunde i en import, kommer ikke igen fra den anden side
   if (local.kind === 'import' && Sv) { const d = { ...L };
     if (L.issues?.length && L.issues.length === Sv.issues?.length) d.issues = L.issues.map((x, k) => (isErasedText(Sv.issues[k].msg) && !isErasedText(x.msg) ? { ...x, line: Sv.issues[k].line, msg: Sv.issues[k].msg } : x));
