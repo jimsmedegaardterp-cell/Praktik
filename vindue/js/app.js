@@ -2776,6 +2776,7 @@ async function doSync(force) {
   try { stampAudit(); const r = await syncer.sync(db); syncInfo.status = 'ok'; syncInfo.at = Date.now(); syncInfo.error = null;
     // konflikter (løst automatisk) → auditloggen (synkes med op) + besked; kommer med i næste synk
     const nc = syncer.newConflicts.splice(0); if (nc.length) { toast(`${nc.length} synk-konflikt(er) løst automatisk – se Admin → Brugere og adgang`); scheduleSync(); } // allerede i auditloggen (onConflict)
+    if (r.pulled && isAdmin() && S.settleExtras(db)) { missedAll = null; scheduleSync(); } // samme ekstraopgave registreret på to enheder: kun ét besøg beholder den
     await persist(); await KV.set(syncer._key, syncer.s);
     if (r.pulled) { S.planAhead(db, D.addDays(todayIso(), 120)); softRender(); } else renderNet();
     autoEconomic(); notifyFlags(); uploadPushPlan();

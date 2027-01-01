@@ -46,7 +46,7 @@ const digits = (s) => String(s || '').replace(/\D/g, '').replace(/^(00)?45(?=\d{
 const bareCustomer = (c) => ({ id: c.id, name: ERASED_NAME, phone: '', email: '', notes: '', deleted: true, ...pick(c, ['vatLiable', 'group']) });
 const bareAddress = (a) => ({ id: a.id, customerId: a.customerId, street: 'Slettet', access: '', lat: null, lng: null, archived: true });
 const bareAgreement = (a) => ({ ...pick(a, ['id', 'idPrefix', 'customerId', 'addressId', 'routeId', 'price', 'intervalWeeks', 'durationMin', 'anchorDate', 'seasonMonths']), service: WORK, active: false });
-const bareHistory = (hs) => { const seen = new Set(); return (hs || []).filter((h) => h.action !== 'husk').map((h) => { const { note, ...x } = h; return x; }).filter((h) => { const k = JSON.stringify(h); return !seen.has(k) && seen.add(k); }); };
+const bareHistory = (hs) => { const seen = new Set(); return (hs || []).filter((h) => h.action !== 'husk').map((h) => { const { note, x: opgave, ...rest } = h; return rest; }).filter((h) => { const k = JSON.stringify(h); return !seen.has(k) && seen.add(k); }); };
 /** Registreret arbejde: hvem, hvornår, hvor meget og til hvilken pris består (løn, omsætning, faktura); al fri tekst fjernes. */
 function bareVisit(v) {
   const x = pick(v, ['id', 'agreementId', 'customerId', 'addressId', 'routeId', 'seriesIndex', 'plannedDate', 'rhythmDate', 'status', 'price', 'durationMin', 'manual', 'split', 'payroll', 'importBatch', 'completion']);

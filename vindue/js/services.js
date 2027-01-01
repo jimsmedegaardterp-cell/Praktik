@@ -68,7 +68,7 @@ export function registerVisit(db, user, visitId, payload) {
     db.visits[i] = r.visit; audit(db, user.id, 'visit.' + payload.result, visitId, { opId: payload.opId, price: r.visit.price });
     const c = db.customers.find((x) => x.id === v.customerId); // "Husk næste gang" er engangsnote – den er først brugt, når arbejdet er udført (ikke ved aflyst/sprunget over/forgæves)
     if (c?.rememberNext && D.isBillable(r.visit)) { r.visit.history.push({ at: payload.at || now(), action: 'husk', note: c.rememberNext }); c.rememberNext = ''; }
-    for (const x of twice) r.visit.history.push({ at: payload.at || now(), action: 'ekstraopgave allerede registreret på et andet besøg', note: x.text });
+    for (const x of twice) r.visit.history.push(takenEntry(r.visit, x));
     if (NOT_DONE.has(payload.result) && db.vdraft) delete db.vdraft[visitId];
   }
   return r;
@@ -83,6 +83,34 @@ const isOpen = (v) => v.status === 'planlagt' || v.status === 'udsat';
 function extraIds(db, exceptId, which = (v) => D.isBillable(v) || isOpen(v)) {
   const out = new Set(); for (const v of db.visits) if (v.id !== exceptId && which(v)) for (const x of (isOpen(v) ? db.vdraft?.[v.id]?.extras : v.extras) || []) if (x?.rid) out.add(x.rid);
   return out;
+}
+/** Ekstraopgaven er taget af registreringen, fordi et andet besøg har den. Opgaven gemmes i historikken, så den kan lægges tilbage, hvis det andet besøg fortrydes. */
+const TAKEN = 'ekstraopgave allerede registreret på et andet besøg'; const takenEntry = (v, x) => ({ at: v.completion.at, action: TAKEN, note: x.text, x });
+/**
+ * Samme ekstraopgave bekræftet på flere besøg, fx på to enheder uden net: præcis ét udført besøg beholder den. Alle enheder når til det samme ud fra de
+ * samme data: 1) besøget på den faktura, der har opgaven, 2) et besøg, lønnen er afregnet for, 3) det først registrerede. Fortrydes det, går opgaven til det næste.
+ * Kører på admins enhed (har alle besøg) efter synk og før fakturering og lønafregning. To fakturaer med samme opgave kan kun opstå uden databasens lås og røres ikke.
+ */
+export function settleExtras(db) {
+  const cands = new Map(); const add = (rid, c) => { if (!cands.has(rid)) cands.set(rid, []); cands.get(rid).push(c); };
+  for (const v of db.visits) { if (!D.isBillable(v) || !v.completion) continue; const has = new Set();
+    for (const x of v.extras || []) if (x?.rid) { has.add(x.rid); add(x.rid, { v, x, has: true }); }
+    for (const h of v.history || []) if (h.action === TAKEN && h.x?.rid && h.at === v.completion.at && !has.has(h.x.rid)) { has.add(h.x.rid); add(h.x.rid, { v, x: h.x, has: false }); } }
+  // et link, der endnu ikke har reserveret noget (uden rids og uden kladde), afgør ingenting
+  const linkOf = (id) => db.invoiceLinks.find((l) => l.visitIds.includes(id) && l.status !== 'erstattet' && !D.isReleased(l) && (l.rids || !['fejl', 'afventer', 'kobling'].includes(l.status))); let n = 0;
+  const put = (v, extras, entry) => { const i = db.visits.findIndex((w) => w.id === v.id); const w = db.visits[i]; const seen = w.history.some((h) => h.action === entry.action && h.at === entry.at && h.x?.rid === entry.x?.rid);
+    const { extras: _, ...rest } = w; db.visits[i] = { ...rest, ...(extras.length ? { extras } : {}), history: seen ? w.history : [...w.history, entry] }; n++; };
+  const now_ = (v) => db.visits.find((w) => w.id === v.id).extras || [];
+  for (const [rid, cs] of cands) {
+    for (const c of cs) { const l = linkOf(c.v.id); c.billed = !!l && (l.rids ? l.rids.includes(rid) : c.has); c.closed = !!l && !c.billed; } // closed: faktureret uden opgaven
+    const billed = cs.filter((c) => c.billed); if (billed.length > 1) continue;
+    const win = billed[0] || cs.filter((c) => !c.closed).sort((a, b) => !!b.v.payroll - !!a.v.payroll || a.v.completion.at.localeCompare(b.v.completion.at) || a.v.id.localeCompare(b.v.id))[0]; if (!win) continue;
+    for (const c of cs) if (c !== win && c.has) put(c.v, now_(c.v).filter((x) => x?.rid !== rid), takenEntry(c.v, c.x));
+    if (!win.has) put(win.v, [...now_(win.v), win.x], { at: win.v.completion.at, action: 'ekstraopgave lagt tilbage', note: win.x.text, x: win.x });
+    for (const v of db.visits) { const d = isOpen(v) && db.vdraft?.[v.id]; if (!d?.extras?.some((x) => x?.rid === rid)) continue; // står den også på et åbent besøg, er den allerede lavet
+      const extras = d.extras.filter((x) => x?.rid !== rid); db.vdraft[v.id] = { ...d, extras }; if (!extras.length) delete db.vdraft[v.id].extras; if (!Object.keys(db.vdraft[v.id]).length) delete db.vdraft[v.id]; n++; }
+  }
+  return n;
 }
 /** Ubekræftede påmindelser, nyeste først: [{ rid, visitId, date, status, customerId, addressId, x }] */
 export function missedExtras(db) {
@@ -254,6 +282,7 @@ export async function approveInvoices(db, user, visitIds, economic, opts = {}) {
   return serial(db, () => approveInvoicesNow(db, user, visitIds, economic, opts));
 }
 async function approveInvoicesNow(db, user, visitIds, economic, { perCustomer } = {}) {
+  settleExtras(db);
   const gone = new Set(db.customers.filter((c) => c.deleted).map((c) => c.id)); const picked = billableQueue(db).filter((v) => visitIds.includes(v.id));
   // betaler = den kunde der faktureres (kan være en anden konto end leveringskunden)
   const payerOf = (v) => db.customers.find((c) => c.id === v.customerId)?.billTo || v.customerId;
@@ -460,7 +489,9 @@ async function pushDraft(db, user, link, economic) {
   const c = db.customers.find((x) => x.id === link.customerId);
   link.attempts++;
   try {
-    const { name: billName, ...addr } = billingAddress(db, c);
+    const { name: billName, ...addr } = billingAddress(db, c); settleExtras(db);
+    // ekstraopgaver fra en påmindelse reserveres sammen med besøgene, så to enheder ikke kan fakturere den samme på hvert sit besøg. Sættet ligger fast, så længe referencen er reserveret
+    link.rids ||= [...new Set(link.visitIds.flatMap((id) => (db.visits.find((v) => v.id === id)?.extras || []).map((x) => x?.rid).filter(Boolean)))];
     const lines = link.visitIds.flatMap((id) => invoiceLines(db, db.visits.find((x) => x.id === id), c));
     const total = D.round2(lines.reduce((s, l) => s + l.unitNetPrice * (l.quantity || 1), 0));
     link.billed = Object.fromEntries(link.visitIds.map((id) => [id, D.billedAs(db.visits.find((x) => x.id === id))]));
@@ -470,7 +501,7 @@ async function pushDraft(db, user, link, economic) {
     Object.assign(link, { vatFree: D.isVatFree(c), vatZone: economic.zoneFor?.(c) ?? null }); // efter opslaget: en kladde, der allerede findes, beholder sin egen moms og zone
     await ensureCustomer(db, user, c, economic, addr);
     const dates = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at?.slice(0, 10)).filter(Boolean).sort();
-    const create = () => economic.createDraftInvoice({ idempotencyKey: link.id, visitIds: link.visitIds, customerExternalId: c.economicNumber, lines,
+    const create = () => economic.createDraftInvoice({ idempotencyKey: link.id, visitIds: [...link.visitIds, ...link.rids.map((x) => 'ekstra:' + x)], customerExternalId: c.economicNumber, lines,
       reference: 'SV-' + link.id, recipient: { name: billName || c.name, ...addr }, date: dates[dates.length - 1] || now().slice(0, 10), customer: c });
     let res = await create(); if (!res) throw new Error('Intet svar fra serverfunktionen');
     if (res.state === 'conflict') { // besøgene er reserveret af en anden faktura: er det et fejlet/afløst link herfra, frigives det (serveren kontrollerer) – ellers ventes på synk
@@ -482,6 +513,7 @@ async function pushDraft(db, user, link, economic) {
       for (const l of mine) free = free && !!l && (l.status === 'fejl' || l.status === 'erstattet') && await replaceLink(db, user, l, economic);
       if (free) res = await create();
     }
+    if (res.state === 'conflict') delete link.rids; // intet blev reserveret: opgaven kan være gået til et andet besøg
     if (res.state === 'released') { applyReleased(db, user, link, res.reason); return link; }
     if (res.state) throw new Error(res.state === 'busy' ? BUSY : res.state === 'conflict' ? `Besøgene er allerede reserveret af en anden faktura (${res.refs.join(', ')}) – synkronisér og prøv igen` : 'Referencen bruges af andre besøg – kontakt support');
     if (res.invoiceNumber) { link.total = total; bookedAs(link, res); adopt(db, link, res); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: res.invoiceNumber }); return link; }
@@ -1314,7 +1346,7 @@ export function payrollTotals(lines) {
 }
 export function settlePayroll(db, user, toIso) {
   require_(user, 'economy.view');
-  const lines = payrollPending(db, toIso); if (!lines.length) throw new Error('Intet at afregne');
+  settleExtras(db); const lines = payrollPending(db, toIso); if (!lines.length) throw new Error('Intet at afregne');
   const run = { run: uid('pay'), at: now(), to: toIso, by: user.id };
   // stemplet ligger på besøgene (ingen ny posttype) – tidligere stempler gemmes i payrollHist, så historikken kan genskabes
   for (const id of new Set(lines.map((l) => l.visitId))) { const v = db.visits.find((x) => x.id === id); if (v.payroll) (v.payrollHist ||= []).push(v.payroll); v.payroll = { ...run, amounts: visitCommission(db, v) }; }

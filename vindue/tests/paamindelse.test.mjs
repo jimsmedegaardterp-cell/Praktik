@@ -5,6 +5,8 @@ import * as D from '../js/domain.js';
 import * as S from '../js/services.js';
 import * as SY from '../js/sync.js';
 import { seedDb, freshDb } from '../js/seed.js';
+import { fakeRest, serve, cfg } from './helpers/economic-server.mjs';
+import { EconomicApi } from '../js/adapters.js';
 
 const T = '2027-01-08'; const admin = { id: 'u1', role: 'admin', employeeId: 'e1' }; const clone = (x) => structuredClone(x);
 const X = { text: 'Tagrende', price: 500, min: 20 }; const SP = [{ employeeId: 'e2', pct: 35 }];
@@ -68,4 +70,47 @@ test('Udført på en anden enhed vinder over "Spring over": ingen påmindelse ti
 
 test('Slet kunde fjerner også teksten i påmindelsen', () => {
   const { db, v } = start([{ ...X, text: 'Hemmelig trappe' }]); skip(db, v); S.deleteCustomer(db, admin, v.customerId); assert.doesNotMatch(JSON.stringify(db), /Hemmelig trappe/); assert.deepEqual(S.missedExtras(db), []);
+});
+
+/** To admin-enheder uden net: A bekræfter og udfører på n, B på n2. Ingen af dem kender den andens registrering. */
+async function offline({ first = 'a' } = {}) {
+  const backend = new SY.MemoryBackend().as('admin'); const eng = () => new SY.SyncEngine({ backend, state: { orgId: 'o' }, role: 'admin' }); const A = eng(), B = eng();
+  const s = start(); const a = s.db; skip(a, s.v); await A.sync(a); const b = freshDb(); await B.sync(b); const rid = s.for(s.n)[0].rid; S.takeMissed(a, admin, s.n.id, rid); S.takeMissed(b, admin, s.n2.id, rid);
+  const reg = (db, v, at) => S.registerVisit(db, admin, v.id, { result: 'udfoert', opId: 'op' + v.id, at, extras: db.vdraft[v.id].extras, split: SP });
+  reg(a, s.n, first === 'a' ? '2027-02-01T08:00:00Z' : '2027-02-01T09:00:00Z'); reg(b, s.n2, first === 'a' ? '2027-02-01T09:00:00Z' : '2027-02-01T08:00:00Z');
+  const sync = async (rounds = 3) => { for (let i = 0; i < rounds; i++) for (const [E, d] of [[A, a], [B, b]]) { await E.sync(d); S.settleExtras(d); } }; // som doSync i appen
+  const tot = (d) => [s.n, s.n2].map((x) => D.visitTotal(s.get(x.id, d)) - x.price); return { ...s, a, b, A, B, rid, sync, tot };
+}
+const com = (d, ids) => D.commission(d.visits.filter((v) => ids.includes(v.id)), { rates: {} }).e2.commission;
+
+test('To enheder registrerer samme opgave uden net: efter synk står den på ét besøg – samme sted på begge enheder – i fakturakø og provision', async () => {
+  for (const first of ['a', 'b']) { const o = await offline({ first }); assert.deepEqual([o.tot(o.a), o.tot(o.b)], [[500, 0], [0, 500]], 'før synk ved de intet om hinanden'); await o.sync();
+    for (const d of [o.a, o.b]) { assert.deepEqual(o.tot(d), first === 'a' ? [500, 0] : [0, 500]); const q = D.invoiceQueue(d.visits, d.invoiceLinks).filter((v) => [o.n.id, o.n2.id].includes(v.id)); assert.equal(q.reduce((x, v) => x + D.visitTotal(v), 0), o.n.price + o.n2.price + 500);
+      assert.equal(com(d, [o.n.id, o.n2.id]), Math.round((o.n.price + o.n2.price + 500) * 35) / 100); assert.equal(S.settleExtras(d), 0, 'falder til ro'); }
+    assert.deepEqual(o.get(o.n.id, o.a), o.get(o.n.id, o.b)); assert.deepEqual(o.get(o.n2.id, o.a), o.get(o.n2.id, o.b)); }
+});
+
+test('Fortrydes den registrering, der beholdt opgaven, går den til det andet besøg; findes det ikke, kommer påmindelsen frem igen', async () => {
+  const o = await offline(); await o.sync(); S.undoRegistration(o.a, admin, o.n.id); delete o.a.vdraft[o.n.id]; await o.sync(); for (const d of [o.a, o.b]) assert.deepEqual(o.tot(d), [0, 500]);
+  const k = await offline(); await k.sync(); S.undoRegistration(k.a, admin, k.n.id); S.settleExtras(k.a); assert.equal(k.a.vdraft[k.n.id]?.extras, undefined, 'ikke også på det åbne besøg'); await k.sync();
+  const again = k.get(k.n.id, k.a); S.registerVisit(k.a, admin, again.id, { result: 'udfoert', opId: 'igen', at: '2027-02-02T08:00:00Z', extras: [{ ...X, rid: k.rid }] }); await k.sync(); for (const d of [k.a, k.b]) assert.deepEqual(k.tot(d), [0, 500], 'registreret igen: stadig kun én');
+  S.undoRegistration(k.a, admin, k.n2.id); S.undoRegistration(k.a, admin, k.n.id); k.a.vdraft = {}; await k.sync(); assert.equal(S.missedExtras(k.a).length, 1, 'ingen har den: påmindelsen er synlig igen');
+});
+
+test('To enheder fakturerer, før de har synket: databasens lås giver præcis én faktura med opgaven, og den anden faktureres uden efter synk', async () => {
+  for (const order of ['samtidig', 'b først']) { const o = await offline(); const rest = fakeRest(); const call = serve(rest); const api = (d) => { d.settings.economic = { ...cfg }; return new EconomicApi(call, d.settings.economic); }; const c = o.a.customers.find((x) => x.id === o.n.customerId); for (const d of [o.a, o.b]) Object.assign(d.customers.find((x) => x.id === c.id), { economicNumber: 9100, economicSynced: true, billTo: null }); rest.st.customers[9100] = { customerNumber: 9100, name: c.name };
+    const run = { a: () => S.approveInvoices(o.a, admin, [o.n.id], api(o.a)), b: () => S.approveInvoices(o.b, admin, [o.n2.id], api(o.b)) }; if (order === 'samtidig') await Promise.all([run.a(), run.b()]); else { await run.b(); await run.a(); }
+    const withX = () => Object.values(rest.st.drafts).filter((d) => d.lines.some((l) => /Tagrende/.test(l.description))).length; assert.equal(withX(), 1); const links = [o.a.invoiceLinks.at(-1), o.b.invoiceLinks.at(-1)]; assert.deepEqual(links.map((l) => l.status).sort(), ['fejl', 'kladde'], JSON.stringify(links.map((l) => l.error)));
+    await o.sync(); for (const d of [o.a, o.b]) { const won = d.invoiceLinks.find((l) => l.status === 'kladde' && l.rids.length).visitIds[0]; assert.deepEqual(o.tot(d), won === o.n.id ? [500, 0] : [0, 500], 'den fakturerede beholder opgaven'); }
+    const l = o.a.invoiceLinks.find((x) => x.status === 'fejl'); await S.retryInvoice(o.a, admin, l.id, api(o.a)); assert.equal(l.status, 'kladde', l.error); assert.equal(withX(), 1); const net = Object.values(rest.st.drafts).reduce((x, d) => x + d.netAmount, 0); assert.equal(net, o.n.price + o.n2.price + 500); await o.sync(); assert.deepEqual(o.tot(o.a), o.tot(o.b)); }
+});
+
+test('Afregnet løn beholder opgaven, og den lægges tilbage, hvis en faktura med den først ses senere', async () => {
+  const o = await offline(); S.settlePayroll(o.b, admin, '2027-12-31'); await o.sync(); for (const d of [o.a, o.b]) assert.deepEqual(o.tot(d), [0, 500], 'lønnen for n2 er afregnet');
+  const k = await offline(); await k.sync(); assert.deepEqual(k.tot(k.a), [500, 0]); k.a.invoiceLinks.push({ id: 'f', visitIds: [k.n2.id], status: 'bogført', rids: [k.rid] }); S.settleExtras(k.a); assert.deepEqual(k.tot(k.a), [0, 500]);
+  const u = await offline(); u.a.invoiceLinks.push({ id: 'g', visitIds: [u.n.id], status: 'bogført', rids: [] }); await u.A.sync(u.a); await u.B.sync(u.b); await u.A.sync(u.a); S.settleExtras(u.a); assert.equal(u.tot(u.a)[1], 500, 'et besøg, der er faktureret uden opgaven, får den ikke');
+});
+
+test('Slet kunde fjerner også opgavens tekst fra historikken', async () => {
+  const o = await offline(); await o.sync(); assert.match(JSON.stringify(o.a.visits.map((v) => v.history)), /Tagrende/); o.a.invoiceLinks.push({ id: 'f', customerId: o.v.customerId, visitIds: [o.n.id, o.n2.id], status: 'bogført', payment: 'betalt', invoiceNumber: 1, rids: [o.rid] }); S.deleteCustomer(o.a, admin, o.v.customerId); assert.doesNotMatch(JSON.stringify(o.a.visits), /Tagrende/);
 });
