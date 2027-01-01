@@ -4,6 +4,7 @@
 // serveren imens, flettes den efter faste regler (fx: en faktisk udførelse overskrives aldrig af planlægning eller udsættelse),
 // og konflikten logges med begge versioner (state.conflicts på enheden; appen skriver dem også i auditloggen på serveren).
 import { undoes } from './domain.js';
+import { eraseDeleted, eraseConflicts, watchDeleted, isErasedText, mergeLoose, ERASED_NAME } from './erase.js';
 
 // Samlinger der er lister med id
 const LISTS = { customers: 'customer', addresses: 'address', agreements: 'agreement', routes: 'route', employees: 'employee', visits: 'visit',
@@ -147,11 +148,21 @@ export function resolveConflict(local, server) {
     if (rl > rs) return { take: 'local', data: withHist(L, Sv), deleted: false, note: !Sv ? 'registreret besøg genskabt (var slettet/omplanlagt)' : `"${L.status}" vinder over "${Sv.status}"` };
     return { take: 'local', data: withHist(L, Sv), deleted: false, note: `begge "${L.status}" – enhedens ændring vinder` };
   }
+  // GDPR: en slettet kunde får aldrig sine persondata igen, uanset hvad en anden enhed har ændret
+  if (local.kind === 'customer' && Sv?.deleted) return { take: 'server', note: 'kunden er slettet' };
   if (!L) return { take: 'server', note: 'ændret på en anden enhed – ikke slettet' };
   if (local.kind === 'invoice' && Sv) return mergeInvoice(L, Sv);
   // indstillingerne er én post: et nyere skift af automatik-enhed må ikke rulles tilbage af en anden ændring på den gamle enhed (#117 R4)
-  if (local.kind === 'settings' && autoAt(Sv) > autoAt(L)) { const { autoDevice, autoDeviceName, autoDeviceAt } = Sv.settings.economic;
-    return { take: 'merge', data: { ...L, settings: { ...L.settings, economic: { ...L.settings?.economic, autoDevice, autoDeviceName, autoDeviceAt } } }, deleted: false, note: 'ændret begge steder – enhedens ændring vinder, men det nyeste valg af automatik-enhed er beholdt' }; }
+  if (local.kind === 'settings' && Sv) { const settings = { ...L.settings }; const kept = [];
+    if (autoAt(Sv) > autoAt(L)) { const { autoDevice, autoDeviceName, autoDeviceAt } = Sv.settings.economic; settings.economic = { ...settings.economic, autoDevice, autoDeviceName, autoDeviceAt }; kept.push('det nyeste valg af automatik-enhed'); }
+    const loose = mergeLoose(L.settings, Sv.settings); // løse noter og flueben kan nævne en slettet kunde: det, der er fjernet på en enhed, kommer ikke igen fra en anden
+    if (Object.keys(loose).some((k) => canon(loose[k]) !== canon(settings[k] ?? null))) { Object.assign(settings, loose); kept.push('tilføjede og fjernede løse noter og flueben fra begge'); }
+    if (kept.length) return { take: 'merge', data: { ...L, settings }, deleted: false, note: `ændret begge steder – enhedens ændring vinder, men ${kept.join(' og ')} er beholdt` }; }
+  // det, der er fjernet om en slettet kunde i en import, kommer ikke igen fra den anden side
+  if (local.kind === 'import' && Sv) { const d = { ...L };
+    if (L.issues?.length && L.issues.length === Sv.issues?.length) d.issues = L.issues.map((x, k) => (isErasedText(Sv.issues[k].msg) && !isErasedText(x.msg) ? { ...x, line: Sv.issues[k].line, msg: Sv.issues[k].msg } : x));
+    if (L.old && Sv.old) d.old = Object.fromEntries(Object.entries(L.old).map(([k, x]) => [k, Sv.old[k]?.[1] === ERASED_NAME ? Sv.old[k] : x]));
+    if (canon(d) !== canon(L)) return { take: 'merge', data: d, deleted: false, note: 'ændret begge steder – enhedens ændring vinder, men slettede persondata er ikke hentet tilbage' }; }
   return { take: 'local', data: L, deleted: false, note: Sv ? 'ændret begge steder – enhedens ændring vinder' : 'slettet på en anden enhed – genskabt' };
 }
 const dayNo = (iso) => Math.round(Date.parse(iso + 'T00:00:00Z') / 864e5);
@@ -296,7 +307,7 @@ export class SyncEngine {
           // svaret på enhedens forrige skrivning gik tabt, og en anden enhed har ændret posten siden: enheden har intet nyere → serverens
           // version beholdes. (Kendes posten ikke fra før, er rækken på serveren enhedens egen; ellers afgør tidspunktet.) Et registreret
           // besøg viger dog aldrig for et lavere trin, og fakturaer følger altid deres egen regel.
-          const w = lost.get(k); const newer = w && !r.deleted && w.h === hash(r.data) && r.kind !== 'invoice' && (!w.ver || Date.parse(sv.updated_at) > w.at)
+          const w = lost.get(k); const newer = w && !r.deleted && !r.data?.deleted && w.h === hash(r.data) && r.kind !== 'invoice' && (!w.ver || Date.parse(sv.updated_at) > w.at)
             && (r.kind !== 'visit' || !undoes(r.data, sv.data)) && (r.kind !== 'visit' || visitRank(sv.deleted ? null : sv.data) >= visitRank(r.data));
           const m = newer ? { take: 'server', note: 'svaret på enhedens skrivning gik tabt – en nyere ændring fra en anden enhed er beholdt' } : resolveConflict(r, sv);
           this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: m.take, note: m.note, local: r.deleted ? null : r.data, server: sv.deleted ? null : sv.data }, db);
@@ -356,6 +367,13 @@ export class SyncEngine {
   }
   /** Skub lokale ændringer op og hent andres ned. Returnerer { pushed, pulled }. */
   async sync(db) {
+    const clean = this.role === 'admin' ? watchDeleted(db) : () => false; let r, gone;
+    try { r = await this.syncOnce(db); } finally { gone = clean(); } // også når nettet ryger midtvejs: bagefter kendes kunden ikke længere
+    // GDPR: kom der noget om en slettet kunde (fra en enhed, der var offline, eller i konfliktloggen), fjernes det igen – også på serveren
+    if (this.role === 'admin' && (eraseDeleted(db) || gone)) r.pushed += await this.push(db);
+    eraseConflicts(this.s.conflicts, db); return r;
+  }
+  async syncOnce(db) {
     if (!this.s.lastPull || this.pullFirst) { const pulled = await this.pull(db); this.pullFirst = false; const pushed = await this.push(db); return { pushed, pulled }; }
     let pushed;
     try { pushed = await this.push(db); }

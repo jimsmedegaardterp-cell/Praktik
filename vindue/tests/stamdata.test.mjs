@@ -262,7 +262,7 @@ test('skiftedagen samlet: import → noter/OBS → ryd → import igen: intet do
   imp(); const first = shape(); db.customerNotes.push({ id: 'n1', customerId: karin().id, addressId: adr().id, text: 'note' }); adr().obs = 'Løs hund'; karin().rememberNext = 'Tag stige';
   S.registerVisit(db, admin, db.visits.find((v) => v.status === 'planlagt').id, { result: 'udfoert', opId: 'demo' });
   S.clearCustomerData(db, admin); imp(); assert.deepEqual(shape(), first);
-  assert.deepEqual([db.customerNotes[0].customerId, db.customerNotes[0].addressId, adr().obs, karin().rememberNext, db.settings.carryObs], [karin().id, adr().id, 'Løs hund', 'Tag stige', undefined]);
+  assert.deepEqual([db.customerNotes[0].customerId, db.customerNotes[0].addressId, adr().obs, karin().rememberNext, db.settings.carryObs], [karin().id, adr().id, 'Løs hund', 'Tag stige', []]);
   assert.deepEqual(D.invoiceQueue(db.visits, db.invoiceLinks), []); const v = db.visits.find((x) => x.customerId === karin().id); S.registerVisit(db, admin, v.id, { result: 'udfoert', opId: 'ny' });
   assert.deepEqual(D.invoiceQueue(db.visits, db.invoiceLinks).map((x) => x.id), [v.id]);
 });

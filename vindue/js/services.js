@@ -3,6 +3,7 @@
 import * as D from './domain.js';
 import { localOptimal, km, routeOrderBest } from './dayplan.js';
 import { sameName } from './adapters.js';
+import { deleteCheck, eraseCustomer, eraseDeleted, eraseConflicts, setLoose } from './erase.js';
 
 export const uid = (p = 'id') => p + '_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 const now = () => new Date().toISOString();
@@ -77,6 +78,7 @@ export function undoRegistration(db, user, visitId, { reason = '', hold = null }
   const c = db.customers.find((x) => x.id === v.customerId); if (used && c && !String(c.rememberNext || '').includes(used)) c.rememberNext = [used, c.rememberNext].filter(Boolean).join(' · ');
   db.visits[i] = visit; db.vdraft ||= {}; if (Object.keys(draft).length) db.vdraft[visitId] = draft; else delete db.vdraft[visitId];
   audit(db, user.id, 'visit.undo', visitId, { from: v.status, total: D.visitTotal(v), completedBy: v.completion.by, completedAt: v.completion.at, reason });
+  eraseDeleted(db); // arbejde for en slettet kunde (kom ind senere fra en offline enhed) forsvinder helt, når det fortrydes
   return visit;
 }
 
@@ -204,9 +206,12 @@ export async function approveInvoices(db, user, visitIds, economic, opts = {}) {
   return serial(db, () => approveInvoicesNow(db, user, visitIds, economic, opts));
 }
 async function approveInvoicesNow(db, user, visitIds, economic, { perCustomer } = {}) {
-  const queue = billableQueue(db).filter((v) => visitIds.includes(v.id));
+  const gone = new Set(db.customers.filter((c) => c.deleted).map((c) => c.id)); const picked = billableQueue(db).filter((v) => visitIds.includes(v.id));
   // betaler = den kunde der faktureres (kan være en anden konto end leveringskunden)
   const payerOf = (v) => db.customers.find((c) => c.id === v.customerId)?.billTo || v.customerId;
+  // en slettet kunde har hverken navn eller adresse at fakturere til (arbejdet kom ind fra en offline enhed efter sletningen)
+  const queue = picked.filter((v) => !gone.has(v.customerId) && !gone.has(payerOf(v)));
+  if (picked.length && !queue.length) throw new Error('Kunden er slettet og kan ikke faktureres fra appen. Fakturér i e-conomic, eller fortryd registreringen.');
   const groups = D.groupForInvoicing(queue.map((v) => ({ ...v, customerId: payerOf(v), deliveryCustomerId: v.customerId })), { perCustomer: perCustomer ?? db.settings.perCustomerInvoice });
   const results = [];
   const byKey = (key) => db.invoiceLinks.find((l) => l.idempotencyKey === key && l.status !== 'erstattet' && !D.isReleased(l));
@@ -374,6 +379,7 @@ async function pushDraft(db, user, link, economic) {
     link.billed = Object.fromEntries(link.visitIds.map((id) => [id, D.billedAs(db.visits.find((x) => x.id === id))]));
     // #111 HUL 3: findes fakturaen allerede (bogført eller som kladde, fx efter et tabt svar), bruges den – ingen ny kladde
     if (await lookupExisting(db, user, link, economic)) { if (!unproven(link)) link.total = total; return link; }
+    if (c.deleted) throw new Error('Kunden er slettet. Fakturér i hånden i e-conomic, hvis arbejdet skal betales');
     await ensureCustomer(db, user, c, economic, addr);
     const dates = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at?.slice(0, 10)).filter(Boolean).sort();
     const create = () => economic.createDraftInvoice({ idempotencyKey: link.id, visitIds: link.visitIds, customerExternalId: c.economicNumber, lines,
@@ -632,25 +638,14 @@ export function markDelivered(db, providerId, status) {
 }
 
 /* --------- GDPR --------- */
-export function exportCustomer(db, customerId) {
-  return {
-    customer: db.customers.find((c) => c.id === customerId),
-    addresses: db.addresses.filter((a) => a.customerId === customerId),
-    agreements: db.agreements.filter((a) => a.customerId === customerId),
-    visits: db.visits.filter((v) => v.customerId === customerId),
-    sms: db.smsMessages.filter((m) => m.customerId === customerId),
-    invoiceLinks: db.invoiceLinks.filter((l) => l.customerId === customerId),
-  };
-}
-/** Sletning: persondata fjernes; fakturalinks bevares anonymiseret (bogføringsloven – faktura ligger i e-conomic). */
-export function deleteCustomer(db, user, customerId) {
+export { exportCustomer, deleteCheck, setLoose } from './erase.js';
+/** Sletning: persondata fjernes; registreret arbejde og fakturalinks bevares anonymiseret (løn og bogføringsloven – fakturaen ligger i e-conomic). */
+export function deleteCustomer(db, user, customerId, { conflicts } = {}) {
   require_(user, 'customer.edit');
-  const c = db.customers.find((x) => x.id === customerId);
-  Object.assign(c, { name: 'Slettet kunde', phone: '', email: '', notes: '', deleted: true });
-  db.addresses.filter((a) => a.customerId === customerId).forEach((a) => Object.assign(a, { street: 'Slettet', access: '', lat: null, lng: null }));
-  db.agreements.filter((a) => a.customerId === customerId).forEach((a) => (a.active = false));
-  db.visits = db.visits.filter((v) => v.customerId !== customerId || v.status !== 'planlagt');
-  db.smsMessages = db.smsMessages.filter((m) => m.customerId !== customerId);
+  const c = db.customers.find((x) => x.id === customerId); if (!c) throw new Error('Kunden findes ikke længere'); if (c.deleted) return;
+  const { block } = deleteCheck(db, customerId); if (block.length) throw new Error('Kunden kan ikke slettes endnu: ' + block.join(' '));
+  for (const x of db.customers) if (x.billTo === customerId) { delete x.billTo; delete x.billingSkvizId; } // står som advarsel i dialogen: de betaler selv fremover
+  eraseCustomer(db, customerId); if (conflicts) eraseConflicts(conflicts, db); // enhedens egen konfliktliste
   audit(db, user.id, 'customer.delete', customerId);
 }
 
@@ -958,9 +953,9 @@ export function clearCustomerData(db, user) {
     carryNo: cust.get(x.customerId).customerNo || cust.get(x.customerId).skvizbizId || null, carryName: cust.get(x.customerId).name, carryStreet: street.get(x.addressId) || null }));
   // OBS (særlig opmærksomhed) og "husk næste gang" findes heller ikke i SkvizBiz
   const no = (c) => c.customerNo || c.skvizbizId || null;
-  const obs = [...db.addresses.filter((a) => a.obs && cust.has(a.customerId)).map((a) => ({ no: no(cust.get(a.customerId)), name: cust.get(a.customerId).name, street: a.street, obs: a.obs })),
-    ...db.customers.filter((c) => c.rememberNext).map((c) => ({ no: no(c), name: c.name, rememberNext: c.rememberNext }))];
-  db.settings.carryObs = [...(db.settings.carryObs || []), ...obs];
+  const obs = [...db.addresses.filter((a) => a.obs && cust.has(a.customerId)).map((a) => ({ id: uid('o'), no: no(cust.get(a.customerId)), name: cust.get(a.customerId).name, street: a.street, obs: a.obs })),
+    ...db.customers.filter((c) => c.rememberNext).map((c) => ({ id: uid('o'), no: no(c), name: c.name, rememberNext: c.rememberNext }))];
+  db.settings.carryObs = [...(db.settings.carryObs || []), ...obs]; // id: samme note kan gemmes igen senere, selv om en tidligere er koblet på (setLoose)
   const n = { customers: db.customers.length, visits: db.visits.length, routes: db.routes.length, notes: notes.length, obs: obs.length };
   // hvem de gamle kunde-id'er var (kundenr., ellers navn): kommer der senere arbejde ind fra en enhed, der var offline, kan det genkendes
   const cleared = [...(db.imports || []).filter((b) => b.kind === 'ryddet'), { batchId: uid('ryd'), at: now(), kind: 'ryddet', done: [], old: Object.fromEntries(db.customers.map((c) => [c.id, no(c) ? [no(c)] : [null, c.name]])) }];
@@ -1027,19 +1022,19 @@ export function relinkCarriedNotes(db) {
   const addrOf = (c, street) => { const st = norm(String(street || '').split(',')[0]); return st ? db.addresses.find((a) => a.customerId === c.id && norm(a.street.split(',')[0]) === st) : null; };
   for (const x of db.customerNotes || []) {
     if (x.customerId || !x.carryName) continue;
-    const c = find(x.carryNo, x.carryName); if (!c) continue;
+    const c = find(x.carryNo, x.unsure ? null : x.carryName); if (!c) continue; // unsure: kun på kundenummer, aldrig på navnet
     x.customerId = c.id; x.addressId = addrOf(c, x.carryStreet)?.id || null;
-    delete x.carryNo; delete x.carryName; delete x.carryStreet; n++;
+    delete x.carryNo; delete x.carryName; delete x.carryStreet; delete x.unsure; n++;
   }
   const left = [];
   for (const x of db.settings.carryObs || []) {
-    const c = find(x.no, x.name); const a = c && (x.street ? addrOf(c, x.street) || db.addresses.find((y) => y.customerId === c.id) : null);
+    const c = find(x.no, x.unsure ? null : x.name); const a = c && (x.street ? addrOf(c, x.street) || db.addresses.find((y) => y.customerId === c.id) : null);
     if (!c || (x.obs && !a)) { left.push(x); continue; }
     if (x.obs && !String(a.obs || '').includes(x.obs)) a.obs = [a.obs, x.obs].filter(Boolean).join(' · ');
     if (x.rememberNext && !String(c.rememberNext || '').includes(x.rememberNext)) c.rememberNext = [c.rememberNext, x.rememberNext].filter(Boolean).join(' · ');
     n++;
   }
-  if (left.length) db.settings.carryObs = left; else delete db.settings.carryObs;
+  if (db.settings.carryObs) setLoose(db.settings, 'carryObs', left); // tom liste, ikke delete: indstillinger flettes ved synk, så en fjernet nøgle kommer igen fra de andre enheder
   return n;
 }
 
