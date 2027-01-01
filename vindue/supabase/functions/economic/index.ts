@@ -91,7 +91,7 @@ const findBy = async (kind: 'drafts' | 'booked', reference: unknown) => {
   if (xs.length > 1) throw new EcoError(`${xs.length} ${kind === 'drafts' ? 'kladder' : 'bogførte fakturaer'} har referencen ${reference} – kontrollér i e-conomic`);
   return xs[0] || null;
 };
-const bookedOut = (x: any) => ({ invoiceNumber: x.bookedInvoiceNumber, gross: x.grossAmount, remainder: x.remainder });
+const bookedOut = (x: any) => ({ invoiceNumber: x.bookedInvoiceNumber, net: x.netAmount, gross: x.grossAmount, remainder: x.remainder, vatZone: x.recipient?.vatZone?.vatZoneNumber ?? null });
 const draftOut = (x: any) => ({ draftNumber: x.draftInvoiceNumber, net: x.netAmount, gross: x.grossAmount });
 /** Har e-conomic med sikkerhed afvist kaldet? Timeout, 408 og 5xx er uafklarede: så beholdes låsen, til den udløber. */
 const rejected = (e: unknown) => e instanceof EcoError && /^e-conomic 4(?!08)\d\d:/.test(e.message);
@@ -177,13 +177,13 @@ const OPS: Record<string, (p: any, ctx: Ctx) => Promise<unknown>> = {
   async findBooked({ reference }) {
     const xs = (await eco(`/invoices/booked?filter=${refFilter(reference)}`)).collection || [];
     if (xs.length > 1) return { ambiguous: xs.length };
-    const x = xs[0]; return x ? { invoiceNumber: x.bookedInvoiceNumber, gross: x.grossAmount, remainder: x.remainder } : null;
+    return xs[0] ? bookedOut(xs[0]) : null;
   },
   /** Find kladde ud fra vores reference (#111: tabt svar på oprettelse efter mere end 1 time, afbrudt app). */
   async findDraft({ reference }) {
     const xs = (await eco(`/invoices/drafts?filter=${refFilter(reference)}`)).collection || [];
     if (xs.length > 1) return { ambiguous: xs.length };
-    const x = xs[0]; return x ? { draftNumber: x.draftInvoiceNumber, gross: x.grossAmount } : null;
+    const x = xs[0]; return x ? { draftNumber: x.draftInvoiceNumber, net: x.netAmount, gross: x.grossAmount, vatZone: x.recipient?.vatZone?.vatZoneNumber ?? null } : null;
   },
   /** Status (restbeløb) for bogførte fakturaer */
   async status({ numbers }) {

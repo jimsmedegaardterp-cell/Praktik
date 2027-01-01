@@ -281,9 +281,9 @@ function applyReleased(db, user, l, reason) {
  * Et dokument, denne enhed ikke selv lige har oprettet, kan gælde en tidligere, fortrudt registrering af samme besøg (samme reference), og e-conomics
  * svar viser ikke hvilken – heller ikke når beløbet passer. De fortrudte besøg markeres derfor uafklaret, og linket får dokumentets eget beløb.
  */
-function adopt(db, link, { net, gross }) {
+function adopt(db, link, { net }) {
   const ids = db.visits.filter((v) => link.visitIds.includes(v.id) && (v.history || []).some((h) => h.action === 'fortrudt')).map((v) => v.id); if (!ids.length) return;
-  link.billed = { ...link.billed, ...Object.fromEntries(ids.map((id) => [id, null])) }; if (net != null) link.total = net; else if (gross != null) link.total = D.round2(gross / 1.25);
+  link.billed = { ...link.billed, ...Object.fromEntries(ids.map((id) => [id, null])) }; link.total = net ?? null; // oplyses netto ikke, er det ukendt – aldrig et skøn
 }
 const unproven = (link) => Object.values(link.billed || {}).includes(null);
 /** Admin har kontrolleret i e-conomic, at fakturaen passer til den registrering, besøget har nu → advarslen og spærren for bogføring ophæves. */
@@ -294,13 +294,19 @@ export function confirmInvoice(db, user, visitId) {
 
 /** Findes linket allerede i e-conomic (bogført eller som kladde) via referencen SV-<id>? Opdaterer linket. Flere fund → fejl (intet gæt).
  *  strict: kan kladder ikke slås op (ældre serverfunktion), er fravær ikke bevist → fejl (#117 R2), så reservationen bevares. */
+/** Linket er bogført i e-conomic – fundet via referencen, fx fordi Jim selv har bogført kladden. Beløb og momszone tages fra den bogførte faktura, aldrig fra det, appen sendte:
+ *  er zonen ukendt, åbner fakturaen ikke for automatikken, og oplyses netto ikke, er det ukendt (null) – samme brutto kan dække over en anden moms. */
+function bookedAs(link, { invoiceNumber, gross, net, vatZone }) {
+  const vatFree = Number.isFinite(net) && Number.isFinite(gross) && net ? Math.abs(gross - net) < 0.005 : !!link.vatFree;
+  Object.assign(link, { status: 'bogført', invoiceNumber, gross, total: Number.isFinite(net) ? net : null, vatFree, vatZone: vatZone ?? null, payment: 'åben', error: null });
+}
 async function lookupExisting(db, user, link, economic, { strict = false } = {}) {
   const ref = 'SV-' + link.id;
   const booked = async () => {
     const f = economic.findBooked && await economic.findBooked(ref);
     if (f?.ambiguous) throw new Error(`${f.ambiguous} bogførte fakturaer har referencen ${ref} – kontrollér i e-conomic`);
     if (!f?.invoiceNumber) return false;
-    const known = link.status === 'kladde'; Object.assign(link, { status: 'bogført', invoiceNumber: f.invoiceNumber, gross: f.gross, payment: 'åben', error: null }); if (!known) adopt(db, link, f); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return true;
+    const known = link.status === 'kladde'; bookedAs(link, f); if (!known) adopt(db, link, f); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return true;
   };
   if (await booked()) return true;
   if (economic.findDraft) {
@@ -371,6 +377,27 @@ export async function pushCustomer(db, user, customerId, economic) {
   const { name, ...address } = billingAddress(db, c); await economic.updateCustomer(c, { address }); delete c.economicDirty; audit(db, user.id, 'economic.customerUpdated', c.id, {});
 }
 
+/** Den, der får fakturaen for en kunde. Betaleren afgør også momsen. */
+export const payerOf = (db, c) => (c?.billTo && db.customers.find((x) => x.id === c.billTo)) || c;
+/** Det, kunden skal betale for et beløb ekskl. moms. */
+export const grossOf = (db, c, net) => D.addVat(net, D.isVatFree(payerOf(db, c)));
+/** Kladden, som den står i e-conomic lige nu, skal have præcis den moms, kunden skal have – ellers kastes en fejl, og der bogføres ikke (kan ikke fortrydes).
+ *  Den læses altid igen: den kan være rettet i e-conomic, efter at appen sidst så den. Returnerer kladden (null i øve-udgaven uden opslag). */
+async function checkDraftVat(db, link, free, economic) {
+  if (!economic.findDraft) { if (economic.real || !!link.vatFree !== free) throw new Error('Kladdens moms kan ikke kontrolleres – bogfør den i e-conomic'); return null; }
+  const ref = 'SV-' + link.id; const d = await economic.findDraft(ref);
+  if (d?.unsupported) throw new Error('Kladdens moms kan ikke kontrolleres – læg den nye serverfunktion "economic" i Supabase');
+  if (d?.ambiguous) throw new Error(`${d.ambiguous} kladder har referencen ${ref} – slet de overskydende i e-conomic`);
+  if (!d?.draftNumber) throw new Error('Kladden findes ikke længere i e-conomic – opdatér, og prøv igen');
+  if (d.draftNumber !== link.draftNumber) throw new Error(`Kladden i e-conomic har et andet nummer (${d.draftNumber}) – kontrollér den i e-conomic`);
+  // begge beløb skal komme fra kladden selv: appens eget netto kan være forældet og få en forkert moms til at se rigtig ud (fx 80 + 20 i moms mod ventet 100)
+  const { net, gross } = d; if (!Number.isFinite(gross)) throw new Error('e-conomic oplyste ikke kladdens beløb – der er ikke bogført');
+  if (!Number.isFinite(net)) throw new Error('Kladdens nettobeløb mangler, så momsen kan ikke kontrolleres – læg den nye serverfunktion "economic" i Supabase, eller bogfør i e-conomic');
+  // e-conomic afrunder momsen pr. linje: højst ½ øre pr. linje, og 1 øre pr. linje er rigeligt
+  const n = link.visitIds.reduce((a, id) => a + 1 + (db.visits.find((v) => v.id === id)?.extras || []).length, 0); const is = (f) => Math.abs(gross - D.addVat(net, f)) <= 0.01 * n + 0.001;
+  if (is(free)) return { ...d, changed: !(Math.abs(net - link.total) <= 0.01 * n + 0.001) }; // changed: beløbet er ikke det, appen sendte
+  throw new Error(`${free ? 'Kunden er momsfri' : 'Kunden er momspligtig (25 %)'}, men kladden er ${is(!free) ? (free ? 'med moms' : 'uden moms') : 'med en anden moms'}. Ret momszonen på kladden i e-conomic (eller på kunden her), og prøv igen`);
+}
 /** Et besøgs linjer på betalerens faktura – de samme i e-conomic og på A4-fakturaen. Et besøg, der ikke er udført endnu, står med sin planlagte dato. */
 function invoiceLines(db, v, payer) {
   const street = db.addresses.find((x) => x.id === v.addressId)?.street ?? ''; const who = v.customerId !== payer.id ? db.customers.find((x) => x.id === v.customerId)?.name + ', ' : '';
@@ -379,9 +406,9 @@ function invoiceLines(db, v, payer) {
 }
 /** Indholdet af en A4-faktura for et besøg: samme modtager, linjer og beløb som i e-conomic. `delivery` = vaskeadressen, når fakturaen sendes et andet sted hen. */
 export function paperInvoice(db, v) {
-  const c = db.customers.find((x) => x.id === v.customerId); const payer = (c.billTo && db.customers.find((x) => x.id === c.billTo)) || c;
+  const c = db.customers.find((x) => x.id === v.customerId); const payer = payerOf(db, c);
   const { name, ...addr } = billingAddress(db, payer); const a = db.addresses.find((x) => x.id === v.addressId); const to = { name: name || payer.name, ...addr };
-  const lines = invoiceLines(db, v, payer); const net = D.round2(lines.reduce((s, l) => s + l.unitNetPrice, 0)); const gross = D.round2(net * 1.25);
+  const lines = invoiceLines(db, v, payer); const net = D.round2(lines.reduce((s, l) => s + l.unitNetPrice, 0)); const gross = grossOf(db, c, net);
   const other = payer !== c || JSON.stringify(addr) !== JSON.stringify(splitAddr(a));
   return { payer, to, delivery: other && a?.street ? `${c.name}, ${a.street}` : null, lines, net, vat: D.round2(gross - net), gross, days: payer.paymentDays ?? 8 };
 }
@@ -395,8 +422,9 @@ async function pushDraft(db, user, link, economic) {
     const total = D.round2(lines.reduce((s, l) => s + l.unitNetPrice * (l.quantity || 1), 0));
     link.billed = Object.fromEntries(link.visitIds.map((id) => [id, D.billedAs(db.visits.find((x) => x.id === id))]));
     // #111 HUL 3: findes fakturaen allerede (bogført eller som kladde, fx efter et tabt svar), bruges den – ingen ny kladde
-    if (await lookupExisting(db, user, link, economic)) { if (!unproven(link)) link.total = total; return link; }
+    link.total = total; if (await lookupExisting(db, user, link, economic)) return link; // findes dokumentet, retter opslaget selv beløbet, når det er et andet
     if (c.deleted) throw new Error('Kunden er slettet. Fakturér i hånden i e-conomic, hvis arbejdet skal betales');
+    Object.assign(link, { vatFree: D.isVatFree(c), vatZone: economic.zoneFor?.(c) ?? null }); // efter opslaget: en kladde, der allerede findes, beholder sin egen moms og zone
     await ensureCustomer(db, user, c, economic, addr);
     const dates = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at?.slice(0, 10)).filter(Boolean).sort();
     const create = () => economic.createDraftInvoice({ idempotencyKey: link.id, visitIds: link.visitIds, customerExternalId: c.economicNumber, lines,
@@ -413,7 +441,7 @@ async function pushDraft(db, user, link, economic) {
     }
     if (res.state === 'released') { applyReleased(db, user, link, res.reason); return link; }
     if (res.state) throw new Error(res.state === 'busy' ? BUSY : res.state === 'conflict' ? `Besøgene er allerede reserveret af en anden faktura (${res.refs.join(', ')}) – synkronisér og prøv igen` : 'Referencen bruges af andre besøg – kontakt support');
-    if (res.invoiceNumber) { Object.assign(link, { status: 'bogført', invoiceNumber: res.invoiceNumber, gross: res.gross, total, payment: 'åben', error: null }); adopt(db, link, res); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: res.invoiceNumber }); return link; }
+    if (res.invoiceNumber) { link.total = total; bookedAs(link, res); adopt(db, link, res); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: res.invoiceNumber }); return link; }
     const { draftNumber, gross, net } = res;
     Object.assign(link, { status: 'kladde', draftNumber, error: null, total, ...(gross ? { gross } : {}) });
     if (net != null && Math.abs(net - total) > 0.005 * lines.length + 0.005) adopt(db, link, res); // en anden enhed nåede det lige før: beløbet er ikke denne registrerings
@@ -477,23 +505,23 @@ export async function autoInvoice(db, user, economic, { nowMs = Date.now(), grac
   const each = q.filter((v) => payer(v)?.invoiceInterval !== 'maaned').map((v) => v.id);
   const dueMonthly = monthly.filter((v) => v.completion.at.slice(0, 7) < month).map((v) => v.id);
   const out = [];
-  if (each.length) out.push(...(await approveAndBook(db, user, each, economic, { perCustomer: false })));
-  if (dueMonthly.length) out.push(...(await approveAndBook(db, user, dueMonthly, economic, { perCustomer: true })));
+  if (each.length) out.push(...(await approveAndBook(db, user, each, economic, { perCustomer: false, auto: true })));
+  if (dueMonthly.length) out.push(...(await approveAndBook(db, user, dueMonthly, economic, { perCustomer: true, auto: true })));
   // fejlede kladder/bogføringer prøves igen (højst hvert 10. minut pr. faktura)
   const fresh = new Set(out.map((l) => l.id)); out.forEach((l) => { if (l.status !== 'bogført') l.lastTry = nowMs; });
   const book = !draftsOnly(db, economic);
   for (const l of db.invoiceLinks) {
     if (!l.archived && !fresh.has(l.id) && (l.status === 'fejl' || (book && l.status === 'kladde')) && (!l.lastTry || nowMs - l.lastTry > 600000) && (l.attempts || 0) < 6) {
-      l.lastTry = nowMs; if (l.status === 'fejl') await retryInvoice(db, user, l.id, economic); if (book && l.status === 'kladde') await bookInvoice(db, user, l.id, economic); out.push(l);
+      l.lastTry = nowMs; if (l.status === 'fejl') await retryInvoice(db, user, l.id, economic); if (book && l.status === 'kladde') await bookInvoice(db, user, l.id, economic, { auto: true }); out.push(l);
     }
   }
   return out;
 }
 
 /** Godkend → kladde → (bogfør og send, medmindre "kun kladder"). Hvert trin kan genoptages ved fejl. */
-export async function approveAndBook(db, user, visitIds, economic, { book = true, perCustomer } = {}) {
+export async function approveAndBook(db, user, visitIds, economic, { book = true, perCustomer, auto = false } = {}) {
   const links = await approveInvoices(db, user, visitIds, economic, { perCustomer });
-  if (book && !draftsOnly(db, economic)) for (const l of links) { if (l.status === 'kladde') await bookInvoice(db, user, l.id, economic); }
+  if (book && !draftsOnly(db, economic)) for (const l of links) { if (l.status === 'kladde') await bookInvoice(db, user, l.id, economic, { auto }); }
   return links;
 }
 
@@ -578,7 +606,7 @@ async function retryInvoiceNow(db, user, linkId, economic) {
   return pushDraft(db, user, link, economic);
 }
 
-export async function bookInvoice(db, user, linkId, economic) {
+export async function bookInvoice(db, user, linkId, economic, { auto = false } = {}) {
   require_(user, 'invoice.book');
   const link = db.invoiceLinks.find((l) => l.id === linkId);
   if (link.status !== 'kladde') throw new Error('Kun kladder kan bogføres');
@@ -586,14 +614,26 @@ export async function bookInvoice(db, user, linkId, economic) {
   if (link.booking) return link; // lås mod dobbeltklik
   // gælder kladden en registrering, der er fortrudt, bogføres den aldrig (kan ikke fortrydes) – heller ikke automatisk
   if (db.visits.some((v) => link.visitIds.includes(v.id) && D.staleOnInvoice(v, link))) { link.error = 'Kladden kan gælde en registrering, der er fortrudt. Se advarslen øverst under Fakturering.'; return link; }
+  const c = db.customers.find((x) => x.id === link.customerId); const free = D.isVatFree(c);
+  // den første momsfri faktura i hver momszone bogføres i hånden, så netop den zone er set efter, før automatikken bruger den
+  if (auto && free && !db.invoiceLinks.some((l) => !l.archived && l.vatFree && l.invoiceNumber && (l.vatZone ?? null) === (link.vatZone ?? null) && (!economic.real || l.vatZone))) { link.error = 'Den første momsfri faktura med den valgte momszone skal bogføres i hånden: se kladden efter i e-conomic, og tryk Bogfør her'; return link; }
   link.booking = true;
   try {
-    const c = db.customers.find((x) => x.id === link.customerId); const sendBy = db.settings.economic?.sendEmail === false ? 'none' : sendByFor(c);
+    const sendBy = db.settings.economic?.sendEmail === false ? 'none' : sendByFor(c);
     // #111: er en faktura med vores reference allerede bogført (anden enhed, tabt svar), bogføres der ikke igen
     if (economic.findBooked) { const f = await economic.findBooked('SV-' + link.id);
       if (f?.ambiguous) throw new Error(`${f.ambiguous} bogførte fakturaer har referencen SV-${link.id} – kontrollér i e-conomic`);
-      if (f?.invoiceNumber) { Object.assign(link, { status: 'bogført', invoiceNumber: f.invoiceNumber, gross: f.gross, payment: 'åben', error: null }); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return link; } }
-    const { invoiceNumber, gross } = await economic.bookInvoice(link.draftNumber, { sendBy, reference: 'SV-' + link.id });
+      if (f?.invoiceNumber) { bookedAs(link, f); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return link; } }
+    const d = await checkDraftVat(db, link, free, economic);
+    if (d) {
+      // automatikken bogfører kun det, appen selv har sendt: er beløbet eller momszonen ændret i e-conomic (eller zonen ukendt), skal et menneske se kladden
+      const why = !auto ? null : d.changed ? `Beløbet på kladden er ændret i e-conomic (${d.net} kr ekskl. moms, appen sendte ${link.total} kr)` : free && (d.vatZone == null || String(d.vatZone) !== String(link.vatZone)) ? 'Momszonen på kladden er ændret i e-conomic eller kan ikke læses' : null;
+      if (why) { link.error = why + ' – se kladden efter, og tryk Bogfør, hvis den er rigtig'; return link; }
+      Object.assign(link, { total: d.net, gross: d.gross, vatZone: d.vatZone ?? null }); // oversigten og beviset for zonen følger den kladde, der faktisk bogføres
+    }
+    link.vatFree = free;
+    const { invoiceNumber, gross, recovered, ...doc } = await economic.bookInvoice(link.draftNumber, { sendBy, reference: 'SV-' + link.id });
+    if (recovered) { bookedAs(link, { ...doc, invoiceNumber, gross }); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber }); return link; } // en anden nåede at bogføre den
     Object.assign(link, { status: 'bogført', invoiceNumber, payment: 'åben', sentBy: sendBy, error: null, ...(gross ? { gross } : {}) });
     audit(db, user.id, 'invoice.booked', link.id, { invoiceNumber, sendBy });
   } catch (e) { link.error = e.message; audit(db, user.id, 'invoice.error', link.id, { error: e.message }); }
@@ -1498,7 +1538,7 @@ export function switchEconomicAgreement(db, user, agreementNumber) {
   let links = 0, custs = 0;
   for (const l of db.invoiceLinks) if (!l.archived) { l.archived = true; l.archivedFrom = old; links++; }
   for (const c of db.customers) if (c.economicNumber || c.economicSynced) { delete c.economicNumber; delete c.economicSynced; delete c.economicDirty; custs++; }
-  for (const k of ['layout', 'paymentTerms', 'vatZone', 'customerGroup', 'product', 'journal', 'cashAccount', 'autoFrom', 'invoiceFrom', 'termByDays']) cfg[k] = null;
+  for (const k of ['layout', 'paymentTerms', 'vatZone', 'vatZoneFree', 'customerGroup', 'product', 'journal', 'cashAccount', 'autoFrom', 'invoiceFrom', 'termByDays']) cfg[k] = null;
   cfg.enabled = false; cfg.autoBook = false; cfg.agreementNumber = String(agreementNumber); cfg.setInvoiceFrom = true;
   audit(db, user.id, 'economic.switchAgreement', String(agreementNumber), { from: old, links, customers: custs });
   return { links, customers: custs };

@@ -53,7 +53,7 @@ function fakeEconomic({ dedupeInFlight = true } = {}) {
       return { invoiceNumber: n, gross: d.net * 1.25 };
     }),
     findBooked({ reference }) { const es = Object.entries(st.booked).filter(([, b]) => b.reference === reference); if (es.length > 1) return { ambiguous: es.length }; const e = es[0]; return e ? { invoiceNumber: +e[0], gross: e[1].gross } : null; },
-    findDraft({ reference }) { const es = Object.entries(st.drafts).filter(([, d]) => d.reference === reference); if (es.length > 1) return { ambiguous: es.length }; const e = es[0]; return e ? { draftNumber: +e[0], gross: e[1].net * 1.25 } : null; },
+    findDraft({ reference }) { const es = Object.entries(st.drafts).filter(([, d]) => d.reference === reference); if (es.length > 1) return { ambiguous: es.length }; const e = es[0]; return e ? { draftNumber: +e[0], net: e[1].net, gross: e[1].net * 1.25 } : null; },
     status({ numbers }) { return Object.fromEntries(numbers.map((n) => [n, { gross: st.booked[n].gross, remainder: st.booked[n].remainder }])); },
   };
   const call = async (op, p) => {
@@ -280,6 +280,8 @@ test('#117 R2: gammel serverfunktion (intet kladdeopslag) + tabt svar på [a,b] 
   const r = await S.approveAndBook(db, admin, ids, oldServer(f), { perCustomer: true });
   assert.deepEqual(r.flatMap((l) => l.visitIds), [ids[2]], 'a og b må ikke tages med, når det ikke kan afgøres, om deres kladde findes'); assert.equal(l1.status, 'fejl');
   await S.retryInvoice(db, admin, l1.id, oldServer(f)); await S.bookInvoice(db, admin, l1.id, oldServer(f)); // inden for 1 time: samme nøgle → samme kladde
+  // #143: uden kladdeopslag kan momsen ikke kontrolleres, så der bogføres intet, før den nye serverfunktion er lagt ind
+  assert.equal(Object.keys(f.st.booked).length, 0); for (const l of [l1, ...r]) { assert.equal(l.status, 'kladde'); assert.match(l.error, /serverfunktion/); await S.bookInvoice(db, admin, l.id, f.api()); }
   assertExactlyOnce(f.st.booked, db.invoiceLinks, ids); assert.equal(Object.keys(f.st.drafts).length, 0, 'forældreløs kladde');
 });
 

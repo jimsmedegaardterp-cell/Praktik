@@ -37,12 +37,12 @@ export class MockEconomic {
     this.s.customers[n] = { number: n, localId: c.id, name: c.name, email: c.email || '' }; return { externalId: n };
   }
   async updateCustomer(c) { await this._net(); const x = this.s.customers[c.economicNumber]; if (!x) throw new Error('Mock: kunden findes ikke'); Object.assign(x, { name: c.name, email: c.email || x.email }); }
-  async createDraftInvoice({ idempotencyKey, customerExternalId, lines }) {
+  async createDraftInvoice({ idempotencyKey, customerExternalId, lines, customer }) {
     // Genforsøg med samme nøgle returnerer den eksisterende kladde (simulerer opslag på reference).
     if (this.s.byKey[idempotencyKey]) return { draftNumber: this.s.byKey[idempotencyKey], reused: true };
     await this._net();
     const draftNumber = this.s.seq.draft++;
-    this.s.drafts[draftNumber] = { draftNumber, customerExternalId, lines, idempotencyKey };
+    this.s.drafts[draftNumber] = { draftNumber, customerExternalId, lines, idempotencyKey, vatFree: customer?.vatLiable === false };
     this.s.byKey[idempotencyKey] = draftNumber;
     return { draftNumber };
   }
@@ -52,7 +52,7 @@ export class MockEconomic {
     if (!d) { const b = Object.values(this.s.booked).find((x) => x.draftNumber === draftNumber); if (b) return { invoiceNumber: b.invoiceNumber, reused: true }; throw new Error('Kladde findes ikke'); }
     const invoiceNumber = this.s.seq.inv++;
     const total = d.lines.reduce((s, l) => s + l.unitNetPrice * l.quantity, 0);
-    this.s.booked[invoiceNumber] = { invoiceNumber, draftNumber, total, gross: Math.round(total * 125) / 100, paid: 0 };
+    this.s.booked[invoiceNumber] = { invoiceNumber, draftNumber, total, gross: d.vatFree ? total : Math.round(total * 125) / 100, paid: 0 };
     delete this.s.drafts[draftNumber];
     return { invoiceNumber };
   }
@@ -84,18 +84,21 @@ export class EconomicApi {
   options() { return this.call('options'); }
   /** Betalingsbetingelse i e-conomic for en kunde: kundens antal dage (fra SkvizBiz) → valgt betingelse; ellers standard. */
   termFor(c) { return (c && this.cfg.termByDays?.[String(c.paymentDays ?? 8)]) || this.cfg.paymentTerms; }
+  /** Momszone: momsfri kunder får deres egen. Er den ikke valgt, oprettes intet (ellers fik de moms). */
+  zoneFor(c) { if (c?.vatLiable !== false) return this.cfg.vatZone; const z = this.cfg.vatZoneFree;
+    if (!z || String(z) === String(this.cfg.vatZone)) throw new Error('Kunden er momsfri – vælg først en momszone til momsfri kunder under Admin → e-conomic'); return z; }
   /** Kundekobling (#111 fare 10/11). Ældre serverfunktion uden handlingerne → fejl: den gamle upsertCustomer overskriver kunder og laver dubletter, så den bruges aldrig. */
   async customerCall(op, p) { try { return await this.call(op, p); } catch (e) { if (/Ukendt handling/.test(e.message)) throw new Error('Læg den nye serverfunktion "economic" i Supabase, før nye kunder kan faktureres'); throw e; } }
   customerData(c, address) { return { id: c.id, customerNo: c.customerNo, name: c.name, email: c.email, mobilePhone: c.phone, phone: c.landline, cvr: c.cvr, ean: c.ean, ...address }; }
   findCustomer({ number, name }) { return this.customerCall('findCustomer', { number: number || null, name }); }
   async createCustomer(c, { address, number } = {}) {
-    const r = await this.customerCall('createCustomer', { number: number || null, customer: this.customerData(c, address), settings: { ...this.cfg, paymentTerms: this.termFor(c) } });
+    const r = await this.customerCall('createCustomer', { number: number || null, customer: this.customerData(c, address), settings: { ...this.cfg, paymentTerms: this.termFor(c), vatZone: this.zoneFor(c) } });
     return { externalId: r.customerNumber };
   }
   updateCustomer(c, { address } = {}) { return this.customerCall('updateCustomer', { number: c.economicNumber, customer: this.customerData(c, address) }); }
   /** Serveren reserverer besøgene først (#118 valg B). Svaret er en kladde, en allerede bogført faktura eller { state: busy | conflict | released | mismatch }. */
   async createDraftInvoice({ customerExternalId, lines, reference, recipient, date, heading, customer, visitIds }) {
-    const body = { customerNumber: customerExternalId, lines: lines.map((l) => ({ ...l, productNumber: l.productNumber || this.cfg.product })), reference, recipient, date, heading, settings: { ...this.cfg, paymentTerms: this.termFor(customer) } };
+    const body = { customerNumber: customerExternalId, lines: lines.map((l) => ({ ...l, productNumber: l.productNumber || this.cfg.product })), reference, recipient, date, heading, settings: { ...this.cfg, paymentTerms: this.termFor(customer), vatZone: this.zoneFor(customer) } };
     // samme indhold → samme nøgle (e-conomic afviser dubletter i 1 time); ændret indhold (fx rettet opsætning) → ny nøgle
     return this.lockCall('createInvoiceDraft', { ...body, visitIds, idem: 'draft:' + reference + ':' + fnv(JSON.stringify(body)) });
   }
@@ -105,7 +108,7 @@ export class EconomicApi {
   releaseReference(reference, reason) { return this.lockCall('releaseReference', { reference, reason }); }
   async bookInvoice(draftNumber, { sendBy, reference } = {}) {
     const r = await this.call('book', { draftNumber, sendBy, idem: 'book:' + reference });
-    if (r.alreadyBooked) { const f = await this.call('findBooked', { reference }); if (f?.ambiguous) throw new Error(`${f.ambiguous} bogførte fakturaer har referencen ${reference} – kontrollér i e-conomic`); if (!f) throw new Error('Kladden findes ikke længere, og ingen bogført faktura har referencen ' + reference); return { invoiceNumber: f.invoiceNumber, gross: f.gross, recovered: true }; }
+    if (r.alreadyBooked) { const f = await this.call('findBooked', { reference }); if (f?.ambiguous) throw new Error(`${f.ambiguous} bogførte fakturaer har referencen ${reference} – kontrollér i e-conomic`); if (!f) throw new Error('Kladden findes ikke længere, og ingen bogført faktura har referencen ' + reference); return { invoiceNumber: f.invoiceNumber, gross: f.gross, net: f.net, vatZone: f.vatZone, recovered: true }; }
     return { invoiceNumber: r.invoiceNumber, gross: r.gross };
   }
   findBooked(reference) { return this.call('findBooked', { reference }); }
