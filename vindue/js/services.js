@@ -294,13 +294,20 @@ export function confirmInvoice(db, user, visitId) {
 
 /** Findes linket allerede i e-conomic (bogført eller som kladde) via referencen SV-<id>? Opdaterer linket. Flere fund → fejl (intet gæt).
  *  strict: kan kladder ikke slås op (ældre serverfunktion), er fravær ikke bevist → fejl (#117 R2), så reservationen bevares. */
+/** Linket er bogført i e-conomic – fundet via referencen, fx fordi Jim selv har bogført kladden. Beløb og momszone tages fra den bogførte faktura, aldrig fra det, appen sendte:
+ *  er zonen ukendt, åbner fakturaen ikke for automatikken, og passer appens netto ikke med bruttobeløbet, er nettobeløbet ukendt (null). */
+function bookedAs(link, { invoiceNumber, gross, net, vatZone }) {
+  const ok = Number.isFinite(net) || gross == null || Math.abs(gross - D.addVat(link.total || 0, link.vatFree)) <= 0.01 * link.visitIds.length + 0.05;
+  const vatFree = Number.isFinite(net) && Number.isFinite(gross) && net ? Math.abs(gross - net) < 0.005 : !!link.vatFree;
+  Object.assign(link, { status: 'bogført', invoiceNumber, gross, total: Number.isFinite(net) ? net : ok ? link.total : null, vatFree, vatZone: vatZone ?? null, payment: 'åben', error: null });
+}
 async function lookupExisting(db, user, link, economic, { strict = false } = {}) {
   const ref = 'SV-' + link.id;
   const booked = async () => {
     const f = economic.findBooked && await economic.findBooked(ref);
     if (f?.ambiguous) throw new Error(`${f.ambiguous} bogførte fakturaer har referencen ${ref} – kontrollér i e-conomic`);
     if (!f?.invoiceNumber) return false;
-    const known = link.status === 'kladde'; Object.assign(link, { status: 'bogført', invoiceNumber: f.invoiceNumber, gross: f.gross, payment: 'åben', error: null }); if (!known) adopt(db, link, f); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return true;
+    const known = link.status === 'kladde'; bookedAs(link, f); if (!known) adopt(db, link, f); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return true;
   };
   if (await booked()) return true;
   if (economic.findDraft) {
@@ -416,7 +423,7 @@ async function pushDraft(db, user, link, economic) {
     const total = D.round2(lines.reduce((s, l) => s + l.unitNetPrice * (l.quantity || 1), 0));
     link.billed = Object.fromEntries(link.visitIds.map((id) => [id, D.billedAs(db.visits.find((x) => x.id === id))]));
     // #111 HUL 3: findes fakturaen allerede (bogført eller som kladde, fx efter et tabt svar), bruges den – ingen ny kladde
-    if (await lookupExisting(db, user, link, economic)) { if (!unproven(link)) link.total = total; return link; }
+    link.total = total; if (await lookupExisting(db, user, link, economic)) return link; // findes dokumentet, retter opslaget selv beløbet, når det er et andet
     if (c.deleted) throw new Error('Kunden er slettet. Fakturér i hånden i e-conomic, hvis arbejdet skal betales');
     Object.assign(link, { vatFree: D.isVatFree(c), vatZone: economic.zoneFor?.(c) ?? null }); // efter opslaget: en kladde, der allerede findes, beholder sin egen moms og zone
     await ensureCustomer(db, user, c, economic, addr);
@@ -435,7 +442,7 @@ async function pushDraft(db, user, link, economic) {
     }
     if (res.state === 'released') { applyReleased(db, user, link, res.reason); return link; }
     if (res.state) throw new Error(res.state === 'busy' ? BUSY : res.state === 'conflict' ? `Besøgene er allerede reserveret af en anden faktura (${res.refs.join(', ')}) – synkronisér og prøv igen` : 'Referencen bruges af andre besøg – kontakt support');
-    if (res.invoiceNumber) { Object.assign(link, { status: 'bogført', invoiceNumber: res.invoiceNumber, gross: res.gross, total, payment: 'åben', error: null }); adopt(db, link, res); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: res.invoiceNumber }); return link; }
+    if (res.invoiceNumber) { link.total = total; bookedAs(link, res); adopt(db, link, res); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: res.invoiceNumber }); return link; }
     const { draftNumber, gross, net } = res;
     Object.assign(link, { status: 'kladde', draftNumber, error: null, total, ...(gross ? { gross } : {}) });
     if (net != null && Math.abs(net - total) > 0.005 * lines.length + 0.005) adopt(db, link, res); // en anden enhed nåede det lige før: beløbet er ikke denne registrerings
@@ -617,7 +624,7 @@ export async function bookInvoice(db, user, linkId, economic, { auto = false } =
     // #111: er en faktura med vores reference allerede bogført (anden enhed, tabt svar), bogføres der ikke igen
     if (economic.findBooked) { const f = await economic.findBooked('SV-' + link.id);
       if (f?.ambiguous) throw new Error(`${f.ambiguous} bogførte fakturaer har referencen SV-${link.id} – kontrollér i e-conomic`);
-      if (f?.invoiceNumber) { Object.assign(link, { status: 'bogført', invoiceNumber: f.invoiceNumber, gross: f.gross, payment: 'åben', error: null }); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return link; } }
+      if (f?.invoiceNumber) { bookedAs(link, f); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return link; } }
     const d = await checkDraftVat(db, link, free, economic);
     if (d) {
       // automatikken bogfører kun det, appen selv har sendt: er beløbet eller momszonen ændret i e-conomic (eller zonen ukendt), skal et menneske se kladden
@@ -626,7 +633,8 @@ export async function bookInvoice(db, user, linkId, economic, { auto = false } =
       Object.assign(link, { total: d.net, gross: d.gross, vatZone: d.vatZone ?? null }); // oversigten og beviset for zonen følger den kladde, der faktisk bogføres
     }
     link.vatFree = free;
-    const { invoiceNumber, gross } = await economic.bookInvoice(link.draftNumber, { sendBy, reference: 'SV-' + link.id });
+    const { invoiceNumber, gross, recovered, ...doc } = await economic.bookInvoice(link.draftNumber, { sendBy, reference: 'SV-' + link.id });
+    if (recovered) { bookedAs(link, { ...doc, invoiceNumber, gross }); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber }); return link; } // en anden nåede at bogføre den
     Object.assign(link, { status: 'bogført', invoiceNumber, payment: 'åben', sentBy: sendBy, error: null, ...(gross ? { gross } : {}) });
     audit(db, user.id, 'invoice.booked', link.id, { invoiceNumber, sendBy });
   } catch (e) { link.error = e.message; audit(db, user.id, 'invoice.error', link.id, { error: e.message }); }

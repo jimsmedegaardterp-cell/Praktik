@@ -101,3 +101,29 @@ test('momszonen rettet i e-conomic (samme beløb) eller ukendt: automatikken bog
     await autoRetry(t); assert.equal(l.status, 'kladde'); assert.match(l.error, /Momszonen på kladden/); assert.equal(books(t.rest).length, 1);
     await S.bookInvoice(t.db, admin, l.id, t.api); assert.equal(l.status, 'bogført', l.error); assert.equal(l.vatZone, zone ?? null); assert.equal(books(t.rest).length, 2); }
 });
+
+/** findBooked som den gamle serverfunktion: uden netto og zone. */
+const oldBooked = (t) => { const f = t.api.findBooked; t.api.findBooked = async (r) => { const b = await f.call(t.api, r); if (b) { delete b.net; delete b.vatZone; } return b; }; };
+const nextFree = async (t) => { const v = t.db.visits.find((x) => x.status === 'planlagt'); v.customerId = t.c.id; done(t.db, v); return (await S.approveAndBook(t.db, admin, [v.id], t.api, { auto: true }))[0]; };
+
+test('bogført direkte i e-conomic i en anden zone: den valgte zone er ikke godkendt, og automatikken bogfører ikke', async () => {
+  for (const [zone, old, opens] of [[5, false, false], [5, true, false], [2, true, false], [2, false, true]]) { // kun en kendt, rigtig zone åbner
+    const t = setup(FREE); if (old) oldBooked(t); t.c.vatLiable = false; t.v.price = 100; const l = await draft(t); const d = t.rest.st.drafts[l.draftNumber]; d.recipient = { ...d.recipient, vatZone: { vatZoneNumber: zone } };
+    t.rest.book(l.draftNumber); await S.refreshDrafts(t.db, admin, t.api); assert.deepEqual([l.status, l.total, l.gross, l.vatZone], ['bogført', 100, 100, old ? null : zone]);
+    const n = await nextFree(t); assert.equal(n.status, opens ? 'bogført' : 'kladde', n.error); assert.equal(books(t.rest).length, opens ? 1 : 0); }
+});
+
+test('beløbet rettet og bogført direkte i e-conomic: oversigten får fakturaens netto, eller netto er ukendt – aldrig det gamle', async () => {
+  for (const old of [false, true]) { const t = setup(FREE); if (old) oldBooked(t); t.v.price = 100; const l = await draft(t); edit(t, l, { netAmount: 200, grossAmount: 250 }); t.rest.book(l.draftNumber); await S.refreshDrafts(t.db, admin, t.api);
+    assert.deepEqual([l.status, l.total, l.gross], ['bogført', old ? null : 200, 250]); assert.equal(D.invoiceGross(l), 250); }
+  const u = setup(FREE); oldBooked(u); u.v.price = 100; const k = await draft(u); u.rest.book(k.draftNumber); await S.refreshDrafts(u.db, admin, u.api); assert.deepEqual([k.total, k.gross], [100, 125], 'uændret faktura: beløbet er kendt, også med den gamle serverfunktion');
+});
+
+test('samme regel ved de øvrige genfund: bogført inden oprettelse, lige før bogføring og midt i bogføringen', async () => {
+  const change = (t, l) => { const d = t.rest.st.drafts[l.draftNumber]; Object.assign(d, { netAmount: 200, grossAmount: 200, recipient: { ...d.recipient, vatZone: { vatZoneNumber: 5 } } }); return t.rest.book(l.draftNumber); };
+  for (const how of ['før', 'midt', 'opret']) { const t = setup(FREE); t.c.vatLiable = false; t.v.price = 100; const l = await draft(t);
+    if (how === 'før') { change(t, l); await S.bookInvoice(t.db, admin, l.id, t.api); }
+    if (how === 'midt') { const b = t.api.bookInvoice; t.api.bookInvoice = async (...a) => { change(t, l); return b.apply(t.api, a); }; await S.bookInvoice(t.db, admin, l.id, t.api); t.api.bookInvoice = b; }
+    if (how === 'opret') { change(t, l); Object.assign(l, { status: 'fejl', draftNumber: null }); await S.retryInvoice(t.db, admin, l.id, t.api); }
+    assert.deepEqual([l.status, l.total, l.gross, l.vatZone], ['bogført', 200, 200, 5], how + ': ' + l.error); const n = await nextFree(t); assert.equal(n.status, 'kladde', how); }
+});

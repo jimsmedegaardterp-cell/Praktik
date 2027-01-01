@@ -108,7 +108,7 @@ export class EconomicApi {
   releaseReference(reference, reason) { return this.lockCall('releaseReference', { reference, reason }); }
   async bookInvoice(draftNumber, { sendBy, reference } = {}) {
     const r = await this.call('book', { draftNumber, sendBy, idem: 'book:' + reference });
-    if (r.alreadyBooked) { const f = await this.call('findBooked', { reference }); if (f?.ambiguous) throw new Error(`${f.ambiguous} bogførte fakturaer har referencen ${reference} – kontrollér i e-conomic`); if (!f) throw new Error('Kladden findes ikke længere, og ingen bogført faktura har referencen ' + reference); return { invoiceNumber: f.invoiceNumber, gross: f.gross, recovered: true }; }
+    if (r.alreadyBooked) { const f = await this.call('findBooked', { reference }); if (f?.ambiguous) throw new Error(`${f.ambiguous} bogførte fakturaer har referencen ${reference} – kontrollér i e-conomic`); if (!f) throw new Error('Kladden findes ikke længere, og ingen bogført faktura har referencen ' + reference); return { invoiceNumber: f.invoiceNumber, gross: f.gross, net: f.net, vatZone: f.vatZone, recovered: true }; }
     return { invoiceNumber: r.invoiceNumber, gross: r.gross };
   }
   findBooked(reference) { return this.call('findBooked', { reference }); }

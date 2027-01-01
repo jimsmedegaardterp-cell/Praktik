@@ -1841,7 +1841,7 @@ function moneyCard(sel) {
   const box = (label, val, sub, bad) => `<div><div class="mute small">${label}</div><div class="kpi" style="font-size:22px${bad ? ';color:var(--bad)' : ''}">${val}</div><div class="small mute">${sub}</div></div>`;
   return `<div class="card"><div class="row"><h2 class="sp">💰 Penge ind</h2><button class="small" data-act="syncPay">Hent betalingsstatus</button></div>
     <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">
-      ${box(`Faktureret ${mLabel(sel)}`, kr(Math.round(sum(inM, g))), `${inM.length} fakturaer · ${kr(Math.round(sum(inM, (l) => l.total)))} ekskl. moms`)}
+      ${box(`Faktureret ${mLabel(sel)}`, kr(Math.round(sum(inM, g))), `${inM.length} fakturaer · ${kr(Math.round(sum(inM, (l) => l.total || 0)))} ekskl. moms${inM.some((l) => l.total == null) ? ` (${inM.filter((l) => l.total == null).length} uden kendt beløb ekskl. moms)` : ''}`)}
       ${box(`Heraf betalt`, kr(Math.round(sum(inM.filter((l) => l.payment === 'betalt'), g))), `${inM.filter((l) => l.payment === 'betalt').length} af ${inM.length}`)}
       ${box('Udestående i alt', kr(Math.round(sum(open, rem))), `${open.length} ubetalte fakturaer`)}
       ${box('Forfaldent', kr(Math.round(sum(od, rem))), od.length ? `<a href="#" data-tab="faktura">${od.length} fakturaer – send påmindelse</a>` : 'ingen 👍', od.length > 0)}
