@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-01 #144';
+export const VERSION = '2027-01-01 #145';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -670,9 +670,9 @@ function bulkDialog(vs, title, presetDate) {
     <label><input type="checkbox" name="sms" checked> Vis SMS-liste bagefter (ved flyt/aflys)</label>`,
   (f) => {
     const sn = S.dateSnap(db);
-    for (const v of vs) {
+    if (f.mode === 'udfoert') S.finishBulk(db, ui.user, vs, { note: f.note, splitOf: defaultSplit });
+    else for (const v of vs) {
       if (f.mode === 'skip') S.registerVisit(db, ui.user, v.id, { result: 'aflyst', opId: 'bulk:' + v.id + ':' + v.plannedDate, note: f.note });
-      else if (f.mode === 'udfoert') S.registerVisit(db, ui.user, v.id, { result: 'udfoert', opId: 'bulk:' + v.id + ':' + v.plannedDate, note: f.note });
       else S.moveVisit(db, ui.user, v.id, f.date, f.mode);
     }
     S.audit(db, ui.user.id, 'visits.bulk', '-', { mode: f.mode, n: vs.length });
@@ -1205,16 +1205,16 @@ const extrasHtml = (v, d, done) => { const xs = done ? (v.extras || []) : (d.ext
   return `${xs.map((x, i) => `<div class="extra">➕ ${esc(x.text)} · ${kr(Number(x.price) || 0)}${x.min ? ` · ${x.min} min` : ''}${fastPill(x)}${done ? '' : ` <a href="#" data-act="extraDel" data-id="${v.id}" data-i="${i}" title="Fjern">✕</a>`}</div>`).join('')}${done ? '' : `<button type="button" class="link small" data-act="extraAdd" data-id="${v.id}">+ Ekstra opgave</button>`}`; };
 /** Udfør beslutninger for besøg: [{ v, d }] → { done, moved, conflicts } */
 function applyDecisions(pairs) {
-  const ent = []; let moved = 0;
+  const ent = []; let moved = 0; const keep = new Map(); // flyttede besøg beholder ekstraopgaver og ændret opgave
   for (const { v, d } of pairs) {
     const split = d.split ?? defaultSplit(v); const extras = (d.extras || []).filter((x) => x.text);
     if (d.result === 'udfoert') ent.push({ visitId: v.id, result: 'udfoert', service: d.service, split, extras });
     else if (d.result === 'kontant') ent.push({ visitId: v.id, result: 'udfoert', service: d.service, split, extras, cashAmount: d.cashAmount ?? Math.round(D.visitTotal({ ...v, extras }) * 125) / 100, payMethod: 'kontant' });
     else if ((d.skip || 'skip') === 'skip') ent.push({ visitId: v.id, result: 'aflyst', note: 'Sprunget over' });
     else if (d.skip === 'forgaeves') ent.push({ visitId: v.id, result: 'forgaeves', note: 'Forgæves besøg' });
-    else { S.moveVisit(db, ui.user, v.id, d.skip === 'reinsert' ? D.nextWorkday(D.addDays(v.plannedDate, 1), db.closedDays) : d.moveDate, d.skip === 'shift' ? 'shift' : 'keep'); moved++; }
+    else { S.moveVisit(db, ui.user, v.id, d.skip === 'reinsert' ? D.nextWorkday(D.addDays(v.plannedDate, 1), db.closedDays) : d.moveDate, d.skip === 'shift' ? 'shift' : 'keep'); moved++; keep.set(v.id, S.keepDraft(d)); }
   }
-  const r = S.finishRoute(db, ui.user, ent); for (const { v } of pairs) { delete vdraft()[v.id]; if (isAdmin()) { const nv = db.visits.find((x) => x.id === v.id); if (nv?.flag) delete nv.flag; } }
+  const r = S.finishRoute(db, ui.user, ent); for (const { v } of pairs) { const k = keep.get(v.id); if (k) vdraft()[v.id] = k; else delete vdraft()[v.id]; if (isAdmin()) { const nv = db.visits.find((x) => x.id === v.id); if (nv?.flag) delete nv.flag; } }
   return { ...r, moved };
 }
 const doneRes = (v) => (v.status === 'udfoert' || v.status === 'delvis' ? (v.completion?.cashPaid ? 'kontant' : 'udfoert') : 'spring');

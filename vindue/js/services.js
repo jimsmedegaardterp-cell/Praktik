@@ -79,6 +79,23 @@ export function finishRoute(db, user, entries) {
   return out;
 }
 
+/** Det, der er skrevet på et besøg, før det er udført (kladden), og som skal følge med, når besøget flyttes: opgave og ekstraopgaver. */
+export function keepDraft(draft) {
+  const extras = (draft?.extras || []).filter((x) => x?.text); const out = {};
+  if (draft?.service) out.service = draft.service; if (extras.length) out.extras = extras;
+  return Object.keys(out).length ? out : null;
+}
+/** Marker flere besøg udført på én gang: ekstraopgaver, ændret opgave og provision fra kladden kommer med (faktura og løn). splitOf(v) = rutens normale provision. */
+export function finishBulk(db, user, visits, { note = '', splitOf = () => undefined } = {}) {
+  const out = { done: 0, conflicts: [] }; const drafts = (db.vdraft ||= {});
+  for (const v of visits) {
+    const d = drafts[v.id] || {};
+    const r = registerVisit(db, user, v.id, { result: 'udfoert', opId: 'bulk:' + v.id + ':' + v.plannedDate, note, ...keepDraft(d), split: d.split ?? splitOf(v) });
+    if (r.conflict) out.conflicts.push(r.conflict); else { if (r.changed) out.done++; delete drafts[v.id]; }
+  }
+  return out;
+}
+
 /** Ret en aftale: planlagte besøg følger med. Ved ændret rytme/sæson/aktiv genplanlægges de; ellers får de ny opgave, pris og tid – og ny rute,
  * medmindre besøget "kun denne gang" er lagt på en anden rute. */
 export function updateAgreement(db, a, vals, todayIso) {

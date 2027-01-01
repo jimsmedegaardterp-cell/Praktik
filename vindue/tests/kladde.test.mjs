@@ -1,0 +1,33 @@
+// Ekstraopgaver og provision må ikke gå tabt, når besøg meldes udført samlet eller flyttes (#118 punkt 1).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as D from '../js/domain.js';
+import * as S from '../js/services.js';
+import { seedDb } from '../js/seed.js';
+
+const T = '2027-01-08'; const admin = { id: 'u1', role: 'admin', employeeId: 'e1' };
+const X = { text: 'Tagrende', price: 500, min: 20 };
+
+test('Marker udført samlet: ekstraopgave, ændret opgave og provision kommer med', () => {
+  const db = seedDb(T); const [v, w] = db.visits.filter((x) => x.routeId === 'r1' && x.status === 'planlagt'); const [id, id2, price] = [v.id, w.id, v.price];
+  db.vdraft = { [id]: { extras: [X, { text: '' }], service: 'Vask + rammer', result: 'aaben' } };
+  const splitOf = () => [{ employeeId: 'e2', pct: 35 }];
+  assert.equal(S.finishBulk(db, admin, [v, w], { note: 'ok', splitOf }).done, 2);
+  const a = db.visits.find((x) => x.id === id), b = db.visits.find((x) => x.id === id2);
+  assert.deepEqual([a.status, a.service, a.extras, D.visitTotal(a), a.completion.note], ['udfoert', 'Vask + rammer', [X], price + 500, 'ok']);
+  assert.deepEqual(db.vdraft, {}); assert.equal(b.service, w.service); assert.equal(D.visitTotal(b), w.price);
+  const com = D.commission([a, b], { rates: { e1: 0 } }); // admin trykker, men medarbejderen på ruten får provisionen
+  assert.equal(com.e1, undefined); assert.equal(com.e2.commission, Math.round((price + 500 + w.price) * 35) / 100);
+  assert.equal(S.finishBulk(db, admin, [v], { splitOf }).done, 0, 'gentagelse registrerer ikke igen');
+});
+
+test('Provision valgt på besøget går forud for rutens', () => {
+  const db = seedDb(T); const v = db.visits.find((x) => x.status === 'planlagt'); db.vdraft = { [v.id]: { split: [{ employeeId: 'e1', pct: 10 }] } };
+  S.finishBulk(db, admin, [v], { splitOf: () => [{ employeeId: 'e2', pct: 35 }] });
+  assert.deepEqual(db.visits.find((x) => x.id === v.id).split, [{ employeeId: 'e1', pct: 10 }]);
+});
+
+test('Flyttet besøg beholder opgave og ekstraopgaver, men ikke valgt resultat, kontantbeløb eller provision', () => {
+  assert.deepEqual(S.keepDraft({ result: 'spring', skip: 'move', moveDate: '2027-01-12', cashAmount: 99, split: [], service: 'S', extras: [X, { text: '' }] }), { service: 'S', extras: [X] });
+  assert.equal(S.keepDraft({ result: 'spring', extras: [] }), null); assert.equal(S.keepDraft(undefined), null);
+});
