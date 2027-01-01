@@ -498,6 +498,8 @@ async function pushDraft(db, user, link, economic) {
     // #111 HUL 3: findes fakturaen allerede (bogført eller som kladde, fx efter et tabt svar), bruges den – ingen ny kladde
     link.total = total; if (await lookupExisting(db, user, link, economic)) return link; // findes dokumentet, retter opslaget selv beløbet, når det er et andet
     if (c.deleted) throw new Error('Kunden er slettet. Fakturér i hånden i e-conomic, hvis arbejdet skal betales');
+    // linjerne skal svare præcis til de opgaver, der er reserveret: er besøget ændret siden første forsøg (synk), sendes intet
+    const have = link.visitIds.flatMap((id) => (db.visits.find((v) => v.id === id)?.extras || []).map((x) => x?.rid).filter(Boolean)); if ([...new Set(have)].sort().join() !== [...link.rids].sort().join()) throw new Error('Ekstraopgaverne på besøget er ændret, siden fakturaen blev forsøgt oprettet – synkronisér, og prøv igen');
     Object.assign(link, { vatFree: D.isVatFree(c), vatZone: economic.zoneFor?.(c) ?? null }); // efter opslaget: en kladde, der allerede findes, beholder sin egen moms og zone
     await ensureCustomer(db, user, c, economic, addr);
     const dates = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at?.slice(0, 10)).filter(Boolean).sort();

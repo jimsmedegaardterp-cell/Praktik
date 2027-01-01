@@ -114,3 +114,29 @@ test('Afregnet løn beholder opgaven, og den lægges tilbage, hvis en faktura me
 test('Slet kunde fjerner også opgavens tekst fra historikken', async () => {
   const o = await offline(); await o.sync(); assert.match(JSON.stringify(o.a.visits.map((v) => v.history)), /Tagrende/); o.a.invoiceLinks.push({ id: 'f', customerId: o.v.customerId, visitIds: [o.n.id, o.n2.id], status: 'bogført', payment: 'betalt', invoiceNumber: 1, rids: [o.rid] }); S.deleteCustomer(o.a, admin, o.v.customerId); assert.doesNotMatch(JSON.stringify(o.a.visits), /Tagrende/);
 });
+
+/** Løn i alt for de to besøg: det, der er afregnet på begge enheder, plus det, der venter (modposter). */
+const paid = (o, d) => { const mine = (l) => [o.n.id, o.n2.id].includes(l.visitId) && l.e === 'e2'; const sum = (xs) => Math.round(xs.filter(mine).reduce((a, l) => a + l.com, 0) * 100) / 100; const pend = S.payrollPending(d, '2027-12-31'); return { settled: sum(S.payrollRuns(d).flatMap((r) => r.lines)), pending: sum(pend), kinds: pend.filter(mine).map((l) => l.kind) }; };
+
+test('Løn afregnet på begge enheder før synk: det afregnede ændres ikke, og næste afregning trækker opgaven fra én gang', async () => {
+  const o = await offline(); const right = Math.round((o.n.price + o.n2.price + 500) * 35) / 100; for (const d of [o.a, o.b]) S.settlePayroll(d, admin, '2027-12-31');
+  const before = [o.get(o.n.id, o.a).payroll, o.get(o.n2.id, o.b).payroll]; await o.sync(); assert.deepEqual(o.tot(o.a), [500, 0]);
+  for (const d of [o.a, o.b]) { const p = paid(o, d); assert.equal(p.settled, right + 175, 'begge afregninger står, som de blev lavet'); assert.equal(p.pending, -175); assert.equal(p.kinds.length, 1); assert.notEqual(p.kinds[0], 'ny'); }
+  assert.deepEqual([o.get(o.n.id, o.b).payroll, o.get(o.n2.id, o.a).payroll], before, 'historiske beløb er urørte');
+  S.settlePayroll(o.a, admin, '2027-12-31'); await o.sync(); for (const d of [o.a, o.b]) { const p = paid(o, d); assert.deepEqual([p.settled, p.pending], [right, 0]); }
+});
+
+test('Løn afregnet på A og fakturaen lavet på B før synk: fakturaen beholder opgaven, og lønnen rettes med poster på begge besøg', async () => {
+  const o = await offline(); S.settlePayroll(o.a, admin, '2027-12-31'); o.b.invoiceLinks.push({ id: 'f', customerId: o.n2.customerId, visitIds: [o.n2.id], status: 'bogført', payment: 'åben', rids: [o.rid], createdAt: '2027-02-01T10:00:00Z' }); await o.sync();
+  const right = Math.round((o.n.price + o.n2.price + 500) * 35) / 100; for (const d of [o.a, o.b]) { assert.deepEqual(o.tot(d), [0, 500]); const p = paid(o, d); assert.equal(Math.round((p.settled + p.pending) * 100) / 100, right); }
+  S.settlePayroll(o.b, admin, '2027-12-31'); await o.sync(); for (const d of [o.a, o.b]) assert.deepEqual([paid(o, d).settled, paid(o, d).pending], [right, 0]);
+});
+
+test('Genforsøg efter synk: fakturaens linjer svarer altid til de reserverede opgaver, ellers sendes intet', async () => {
+  const mk = async () => { const o = await offline(); const rest = fakeRest(); const call = serve(rest); const api = (d) => { d.settings.economic = { ...cfg }; return new EconomicApi(call, d.settings.economic); }; for (const d of [o.a, o.b]) Object.assign(d.customers.find((x) => x.id === o.n.customerId), { economicNumber: 9100, economicSynced: true, billTo: null }); rest.st.customers[9100] = { customerNumber: 9100, name: 'x' };
+    rest.st.reject = 1; await S.approveInvoices(o.b, admin, [o.n2.id], api(o.b)); const l = o.b.invoiceLinks.at(-1); assert.equal(l.status, 'fejl'); assert.deepEqual(l.rids, [o.rid]); return { o, rest, api, l }; };
+  const { o, rest, api } = await mk(); // A kender ikke forsøget og giver opgaven til n, som er først; derefter synk begge veje
+  await o.B.sync(o.b); o.b.invoiceLinks.at(-1); await o.A.sync(o.a); const hidden = o.a.invoiceLinks; o.a.invoiceLinks = []; S.settleExtras(o.a); assert.deepEqual(o.tot(o.a), [500, 0]); o.a.invoiceLinks = hidden; await o.sync();
+  const l = o.b.invoiceLinks.find((x) => x.visitIds.includes(o.n2.id)); await S.retryInvoice(o.b, admin, l.id, api(o.b)); assert.equal(l.status, 'kladde', l.error); const d = Object.values(rest.st.drafts); assert.equal(d.length, 1); assert.equal(d[0].lines.filter((x) => /Tagrende/.test(x.description)).length, 1); assert.equal(d[0].netAmount, o.n2.price + 500);
+  const k = await mk(); const v = k.o.get(k.o.n2.id, k.o.b); k.o.b.visits = k.o.b.visits.map((x) => (x.id === v.id ? { ...x, extras: undefined } : x)); await S.retryInvoice(k.o.b, admin, k.l.id, k.api(k.o.b)); assert.equal(k.l.status, 'fejl'); assert.match(k.l.error, /er ændret/); assert.equal(Object.keys(k.rest.st.drafts).length, 0);
+});
