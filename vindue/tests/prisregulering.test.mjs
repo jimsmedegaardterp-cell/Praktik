@@ -36,3 +36,14 @@ test('Flere reguleringer, også i omvendt rækkefølge og samme dag, regnes fra 
   assert.deepEqual(['2027-01-31', '2027-02-01', '2027-02-28', F, '2028-01-01'].map((d) => D.priceAt(t.a, d)), [200, 210, 210, 235, 235]); assert.deepEqual(D.comingPrices(t.a, T), [{ from: '2027-02-01', price: 210 }, { from: F, price: 235 }]);
   for (const v of t.of()) assert.equal(v.price, D.priceAt(t.a, v.plannedDate), v.plannedDate);
 });
+
+test('Data fra før #158: en pris, der er rettet i hånden efter en fremtidig regulering, sættes ikke tilbage', () => {
+  const t = setup(); Object.assign(t.a, { price: 250, priceHistory: [{ from: F, old: 200, new: 220, at: T, by: 'u1' }] }); for (const v of t.of()) v.price = 250; // gammel app: reguleret 200 → 220, derefter rettet til 250 på aftalen
+  assert.equal(D.priceAt(t.a, T), 250); assert.deepEqual(D.comingPrices(t.a, T), []); assert.equal(S.alignPrices(t.db, T), 0); right(t, 250, 250);
+  adjust(t, { from: '2027-02-01' }); right(t, 250, 275, '2027-02-01'); assert.deepEqual(D.comingPrices(t.a, T), [{ from: '2027-02-01', price: 275 }]);
+});
+
+test('Data fra før #158: et besøg før datoen, der fik den nye pris for tidligt, rettes', () => {
+  const t = setup(); Object.assign(t.a, { price: 220, priceHistory: [{ from: F, old: 200, new: 220, at: T, by: 'u1' }] }); for (const v of t.of()) v.price = 220;
+  assert.ok(S.alignPrices(t.db, T) > 0); right(t, 200, 220);
+});

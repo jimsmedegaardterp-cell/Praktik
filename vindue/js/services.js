@@ -671,7 +671,7 @@ export function priceAdjust(db, user, { mode = 'pct', value = 0, filter = { type
   if (apply) {
     let visits = 0;
     for (const r of rows) {
-      const was = { price: r.a.price, priceHistory: r.a.priceHistory || [] };
+      const was = { price: r.a.price, priceHistory: (r.a.priceHistory || []).filter((h) => D.priceChain(r.a) || h.from <= now().slice(0, 10)) }; // en kommende regulering, der er overhalet af en rettelse i hånden, tæller ikke
       r.a.priceHistory = [...was.priceHistory.map((h) => (h.from > from ? { ...h, old: adj(h.old), new: adj(h.new) } : h)), { from, old: r.old, new: r.new, at: now(), by: user.id }];
       r.a.price = adj(r.a.price);
       for (const v of db.visits) if (v.agreementId === r.a.id && v.status === 'planlagt' && v.plannedDate >= from && v.price === D.priceAt(was, v.plannedDate)) { v.price = D.priceAt(r.a, v.plannedDate); visits++; }
