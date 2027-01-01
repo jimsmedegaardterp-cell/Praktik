@@ -179,7 +179,9 @@ export async function undoReserved(db, user, visitId, { reason = '', economic, s
   });
 }
 const HOLD = 'FORTRYD-', HOLDING = 'Registreringen er ved at blive fortrudt på en anden enhed – prøv igen om 10 minutter';
-const lockAgreement = async (economic) => { const n = (await economic.ping()).agreementNumber; if (!n) throw new Error('e-conomic oplyste ikke aftalenummeret'); return String(n); };
+const lockAgreement = async (economic) => { const n = (await economic.ping()).agreementNumber; if (!n) throw new Error('e-conomic oplyste ikke aftalenummeret');
+  if (economic.real && !economic.agreement) throw new Error('Appen er ikke bekræftet til regnskabet – se Admin → e-conomic');
+  if (economic.real && String(n) !== economic.agreement) throw new Error(`Nøglen i Supabase hører til aftale ${n}, men appen er sat op til aftale ${economic.agreement} – se Admin → e-conomic`); return String(n); };
 /**
  * Frigiv en fortrydelses reservation, så besøget kan faktureres (eller fortrydes) igen. Kun når besøget er registreret på ny efter netop den
  * fortrydelse, eller når serveren viser, at fortrydelsen aldrig blev til noget. → 'ok' | 'busy' | 'undone' (fortrudt på en anden enhed; besøget er hentet)
@@ -291,7 +293,7 @@ async function approveInvoicesNow(db, user, visitIds, economic, { perCustomer } 
   if (picked.length && !queue.length) throw new Error('Kunden er slettet og kan ikke faktureres fra appen. Fakturér i e-conomic, eller fortryd registreringen.');
   const groups = D.groupForInvoicing(queue.map((v) => ({ ...v, customerId: payerOf(v), deliveryCustomerId: v.customerId })), { perCustomer: perCustomer ?? db.settings.perCustomerInvoice });
   const results = [];
-  const byKey = (key) => db.invoiceLinks.find((l) => l.idempotencyKey === key && l.status !== 'erstattet' && !D.isReleased(l));
+  const byKey = (key) => db.invoiceLinks.find((l) => l.idempotencyKey === key && !l.archived && l.status !== 'erstattet' && !D.isReleased(l));
   for (let g of groups) {
     let key = D.idempotencyKey(g.map((v) => v.id));
     let link = byKey(key);
@@ -305,13 +307,13 @@ async function approveInvoicesNow(db, user, visitIds, economic, { perCustomer } 
       if (live.length < g.length) { g = live; if (!g.length) continue; key = D.idempotencyKey(g.map((v) => v.id)); link = byKey(key); }
     }
     if (link && link.status !== 'fejl') { results.push(link); continue; }
-    if (!link) { link = { id: newLinkId(db, key), idempotencyKey: key, customerId: g[0].customerId, visitIds: g.map((v) => v.id), status: 'afventer', pendingAt: now(), createdAt: now(), attempts: 0 }; db.invoiceLinks.push(link); }
+    if (!link) { link = { id: newLinkId(db, key), idempotencyKey: key, customerId: g[0].customerId, visitIds: g.map((v) => v.id), status: 'afventer', pendingAt: now(), createdAt: now(), attempts: 0, ...(economic.real && economic.agreement ? { agreement: economic.agreement } : {}) }; db.invoiceLinks.push(link); }
     else Object.assign(link, { status: 'afventer', pendingAt: now() });
     await pushDraft(db, user, link, economic);
     // referencen var allerede afløst på serveren (fx afbrudt gem) → samme besøg får straks et nyt link
     if (link.status === 'erstattet') { const before = g.length; g = g.filter((v) => D.isBillable(db.visits.find((y) => y.id === v.id) || v)); if (!g.length) { results.push(link); continue; }
       if (g.length < before) key = D.idempotencyKey(g.map((v) => v.id)); // et besøg var fortrudt på en anden enhed
-      const id = newLinkId(db, key); link = { id, idempotencyKey: key, customerId: g[0].customerId, visitIds: g.map((v) => v.id), status: 'afventer', pendingAt: now(), createdAt: now(), attempts: 0 }; db.invoiceLinks.push(link); await pushDraft(db, user, link, economic); }
+      const id = newLinkId(db, key); link = { id, idempotencyKey: key, customerId: g[0].customerId, visitIds: g.map((v) => v.id), status: 'afventer', pendingAt: now(), createdAt: now(), attempts: 0, ...(economic.real && economic.agreement ? { agreement: economic.agreement } : {}) }; db.invoiceLinks.push(link); await pushDraft(db, user, link, economic); }
     results.push(link);
   }
   return results;
@@ -393,7 +395,8 @@ async function lookupExisting(db, user, link, economic, { strict = false } = {})
 /* Kundekobling (#111 fare 10/11): appen læser eksisterende e-conomic-kunder, men overskriver dem aldrig af sig selv og opretter aldrig en dublet ved tvivl. */
 class CouplingNeeded extends Error {}
 const custNo = (v) => (/^\d{1,9}$/.test(String(v ?? '').trim()) ? Number(v) || null : null);
-const isLinked = (c, economic) => !!c.economicNumber && (!economic.real || c.economicSynced === true);
+/** Kundenummeret gælder kun i det regnskab, kunden blev koblet i. */
+const isLinked = (c, economic) => !!c.economicNumber && (!economic.real || (c.economicSynced === true && (c.economicAgreement ?? null) === (economic.agreement ?? null)));
 const linkedTo = (db, c, number, economic) => db.customers.find((x) => x !== c && !x.deleted && isLinked(x, economic) && Number(x.economicNumber) === number);
 /** Mulige kunder i e-conomic (læser kun): den med kundens nummer og dem med samme navn, som ikke allerede hører til en anden kunde i appen. */
 export async function customerMatches(db, c, economic) {
@@ -403,7 +406,7 @@ export async function customerMatches(db, c, economic) {
   return { byNumber: f.byNumber || null, sameName: (f.sameName || []).filter((x) => !linkedTo(db, c, x.customerNumber, economic)) };
 }
 function setLinked(db, user, c, number, economic, found) {
-  c.economicNumber = number; if (economic.real) c.economicSynced = true; delete c.economicDirty;
+  c.economicNumber = number; if (economic.real) Object.assign(c, { economicSynced: true }, economic.agreement ? { economicAgreement: economic.agreement } : {}); delete c.economicDirty;
   if (found && c.email && String(found.email || '').trim().toLowerCase() !== c.email.trim().toLowerCase()) c.economicDirty = true; // e-conomic sender til sin egen e-mail
   audit(db, user.id, 'economic.customer', c.id, { externalId: number, linked: !!found });
 }
@@ -577,7 +580,8 @@ export async function autoInvoice(db, user, economic, { nowMs = Date.now(), grac
   const payer = (v) => db.customers.find((c) => c.id === (db.customers.find((x) => x.id === v.customerId)?.billTo || v.customerId));
   // #111 HUL 5: fejlede links venter mindst 10 min og højst 6 forsøg – også når køen samler deres besøg op
   const cooling = new Set(db.invoiceLinks.filter((l) => l.status === 'fejl' && !l.archived && ((l.lastTry && nowMs - l.lastTry <= 600000) || (l.attempts || 0) >= 6)).flatMap((l) => l.visitIds));
-  const manual = D.releasedVisits(db.invoiceLinks); // krediteret/slettet kladde: kun i hånden, så prisen kan nå at blive rettet
+  // krediteret/slettet kladde: kun i hånden, så prisen kan nå at blive rettet. Besøg fra et tidligere regnskabs fakturaer: også kun i hånden
+  const manual = new Set([...D.releasedVisits(db.invoiceLinks), ...db.invoiceLinks.filter((l) => l.archived).flatMap((l) => l.visitIds)]);
   const q = billableQueue(db).filter((v) => !manual.has(v.id) && Date.parse(v.completion.at) <= cutoff && v.completion.at >= from && !cooling.has(v.id));
   const monthly = q.filter((v) => payer(v)?.invoiceInterval === 'maaned');
   const each = q.filter((v) => payer(v)?.invoiceInterval !== 'maaned').map((v) => v.id);
@@ -1610,14 +1614,30 @@ export function holidayPeriods(db, fromIso, toIso) {
  * gamle fakturaer arkiveres (vises ikke, ingen betalingsstatus), kundernes e-conomic-numre glemmes (oprettes igen i det nye regnskab),
  * opsætningen skal vælges igen, og automatisk fakturering starter først, når den slås til igen – fra det tidspunkt (skæringsdato).
  */
+const sameAg = (x, ag) => !!ag && x === ag;
+/** Fakturaer og kundekoblinger, der IKKE hører til det regnskab, appen er bekræftet til (fx fra et prøveregnskab, øve-udgaven eller en enhed, der var bagud), eller en
+ *  opsætning, der aldrig er bekræftet. Så længe der er noget, må der ikke faktureres. Afgøres på mærket, ikke på tid eller skæringsdato. null = alt hører til. */
+export function economicLeftovers(db) {
+  const cfg = db.settings.economic || {}; const ag = cfg.confirmedAgreement;
+  const links = db.invoiceLinks.filter((l) => !l.archived && !sameAg(l.agreement, ag)).length, customers = db.customers.filter((c) => (c.economicNumber || c.economicSynced) && !sameAg(c.economicAgreement, ag)).length;
+  return links || customers || (!ag && (cfg.autoFrom || cfg.enabled)) ? { links, customers } : null;
+}
+/** Helt ny opsætning uden gamle data: appen bekræftes til regnskabet uden videre. */
+export function confirmAgreement(db, agreementNumber) {
+  const cfg = (db.settings.economic ||= {}); if (cfg.confirmedAgreement || economicLeftovers(db)) return false;
+  cfg.confirmedAgreement = cfg.agreementNumber = String(agreementNumber); if (!cfg.invoiceFrom) cfg.setInvoiceFrom = true; return true;
+}
+/** Bekræft appen til regnskabet. Alt, der hører til et andet, arkiveres/glemmes; det, der allerede hører til dette, røres ikke – heller ikke opsætningen, hvis regnskabet er det samme. */
 export function switchEconomicAgreement(db, user, agreementNumber) {
-  require_(user, 'invoice.book');
-  const cfg = (db.settings.economic ||= {}); const old = cfg.agreementNumber || 'prøveregnskab';
+  require_(user, 'invoice.book'); const ag = String(agreementNumber);
+  const cfg = (db.settings.economic ||= {}); const old = cfg.confirmedAgreement || cfg.agreementNumber || 'prøveregnskab';
   let links = 0, custs = 0;
-  for (const l of db.invoiceLinks) if (!l.archived) { l.archived = true; l.archivedFrom = old; links++; }
-  for (const c of db.customers) if (c.economicNumber || c.economicSynced) { delete c.economicNumber; delete c.economicSynced; delete c.economicDirty; custs++; }
-  for (const k of ['layout', 'paymentTerms', 'vatZone', 'vatZoneFree', 'customerGroup', 'product', 'journal', 'cashAccount', 'autoFrom', 'invoiceFrom', 'termByDays']) cfg[k] = null;
-  cfg.enabled = false; cfg.autoBook = false; cfg.agreementNumber = String(agreementNumber); cfg.setInvoiceFrom = true;
+  for (const l of db.invoiceLinks) if (!l.archived && !sameAg(l.agreement, ag)) { l.archived = true; l.archivedFrom = l.agreement || old; links++; }
+  for (const c of db.customers) if ((c.economicNumber || c.economicSynced) && !sameAg(c.economicAgreement, ag)) { for (const k of ['economicNumber', 'economicSynced', 'economicDirty', 'economicAgreement']) delete c[k]; custs++; }
+  if (cfg.confirmedAgreement !== ag) {
+    for (const k of ['layout', 'paymentTerms', 'vatZone', 'vatZoneFree', 'customerGroup', 'product', 'journal', 'cashAccount', 'autoFrom', 'invoiceFrom', 'termByDays']) cfg[k] = null;
+    Object.assign(cfg, { enabled: false, autoBook: false, agreementNumber: ag, confirmedAgreement: ag, setInvoiceFrom: true });
+  }
   audit(db, user.id, 'economic.switchAgreement', String(agreementNumber), { from: old, links, customers: custs });
   return { links, customers: custs };
 }

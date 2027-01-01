@@ -1,7 +1,7 @@
 // UI for prototypen. Al forretningslogik ligger i domain.js / services.js.
 import * as D from './domain.js';
 import * as S from './services.js';
-import { MockEconomic, EconomicApi, MockSms, mapsDirections, mapsRoute, smsLink, suggestOrder, routeKm } from './adapters.js';
+import { MockEconomic, EconomicApi, ECO_APP, MockSms, mapsDirections, mapsRoute, smsLink, suggestOrder, routeKm } from './adapters.js';
 import { seedDb, freshDb, DEFAULT_TEMPLATES } from './seed.js';
 import * as I from './import.js';
 import * as G from './gdpr.js';
@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-01 #163';
+export const VERSION = '2027-01-01 #164';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -33,6 +33,8 @@ const invQueue = () => { const from = ecoReal() ? db.settings.economic?.invoiceF
 const ecoReal = () => !!(db.settings.economic?.enabled && cloud?.economic && member?.role === 'admin');
 /** Forfaldne fakturaer – ikke dem, hvor kunden har betalt kontant, og Jim blot mangler at registrere det. */
 const overdueLinks = () => { const t = todayIso(); const cash = new Set(S.cashToRegister(db).map((l) => l.id)); return liveLinks().filter((l) => l.status === 'bogført' && l.payment !== 'betalt' && l.dueDate && l.dueDate < t && !cash.has(l.id)); };
+/** Knapper, der kalder e-conomic. Spærret, så længe der ligger data fra en tidligere opsætning (S.economicLeftovers). */
+const ECO_ACTS = new Set(['approve', 'retry', 'book', 'syncPay', 'draftGone', 'creditRelease', 'ecoLink', 'ecoPush', 'undoReg']);
 const onlyDrafts = () => S.draftsOnly(db, ecoApi());
 const ecoApi = () => (ecoReal() ? new EconomicApi((op, p) => cloud.economic(op, p), db.settings.economic, cloud.invoiceLock ? { call: (fn, a) => cloud.invoiceLock(member.orgId, fn, a), visit: (id) => cloud.visitRow(member.orgId, id) } : null) : eco);
 function setDb(nd) { db = nd; db.customerNotes ||= []; db.mock ||= { economic: {}, sms: {} }; eco = new MockEconomic(db.mock.economic); sms = new MockSms(db.mock.sms); }
@@ -2298,6 +2300,7 @@ document.addEventListener('click', async (e) => {
   const b = e.target.closest('[data-act]'); if (!b) return;
   const id = b.dataset.id; const act = b.dataset.act;
   if (b.tagName === 'A') e.preventDefault();
+  if (ECO_ACTS.has(act) && ecoReal() && S.economicLeftovers(db)) return alert('Der ligger data fra en tidligere e-conomic-opsætning. Ryd dem først under Admin → e-conomic. Intet er sendt.');
   try {
     switch (act) {
       case 'back': ui.customer = null; break;
@@ -2530,9 +2533,10 @@ document.addEventListener('click', async (e) => {
       case 'ivCreate': { const code = await cloud.createInvite(member.orgId, document.getElementById('ivRole').value, document.getElementById('ivEmp').value, null); S.audit(db, ui.user.id, 'user.invite', document.getElementById('ivEmp').value);
         openDlg(`<h2>Invitationskode</h2><p style="font-size:30px;font-weight:700;letter-spacing:3px" class="code">${esc(code)}</p><p class="small">Giv koden til medarbejderen. De åbner <b>${esc(location.origin + location.pathname)}</b>, opretter en bruger og indtaster koden.</p>`, null, 'Luk'); return cloudCard(); }
       case 'ecoRetry': ui._ecoOpts = null; return ecoCard();
-      case 'ecoSame': db.settings.economic.agreementNumber = ui._ecoAg; S.audit(db, ui.user.id, 'economic.agreement', ui._ecoAg); save(); return ecoCard();
-      case 'ecoSwitch': { if (!confirm('Skift til det nye regnskab? Tag gerne en backup først (Admin → Download backup).')) return;
-        const r = S.switchEconomicAgreement(db, ui.user, ui._ecoAg); ui._ecoOpts = null; save(); toast(`Skiftet – ${r.links} gamle fakturaer arkiveret. Vælg opsætningen og slå fakturering til.`); return ecoCard(); }
+      case 'ecoSwitch': { if (!confirm('Start forfra med dette regnskab? Gamle fakturaer arkiveres, og kundenumre i e-conomic glemmes. Tag gerne en backup først (Admin → Download backup).')) return;
+        // synk før og efter: andre enheders fakturaer og koblinger skal med i oprydningen, og de skal have resultatet
+        if (syncer) { await doSync(true); if (syncInfo.status !== 'ok') return alert('Appen kunne ikke synkronisere, så der er ikke ryddet. Prøv igen, når der er forbindelse.'); }
+        const r = S.switchEconomicAgreement(db, ui.user, ui._ecoAg); ui._ecoOpts = null; await save(); if (syncer) await doSync(true); toast(`Ryddet – ${r.links} gamle fakturaer arkiveret, ${r.customers} kundenumre glemt.`); return ecoCard(); }
       case 'ivDel': await cloud.deleteInvite(id); return cloudCard();
       case 'cmRemove': if (!confirm('Fjern brugerens adgang til firmaets data?')) return; await cloud.removeMember(member.orgId, id); S.audit(db, ui.user.id, 'user.remove', id); return cloudCard();
       case 'cfSave': { const url = document.getElementById('cfUrl').value.trim(), key2 = document.getElementById('cfKey').value.trim(); if (!/^https:\/\/.+/.test(url) || !key2) return toast('Udfyld URL og nøgle');
@@ -2836,7 +2840,7 @@ function thisDevice() {
 /** Automatik (kun admin, kun når e-conomic er slået til, kun på én enhed): fakturér færdigmeldte besøg og hent betalingsstatus. */
 let autoBusy = false;
 async function autoEconomic() {
-  if (autoBusy || !ecoReal() || gate || !navigator.onLine) return; autoBusy = true;
+  if (autoBusy || !ecoReal() || gate || !navigator.onLine || S.economicLeftovers(db)) return; autoBusy = true; // en tidligere opsætning skal ryddes først
   try {
     if (!db.settings.economic.autoFrom) { db.settings.economic.autoFrom = new Date().toISOString(); await save(); } // allerede slået til før denne version
     if (!S.mayRunAuto(db.settings, thisDevice())) return; // kun på den valgte automatik-enhed (#117 R3) – også betalingsstatus
@@ -2894,22 +2898,26 @@ async function ecoCard() {
   if (member.role !== 'admin') { el.innerHTML = head + '<p class="small mute">Kun admin.</p>'; return; }
   el.innerHTML = head + '<p class="small mute">Forbinder …</p>';
   let info, opts;
-  try { info = await cloud.economic('ping'); opts = ui._ecoOpts || (ui._ecoOpts = await cloud.economic('options')); }
+  try { info = await cloud.economic('ping', { app: ECO_APP }); opts = ui._ecoOpts || (ui._ecoOpts = await cloud.economic('options', { app: ECO_APP })); }
   catch (e) { el.innerHTML = head + `<p class="warn-t">${esc(e.message)}</p><p class="small">Opsætning: se <b>vindue/supabase/OPSÆTNING.md → e-conomic</b>. Fakturering kører i øve-udgave, indtil forbindelsen virker.</p><button data-act="ecoRetry">Prøv igen</button>`; return; }
   const sel = (key, list, label, fmt = (x) => `${x.id} · ${x.name}`) => `<label><span>${label}</span><select data-eco="${key}"><option value="">– vælg –</option>${list.map((x) => `<option value="${esc(x.id)}" ${String(cfg[key] ?? '') === String(x.id) ? 'selected' : ''}>${esc(fmt(x))}</option>`).join('')}</select></label>`;
   // nyt regnskab? (fx skift fra prøveregnskab til det rigtige) – gamle fakturaer og kundenumre må ikke blandes med det nye
   const ag = String(info.agreementNumber || '');
-  if (ag && !cfg.agreementNumber) { cfg.agreementNumber = ag; save(); } // første gang: det regnskab, appen allerede bruger (prøveregnskabet) huskes
-  if (ag && cfg.agreementNumber !== ag) {
+  if (ag && S.confirmAgreement(db, ag)) save(); // helt ny opsætning uden gamle data
+  const known = cfg.confirmedAgreement || cfg.agreementNumber;
+  if (ag && known && known !== ag) {
     const n = db.invoiceLinks.filter((l) => !l.archived).length; ui._ecoAg = ag;
-    el.innerHTML = head + `<div class="warnbox"><b>Forbundet til ${esc(info.company || '')} (aftale ${esc(ag)})</b>${cfg.agreementNumber ? ` – før: aftale ${esc(cfg.agreementNumber)}` : ''}.<br>
+    el.innerHTML = head + `<div class="warnbox"><b>Forbundet til ${esc(info.company || '')} (aftale ${esc(ag)})</b> – før: aftale ${esc(known)}.<br>
       Er det dit <b>rigtige regnskab</b>? Så skal appen skifte: ${n} fakturaer fra det gamle regnskab arkiveres (vises ikke og hentes ikke status på), kundernes numre i e-conomic glemmes (de kobles eller oprettes i det nye regnskab, første gang de faktureres), opsætningen skal vælges igen, og automatisk fakturering starter først, når du slår den til – kun besøg færdigmeldt derefter faktureres (dem før har SkvizBiz faktureret).
-      <div class="row" style="margin-top:8px"><button class="pri" data-act="ecoSwitch">Ja, skift til dette regnskab</button><button data-act="ecoSame">Nej – det er samme regnskab som før</button></div></div>`;
+      <div class="row" style="margin-top:8px"><button class="pri" data-act="ecoSwitch">Ja, skift til dette regnskab</button></div></div>`;
     return;
   }
   const need = ['layout', 'paymentTerms', 'vatZone', 'customerGroup', 'product'];
+  const left = S.economicLeftovers(db); ui._ecoAg = ag;
   const missing = need.filter((k) => !cfg[k]); const freeC = db.customers.filter((c) => !c.deleted && D.isVatFree(c)); const freeOk = cfg.vatZoneFree && String(cfg.vatZoneFree) !== String(cfg.vatZone);
   el.innerHTML = head + `<p class="small">✓ Forbundet til <b>${esc(info.company || '')}</b> (aftale ${esc(info.agreementNumber)})</p>
+    ${left ? `<div class="warnbox"><b>Der ligger data fra en tidligere opsætning:</b> ${left.links} fakturaer og ${left.customers} kundenumre. Er de fra et prøveregnskab, så ryd dem, før du fakturerer i ${esc(info.company || 'dette regnskab')}: fakturaerne arkiveres, kundenumrene i e-conomic glemmes, og opsætningen herunder vælges igen. Kunder, aftaler og besøg i appen ændres ikke, og intet slettes i e-conomic.
+      <div class="row" style="margin-top:8px"><button class="pri" data-act="ecoSwitch">Ryd, og start forfra med dette regnskab</button></div></div>` : ''}
     <div class="grid">${sel('customerGroup', opts.customerGroups, 'Kundegruppe for nye kunder')}${sel('paymentTerms', opts.paymentTerms, 'Betalingsbetingelse')}${sel('vatZone', opts.vatZones, 'Momszone')}${freeC.length || cfg.vatZoneFree ? sel('vatZoneFree', opts.vatZones, 'Momszone til momsfri kunder') : ''}
     ${sel('layout', opts.layouts, 'Fakturalayout')}${sel('product', opts.products, 'Vare på fakturalinjer', (x) => `${x.id} · ${x.name}`)}</div>
     ${freeC.length ? `<p class="${freeOk ? 'small mute' : 'warnbox small'}">${freeC.length} momsfri ${freeC.length === 1 ? 'kunde' : 'kunder'}: ${freeC.slice(0, 20).map((c) => `<a href="#" data-cust="${c.id}">${esc(c.name)}</a>`).join(', ')}${freeC.length > 20 ? ' …' : ''}. ${freeOk ? 'De faktureres med momszonen til momsfri kunder.' : '<b>De kan ikke faktureres, før du har valgt en momszone uden moms til dem.</b>'} Skal en kunde have moms på, så sæt flueben ved "Momspligtig" på kundekortet.</p>` : ''}
@@ -2919,7 +2927,7 @@ async function ecoCard() {
         <div class="grid">${ds.map((d) => `<label><span>${d} dage (${cnt[d]} kunder)</span><select data-term="${d}"><option value="">Standard</option>${opts.paymentTerms.map((x) => `<option value="${esc(x.id)}" ${String(cfg.termByDays?.[d] ?? '') === String(x.id) ? 'selected' : ''}>${esc(x.id + ' · ' + x.name)}</option>`).join('')}</select></label>`).join('')}</div>`; })()}
     <h3>Bogføring</h3><label class="small"><input type="checkbox" data-eco="autoBook" ${cfg.autoBook === true ? 'checked' : ''}> Appen bogfører selv fakturaerne (ellers <b>kun kladder</b>, som du bogfører i e-conomic)</label><br>
     <label class="small"><input type="checkbox" data-eco="sendEmail" ${cfg.sendEmail === false ? '' : 'checked'}> Send fakturaen pr. mail ved bogføring (kunder med e-mail og fakturatype "Email")</label><br>
-    <label class="small"><input type="checkbox" data-eco="enabled" ${cfg.enabled ? 'checked' : ''} ${missing.length ? 'disabled' : ''}> <b>Brug e-conomic til fakturering</b>${missing.length ? ' – udfyld felterne ovenfor først' : ''}</label>
+    <label class="small"><input type="checkbox" data-eco="enabled" ${cfg.enabled ? 'checked' : ''} ${!cfg.enabled && (missing.length || left) ? 'disabled' : ''}> <b>Brug e-conomic til fakturering</b>${!cfg.enabled && left ? ' – ryd den tidligere opsætning ovenfor først' : missing.length ? ' – udfyld felterne ovenfor først' : ''}</label>
     ${cfg.autoFrom ? `<p class="small">Automatisk fakturering af besøg færdigmeldt efter <b>${fmtTs(cfg.autoFrom)}</b>. ${cfg.invoiceFrom ? 'Ældre besøg er faktureret i SkvizBiz og vises ikke i faktureringskøen.' : 'Ældre besøg kan faktureres manuelt under Fakturering.'}</p>` : ''}<p class="small mute">Når den er slået til, laver "Fakturering" ${cfg.autoBook === true ? 'rigtige fakturaer' : 'kladder'} i e-conomic. Nye kunder oprettes med samme kundenummer som i appen. Findes nummeret eller navnet allerede, vælger du kunden selv, og eksisterende kundekort ændres kun, når du beder om det. Kontant registrerer du selv i e-conomic.</p>
     <div class="row"><button data-act="ecoRetry">Genindlæs lister</button></div>`;
   el.querySelectorAll('[data-term]').forEach((x) => (x.onchange = () => { cfg.termByDays ||= {}; if (x.value) cfg.termByDays[x.dataset.term] = Number(x.value); else delete cfg.termByDays[x.dataset.term];

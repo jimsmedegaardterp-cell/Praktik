@@ -7,7 +7,7 @@ import { seedDb } from '../../js/seed.js';
 import { invoiceLock } from './invoice-lock.mjs';
 
 export const admin = { id: 'u1', role: 'admin', employeeId: 'e1' };
-export const cfg = { layout: 21, paymentTerms: 1, vatZone: 1, customerGroup: 1, product: '1', enabled: true };
+export const cfg = { layout: 21, paymentTerms: 1, vatZone: 1, customerGroup: 1, product: '1', enabled: true, confirmedAgreement: '1' };
 const r2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 
 /** Falsk e-conomic-REST: kunder, kladder og bogførte. Momszone 2 er uden moms. Moms afrundes PR. LINJE (kontrast til appens skøn af summen × 1,25). */
@@ -49,7 +49,8 @@ export function serve(rest, lock = rest.lock) {
   const Deno = { env: { get: (k) => ({ SUPABASE_URL: 'x', SUPABASE_ANON_KEY: 'x', ECONOMIC_APP_SECRET: 'falsk', ECONOMIC_GRANT: 'falsk' })[k] }, serve: (h) => (handler = h) };
   const createClient = () => ({ auth: { getUser: async () => ({ data: { user: { id: 'u' } } }) }, from: () => ({ select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: { org_id: 'o', role: 'admin' } }) }) }) }), rpc: async (fn, { o, ...args }) => { if (fn === 'is_admin') return { data: true }; if (!lock) return { error: { code: 'PGRST202', message: 'Could not find the function' } }; return { data: lock[fn](args) }; } });
   new Function('Deno', 'createClient', 'fetch', js)(Deno, createClient, rest.fetch);
-  return async (op, p = {}) => { const r = await (await handler(new Request('http://x', { method: 'POST', body: JSON.stringify({ op, ...p }) }))).json(); if (!r.ok) throw new Error(r.error); return r.data; };
+  // direkte kald i testene sker som standard fra en app, der er bekræftet til regnskabet (EconomicApi sender altid selv sit aftalenummer)
+  return async (op, p = {}) => { const r = await (await handler(new Request('http://x', { method: 'POST', body: JSON.stringify({ op, app: 164, agreement: '1', ...p }) }))).json(); if (!r.ok) throw new Error(r.error); return r.data; };
 }
 export function setup(over = {}) {
   const db = seedDb('2026-11-02'); db.settings.economic = { ...cfg, ...over }; const rest = fakeRest(); const call = serve(rest); const api = new EconomicApi(call, db.settings.economic);

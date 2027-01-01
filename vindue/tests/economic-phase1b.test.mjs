@@ -44,7 +44,7 @@ test('fare 10: samme navn under et andet nummer → kobling; "opret ny" laver é
 });
 
 test('fare 10: to kunder i appen med samme navn, hvor den ene allerede er koblet → den anden oprettes uden spørgsmål', async () => {
-  const { db, rest, api, v, c } = setup(); const twin = db.customers.find((x) => x !== c); Object.assign(twin, { name: c.name, economicNumber: 88, economicSynced: true });
+  const { db, rest, api, v, c } = setup(); const twin = db.customers.find((x) => x !== c); Object.assign(twin, { name: c.name, economicNumber: 88, economicSynced: true, economicAgreement: '1' });
   rest.st.customers[88] = other({ customerNumber: 88, name: c.name }); done(db, v);
   const [l] = await S.approveInvoices(db, admin, [v.id], api); assert.equal(l.status, 'kladde'); assert.equal(c.economicNumber, 1234);
   await assert.rejects(S.linkCustomer(db, admin, c.id, { number: 88 }, api), /allerede koblet/);
@@ -59,7 +59,7 @@ test('kompatibilitet: ny app mod gammel serverfunktion → ukendt kunde standses
   const { db, rest, call, v, c } = setup(); done(db, v); const ops = [];
   const old = new EconomicApi((op, p) => { ops.push(op); if (['findCustomer', 'createCustomer', 'updateCustomer', 'createInvoiceDraft', 'releaseReference'].includes(op)) throw new Error('Ukendt handling'); return call(op, p); }, db.settings.economic);
   const [l] = await S.approveInvoices(db, admin, [v.id], old); assert.equal(l.status, 'fejl'); assert.match(l.error, /nye serverfunktion/); assert.ok(!ops.includes('upsertCustomer')); assert.equal(rest.writes().length, 0);
-  rest.st.customers[1234] = other({ name: c.name }); Object.assign(c, { economicNumber: 1234, economicSynced: true });
+  rest.st.customers[1234] = other({ name: c.name }); Object.assign(c, { economicNumber: 1234, economicSynced: true, economicAgreement: '1' });
   await S.retryInvoice(db, admin, l.id, old); assert.equal(l.status, 'fejl'); assert.match(l.error, /låsen mod dobbeltfakturering mangler/); assert.ok(!ops.includes('createDraft')); assert.equal(rest.writes().length, 0);
 });
 
