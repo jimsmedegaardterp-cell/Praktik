@@ -22,6 +22,16 @@ import { km, optimize } from './dayplan.js';
 
 export const DEFAULTS = { horizonDays: 112, phase: 'off', phaseCost: 15, windowBack: 4, windowFwd: 10, minDay: 300, maxDay: 450, underW: 0, early: 0.02, emptyDay: 0, gap: 60, gapDays: 5, shortW: 0.8, factor: 1, moveCost: 10, routeMoveCost: 30, timeMs: 4000, saMs: 0 };
 const legMin = (a, b, f) => { const k = km(a, b); return k == null ? 0 : (k * 1.3) / 50 * 60 * f; };
+/** Et bens nøgle: koordinaterne på de to ender (samme ben begge veje). Rettes en adresses koordinater, gælder den gamle tid ikke længere. */
+export const ptKey = (p) => (p?.lat != null ? p.lat + ',' + p.lng : null);
+export const legKey = (a, b) => (a < b ? a + '|' + b : b + '|' + a);
+const legBin = (e) => (e < 1 ? 0 : e < 4 ? 1 : 2);
+/** Hvor meget Google i snit ligger over skønnet for korte, mellem og lange ben – lægges på de ben, Google ikke er spurgt om, så søgningen ikke foretrækker dem. */
+export function legBias(legs, factor) {
+  const sum = [0, 0, 0], n = [0, 0, 0]; const pt = (k) => { const [lat, lng] = k.split(',').map(Number); return { lat, lng }; };
+  for (const [k, g] of Object.entries(legs)) { const [a, b] = k.split('|').map(pt); const e = legMin(a, b, factor); if (!(e > 0)) continue; const i = legBin(e); sum[i] += g - e; n[i]++; }
+  return sum.map((s, i) => (n[i] >= 10 ? Math.max(0, s / n[i]) : 0));
+}
 /** Strafpoint for en dags samlede minutter (0 = fridag, ingen straf). */
 export function dayPenalty(T, o = DEFAULTS) {
   if (T <= 0) return o.emptyDay ?? 0; // tom hverdag
@@ -189,6 +199,8 @@ export function buildProblem(db, opts = {}) {
 function makeState(P) {
   const n = P.pts.length; const f = P.opts.factor; const M = new Float32Array(n * n);
   for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) M[i * n + j] = i === j ? 0 : legMin(P.pts[i], P.pts[j], f);
+  const { legs, legBias } = P.opts; // Googles tider (se refine). Aldrig under skønnet: kalenderens kontrol før Gennemfør måler med skønnet, så begge mål skal holde
+  if (legs) { const k = P.pts.map(ptKey); for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) { const e = M[i * n + j]; if (!(e > 0)) continue; const g = legs[legKey(k[i], k[j])]; M[i * n + j] = g != null ? Math.max(e, g) : e + (legBias?.[legBin(e)] ?? 0); } }
   const dist = (i, j) => (i < 0 || j < 0 || (i === 0 && !P.pts[0]) || (j === 0 && !P.pts[0]) ? 0 : M[i * n + j]);
   const idx = new Map(P.dates.map((d, i) => [d, i])); const ix = (d) => idx.get(d) ?? Math.round(D.diffDays(P.start, d) * 5 / 7);
   const fri = new Set(P.fri); const days = new Map(P.dates.map((d) => [d, { tour: [], work: 0, drive: 0, idx: ix(d), fri: fri.has(d) }]));
@@ -237,6 +249,7 @@ export function runOptimizer(P, { seed = 1, now = () => Date.now() } = {}) {
   for (const it of P.items) for (const c of it.cur) { const dy = S.day(c.date); dy.tour.push({ pt: c.pt, min: c.min, item: it.key }); dy.work += c.min; }
   for (const dy of S.days.values()) reorder(S, dy);
   const before = summary(S, o);
+  const warm = new Map(o.init || []); // start fra et tidligere forslag (key → forskydning) i stedet for fra kalenderen
   let rnd = seed >>> 0 || 1; const rand = () => ((rnd = (rnd * 1664525 + 1013904223) >>> 0) / 4294967296);
   /** Fjern alle stop for nøglerne (husk positioner, så genindsættelse giver præcis samme ture). */
   const itemByKey = new Map(P.items.map((it) => [it.key, it]));
@@ -262,6 +275,7 @@ export function runOptimizer(P, { seed = 1, now = () => Date.now() } = {}) {
     if (o.gap) { const aff = S.affected([...ov.keys()]); s += S.gapSum(aff, ov) - S.gapSum(aff); }
     return s; };
   const place = (key, occ) => { for (const c of occ) { const dy = S.day(c.date); const { cost, at } = insertCost(S, dy.tour, c.pt); dy.tour.splice(at, 0, { pt: c.pt, min: c.min, item: key }); dy.drive += cost; dy.work += c.min; } };
+  for (const it of P.items) { const c = warm.has(it.key) && it.cands.find((x) => x.shift === warm.get(it.key)); if (c) { removeKeys(new Set([it.key])); place(it.key, c.occ); choice.set(it.key, c); } }
   // naboer (≤ nearMin minutters kørsel) – til samlede flytninger, så en hel klynge kan skifte dag
   const nearMin = o.nearMin ?? 6; const nb = new Map();
   if (!P.items.some((x) => x.isRoute)) for (const a of P.items) { if (a.pt < 0 || !a.cands.length) continue;
@@ -424,6 +438,24 @@ export function evaluate(P, moves) {
   return summary(S, o);
 }
 
+/** Kvittering for det forslag, der er valgt lige nu: hvor mange dage er målt med Google, og hvor mange er over maks.? googleMin(dato) → minutter eller null (ikke målt). */
+export function googleReceipt(P, ev, googleMin) {
+  const out = { days: 0, missing: 0, over: 0, drive: 0 };
+  for (const [d, x] of Object.entries(ev.perDate)) { if (d > P.end) continue; out.days++; const g = googleMin(d); if (g == null) { out.missing++; continue; } out.drive += g; if (x.work + g > P.opts.maxDay + 0.5) out.over++; }
+  return out;
+}
+/** Dagens forskellige stop (ét pr. sted), eller null, hvis bare ét besøg hverken har koordinater eller adresse: så ville en måling kun dække en del af dagen. */
+export function distinctStops(stops, pointOf) {
+  const out = new Map(); for (const x of stops) { const p = pointOf(x); const k = ptKey(p) || p?.street?.trim(); if (!k) return null; out.set(k, p); }
+  return [...out.values()];
+}
+/** Alle dages stop på én gang: dato → stop (som dayStops). */
+export function stopsByDate(P, moves) {
+  const chosen = new Map(moves.map((m) => [m.key, m])); const out = new Map(); const add = (d, x) => { if (!out.has(d)) out.set(d, []); out.get(d).push(x); };
+  for (const x of P.fixed) add(x.date, { visitId: x.visitId, min: x.min });
+  for (const it of P.items) { const m = chosen.get(it.key); const c = m && it.cands.find((k) => k.routeId === m.toRoute && k.shift === m.shift); for (const x of c ? c.occ : it.cur) add(x.date, { addressId: x.addressId, min: x.min }); }
+  return out;
+}
 /** Stoppene (adresse-id'er og minutter) på en dato efter de valgte flytninger – bruges til kontrol med Google. */
 export function dayStops(P, moves, date) {
   const chosen = new Map(moves.map((m) => [m.key, m])); const out = [];
@@ -482,7 +514,7 @@ export function problemFor(db, opts, { routeShifts } = {}) {
 /** Fingeraftryk af et problem: alt motoren bygger forslaget på (aftaler, besøg, rytmer, koordinater, lukkedage, indstillinger) –
  *  men ikke beregningstid/seed. Samme fingeraftryk ⇔ motoren ser præcis de samme data. Tages FØR søgningen (den ændrer ikke data, men for en sikkerheds skyld). */
 export function problemHash(P) {
-  const { saMs, timeMs, seed, ...o } = P.opts || {};
+  const { saMs, timeMs, seed, init, lnsT0, ...o } = P.opts || {};
   const str = JSON.stringify({ ...P, opts: o }, (k, v) => (v instanceof Map ? { M: [...v.entries()] } : v instanceof Set ? { S: [...v] } : v));
   let h = 0x811c9dc5; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); }
   return (h >>> 0).toString(36) + ':' + str.length;
@@ -492,6 +524,31 @@ export const score = (res) => res.after.objective + res.moves.reduce((a, m) => a
 export function optimizeFree(db, opts, { now } = {}) {
   const P = problemFor(db, opts); const fp = problemHash(P); const r = runOptimizer(P, { now, seed: opts.seed ?? 1 });
   return { P, fp, routeShifts: {}, routeMoves: [], moves: r.moves, before: r.before, after: r.after };
+}
+/**
+ * Efterregn et forslag med rigtige køretider: mål alle dage, lær benenes tider, og søg kort videre fra forslaget, til ingen dag er over maks. – højst `rounds` gange.
+ * first = { P, moves, after, … } · solve({ legs, legBias, init, lnsT0 }) → nyt forslag · measure(stops, dato) → { min, legs: [[nøgle, min]] }; min = null: dagen kan ikke måles (tælles i missing).
+ * Dage, der allerede er over maks. med motorens eget mål (fx manuelle besøg), kan søgningen ikke rette; de udløser ikke en ny runde.
+ * Returnerer det bedste MÅLTE forslag: færrest umålte dage, så færrest minutter over maks., derefter mindst samlet pris. Fejler eller stoppes det undervejs, gælder det bedste målte (eller det første, umålt).
+ */
+export async function refine(first, { solve, measure, rounds = 4, onStep = () => {} }) {
+  const legs = {}, seen = new Map(); let cur = first, best = null, error = null, r = 0; const bin = (k, m) => { const x = (seen.get(k) || seen.set(k, [0, 0]).get(k)); x[0] += m; x[1]++; legs[k] = x[0] / x[1]; };
+  const done = new Set();
+  for (; ; r++) {
+    const max = cur.P.opts.maxDay; const google = {}; let over = 0, drive = 0, todo = 0, missing = 0;
+    try {
+      const ds = Object.entries(cur.after.perDate).filter(([d]) => d <= cur.P.end); const at = stopsByDate(cur.P, cur.moves);
+      const ms = []; for (let i = 0; i < ds.length; i += 4) { onStep({ round: r, i, n: ds.length, cur }); ms.push(...await Promise.all(ds.slice(i, i + 4).map(([d]) => measure(at.get(d) || [], d)))); }
+      for (const [i, [d, x]] of ds.entries()) { const m = ms[i]; if (m.min == null) { missing++; continue; } google[d] = m.min; drive += m.min;
+        for (const [k, min] of m.legs) { const id = m.id + '#' + k; if (m.id == null || !done.has(id)) { if (m.id != null) done.add(id); bin(k, min); } }
+        const o = x.work + m.min - max; if (o > 0.5) { over += o; if (x.work + x.drive <= max + 1) todo++; } }
+    } catch (e) { error = e; break; }
+    const cand = { ...cur, google, missing, overMin: over, googleDrive: drive, round: r }; if (!best || missing < best.missing || (missing === best.missing && (over < best.overMin - 0.5 || (Math.abs(over - best.overMin) <= 0.5 && drive < best.googleDrive)))) best = cand;
+    if (!todo || r >= rounds) break;
+    onStep({ round: r + 1, solving: true, cur: best });
+    try { cur = await solve({ legs: { ...legs }, legBias: legBias(legs, cur.P.opts.factor), init: cur.moves.map((m) => [m.key, m.shift]), lnsT0: 3 }); } catch (e) { error = e; break; }
+  }
+  return { ...(best || first), rounds: r, error };
 }
 export function optimizeAll(db, opts, { routeShifts, now } = {}) {
   if (opts.mode === 'free') return optimizeFree(db, opts, { now });

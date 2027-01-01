@@ -108,8 +108,11 @@ export async function googleRoute(key, { origin, destination, intermediates, opt
   const j = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error('Google Maps: ' + (j.error?.message || res.status));
   const r = j.routes?.[0]; if (!r) throw new Error('Google Maps fandt ingen rute');
-  const order = r.optimizedIntermediateWaypointIndex?.length && r.optimizedIntermediateWaypointIndex[0] !== -1 ? r.optimizedIntermediateWaypointIndex : intermediates.map((_, k) => k);
-  return { order, legs: (r.legs || []).map((l) => ({ sec: parseInt(String(l.duration || '0'), 10), m: l.distanceMeters || 0 })), polyline: r.polyline?.encodedPolyline || null };
+  const n = intermediates.length; const got = r.optimizedIntermediateWaypointIndex; const known = got?.length && got[0] !== -1; const order = known ? got : intermediates.map((_, k) => k);
+  const legs = (r.legs || []).map((l) => ({ sec: /^\d+(\.\d+)?s$/.test(l.duration) ? parseInt(l.duration, 10) : null, m: l.distanceMeters || 0 })); // null = ikke oplyst ("0s" er en rigtig tid)
+  // complete: svaret dækker hele turen. Mangler rækkefølgen, selv om der er bedt om den, kan benene ikke knyttes til de rigtige stop
+  const complete = legs.length === n + 1 && legs.every((l) => l.sec != null) && (!body.optimizeWaypointOrder || (!!known && got.length === n && new Set(got).size === n && got.every((k) => Number.isInteger(k) && k >= 0 && k < n)));
+  return { order, complete, legs, polyline: r.polyline?.encodedPolyline || null };
 }
 /**
  * Google for en hel dag. stops er allerede i en god lokal rækkefølge. Deles i sammenhængende bidder (≤ 24 stop):
@@ -118,7 +121,7 @@ export async function googleRoute(key, { origin, destination, intermediates, opt
  */
 export async function googleDay(key, { start, end, stops, optimize: opt }, fetchFn = fetch) {
   const back = end !== undefined ? end : start; // end: undefined = tilbage til start, null = slut ved sidste stop, punkt = slut dér
-  const order = []; const legs = []; const polylines = []; const size = 24;
+  const order = []; const legs = []; const polylines = []; const size = 24; let complete = true;
   let from = start || stops[0]; let i = start ? 0 : 1; if (!start) order.push(0);
   while (i < stops.length) {
     const idx = [...Array(Math.min(size, stops.length - i)).keys()].map((k) => i + k);
@@ -127,11 +130,14 @@ export async function googleDay(key, { start, end, stops, optimize: opt }, fetch
     if (last && back) { dest = back; inter = idx; } else { dest = stops[idx[idx.length - 1]]; inter = idx.slice(0, -1); }
     const r = await googleRoute(key, { origin: from, destination: dest, intermediates: inter.map((k) => stops[k]), optimize: opt }, fetchFn);
     order.push(...r.order.map((k) => inter[k])); if (!(last && back)) order.push(idx[idx.length - 1]);
-    legs.push(...r.legs); if (r.polyline) polylines.push(r.polyline);
+    legs.push(...r.legs); complete &&= r.complete; if (r.polyline) polylines.push(r.polyline);
     from = stops[order[order.length - 1]]; i += idx.length;
   }
-  return { order, legs, polylines };
+  return { order, legs, polylines, complete };
 }
+
+/** Dækker Googles svar hele dagen? Alle delsvar er fuldstændige (complete), hvert af de n stop præcis én gang, og ét ben mere end stop (fra start og hjem igen) med en gyldig tid. */
+export const completeDay = (r, n) => r?.complete === true && r.order?.length === n && new Set(r.order).size === n && r.order.every((i) => Number.isInteger(i) && i >= 0 && i < n) && r.legs?.length === n + 1 && r.legs.every((l) => Number.isFinite(l.sec) && l.sec >= 0);
 
 /* ---------------- Koordinater for adresser (via Routes API – samme nøgle) ----------------
  * computeRoutes med adresser som stop returnerer start/slut-koordinat for hvert ben → op til 26 adresser pr. kald.
