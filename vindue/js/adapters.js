@@ -77,12 +77,18 @@ export function splitAddress(street = '') {
  * Rigtig e-conomic via serverfunktionen i Supabase. Samme grænseflade som MockEconomic (+ opslag).
  *   call(op, params) → serverfunktionen; cfg = db.settings.economic (layout, betalingsbetingelse, momszone, vare …)
  */
+/** Første version, der sender aftalenummeret med. Serverfunktionen afviser ældre apps helt, også forbindelsestesten, som de bruger, før de rører databasens lås. */
+export const ECO_APP = 164;
 export class EconomicApi {
   /** lock (kun med fælles database): { call(fn, args) → databasens låsefunktioner, visit(id) → besøget, som det står på serveren } */
   constructor(call, cfg, lock = null) {
     // hvert kald bærer aftalenummeret på det regnskab, appen er bekræftet til. Serveren afviser alt, når nøglen hører til et andet (eller appen er ældre og ikke sender det)
-    this.call = (op, p = {}) => call(op, op === 'ping' || op === 'options' ? p : { ...p, agreement: this.agreement }); this.cfg = cfg || {}; this.real = true; this.lock = lock; }
-  get agreement() { return this.cfg.confirmedAgreement ?? null; }
+    // Nummeret fastlåses, når objektet laves: skifter opsætningen undervejs (synk), stopper handlingen i stedet for at sende gamle data med et nyt nummer eller mærke et svar forkert
+    this.cfg = cfg || {}; const start = this.cfg.confirmedAgreement ?? null; Object.defineProperty(this, 'agreement', { value: start, enumerable: true });
+    this.call = async (op, p = {}) => {
+      if (op === 'ping' || op === 'options') return call(op, { ...p, app: ECO_APP });
+      if ((this.cfg.confirmedAgreement ?? null) !== start) throw new Error('e-conomic-opsætningen blev ændret undervejs – prøv igen. Intet mere er sendt');
+      return call(op, { ...p, app: ECO_APP, agreement: start }); }; this.real = true; this.lock = lock; }
   ping() { return this.call('ping'); }
   options() { return this.call('options'); }
   /** Betalingsbetingelse i e-conomic for en kunde: kundens antal dage (fra SkvizBiz) → valgt betingelse; ellers standard. */

@@ -18,7 +18,7 @@ test('gammel opsætning med ny nøgle: intet når e-conomic, før der er ryddet;
   done(t.db, t.v); const [l] = await S.approveInvoices(t.db, admin, [t.v.id], t.api); assert.equal(l.status, 'fejl'); assert.match(l.error, /ikke bekræftet/); assert.equal(t.rest.writes().length, 0);
   const before = JSON.stringify([t.db.visits, t.db.agreements, t.db.addresses]); assert.deepEqual(S.switchEconomicAgreement(t.db, admin, 1), { links: 2, customers: 1 }); assert.equal(JSON.stringify([t.db.visits, t.db.agreements, t.db.addresses]), before); assert.equal(S.economicLeftovers(t.db), null);
   const e = t.db.settings.economic; assert.deepEqual([e.enabled, e.autoBook, e.confirmedAgreement, e.setInvoiceFrom, e.autoFrom, t.c.economicNumber], [false, false, '1', true, null, undefined]); choose(t.db);
-  const [n] = await S.approveInvoices(t.db, admin, [t.v.id], t.api); assert.equal(n.status, 'kladde', n.error); assert.deepEqual([n.agreement, t.c.economicAgreement], ['1', '1']); assert.equal(S.economicLeftovers(t.db), null);
+  await assert.rejects(t.api.findBooked('SV-x'), /ændret undervejs/); const api = new EconomicApi(t.call, e); const [n] = await S.approveInvoices(t.db, admin, [t.v.id], api); assert.equal(n.status, 'kladde', n.error); assert.deepEqual([n.agreement, t.c.economicAgreement], ['1', '1']); assert.equal(S.economicLeftovers(t.db), null);
 });
 
 test('i drift røres rigtige fakturaer og koblinger ikke: kun det, der hører til et andet regnskab, ryddes, og opsætningen beholdes', async () => {
@@ -50,4 +50,22 @@ test('nøglen skiftes igen: fortrydelse og fakturering mod det forkerte regnskab
 test('et kundenummer fra et andet regnskab bruges aldrig, heller ikke hvis en anden kunde har nummeret i det rigtige', async () => {
   const t = setup(); t.rest.st.customers[7] = { customerNumber: 7, name: 'En helt anden' }; Object.assign(t.c, { economicNumber: 7, economicSynced: true, economicAgreement: '2' }); done(t.db, t.v);
   const [l] = await S.approveInvoices(t.db, admin, [t.v.id], t.api); assert.equal(l.status, 'kladde', l.error); const d = Object.values(t.rest.st.drafts)[0]; assert.notEqual(d.customer.customerNumber, 7); assert.equal(t.c.economicNumber, d.customer.customerNumber); assert.equal(t.c.economicAgreement, '1');
+});
+
+const withLock = (t, call = t.call) => { const used = []; return { used, api: new EconomicApi(call, t.db.settings.economic, { call: async (fn, a) => { used.push(fn); return t.rest.lock[fn](a); }, visit: async () => null }) }; };
+
+test('fortryd uden bekræftet regnskab, eller fra en app før #164, rører hverken databasens lås eller registreringen', async () => {
+  const undo = (t, api) => S.undoReserved(t.db, admin, t.v.id, { economic: api, send: async () => true }); const status = (t) => t.db.visits.find((v) => v.id === t.v.id).status;
+  for (const confirmedAgreement of [undefined, null, '']) { const t = setup({ confirmedAgreement }); done(t.db, t.v); const { used, api } = withLock(t); await assert.rejects(undo(t, api), /ikke bekræftet/); assert.deepEqual(used, []); assert.equal(status(t), 'udfoert'); }
+  const old = setup(); done(old.db, old.v); const { used, api } = withLock(old, (op, p) => { const { app, agreement, ...rest } = p; return old.call(op, { ...rest, app: undefined, agreement: undefined }); }); await assert.rejects(undo(old, api), /for gammel/); assert.deepEqual(used, []); assert.equal(status(old), 'udfoert');
+  for (const app of [undefined, null, 0, 163, 'x']) for (const op of ['ping', 'options', 'book', 'createInvoiceDraft']) await assert.rejects(old.call(op, { app }), /for gammel/);
+  const ok = setup(); done(ok.db, ok.v); const l = withLock(ok); await undo(ok, l.api); assert.equal(status(ok), 'planlagt'); assert.ok(l.used.includes('invoice_reserve'), 'kontrol: med det rigtige regnskab virker det');
+});
+
+test('opsætningen skifter midt i en handling (synk): resten sendes ikke, og det, der nåede med, mærkes med det regnskab, handlingen begyndte i', async () => {
+  for (const at of ['findBooked', 'findDraft', 'findCustomer', 'createCustomer', 'createInvoiceDraft']) { const t = setup(); done(t.db, t.v); const ops = []; const real = t.call;
+    const api = new EconomicApi(async (op, p) => { ops.push([op, p.agreement]); const r = await real(op, p); if (op === at) t.db.settings.economic.confirmedAgreement = '2'; return r; }, t.db.settings.economic);
+    const [l] = await S.approveInvoices(t.db, admin, [t.v.id], api); assert.equal(ops.at(-1)[0], at, 'intet kald efter skiftet'); assert.ok(ops.every(([, a]) => a === '1')); assert.equal(l.agreement, '1');
+    if (at === 'createInvoiceDraft') assert.equal(l.status, 'kladde'); else { assert.equal(l.status, 'fejl'); assert.match(l.error, /ændret undervejs/); assert.equal(Object.keys(t.rest.st.drafts).length, 0); }
+    if (t.c.economicNumber && t.c.economicSynced) assert.equal(t.c.economicAgreement, '1'); assert.ok(S.economicLeftovers(t.db), 'hører ikke til det nye regnskab og spærrer'); }
 });

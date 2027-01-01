@@ -1,7 +1,7 @@
 // UI for prototypen. Al forretningslogik ligger i domain.js / services.js.
 import * as D from './domain.js';
 import * as S from './services.js';
-import { MockEconomic, EconomicApi, MockSms, mapsDirections, mapsRoute, smsLink, suggestOrder, routeKm } from './adapters.js';
+import { MockEconomic, EconomicApi, ECO_APP, MockSms, mapsDirections, mapsRoute, smsLink, suggestOrder, routeKm } from './adapters.js';
 import { seedDb, freshDb, DEFAULT_TEMPLATES } from './seed.js';
 import * as I from './import.js';
 import * as G from './gdpr.js';
@@ -2898,7 +2898,7 @@ async function ecoCard() {
   if (member.role !== 'admin') { el.innerHTML = head + '<p class="small mute">Kun admin.</p>'; return; }
   el.innerHTML = head + '<p class="small mute">Forbinder …</p>';
   let info, opts;
-  try { info = await cloud.economic('ping'); opts = ui._ecoOpts || (ui._ecoOpts = await cloud.economic('options')); }
+  try { info = await cloud.economic('ping', { app: ECO_APP }); opts = ui._ecoOpts || (ui._ecoOpts = await cloud.economic('options', { app: ECO_APP })); }
   catch (e) { el.innerHTML = head + `<p class="warn-t">${esc(e.message)}</p><p class="small">Opsætning: se <b>vindue/supabase/OPSÆTNING.md → e-conomic</b>. Fakturering kører i øve-udgave, indtil forbindelsen virker.</p><button data-act="ecoRetry">Prøv igen</button>`; return; }
   const sel = (key, list, label, fmt = (x) => `${x.id} · ${x.name}`) => `<label><span>${label}</span><select data-eco="${key}"><option value="">– vælg –</option>${list.map((x) => `<option value="${esc(x.id)}" ${String(cfg[key] ?? '') === String(x.id) ? 'selected' : ''}>${esc(fmt(x))}</option>`).join('')}</select></label>`;
   // nyt regnskab? (fx skift fra prøveregnskab til det rigtige) – gamle fakturaer og kundenumre må ikke blandes med det nye

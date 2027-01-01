@@ -214,7 +214,8 @@ Deno.serve(async (req) => {
     const ctx: Ctx = { rpc: async (name, args) => { const { data, error } = await sb.rpc(name, { o: m.org_id, ...args });
       if (error) throw new EcoError(/PGRST202|Could not find the function/i.test(`${error.code} ${error.message}`) ? 'Kør den nye schema.sql i Supabase – låsen mod dobbeltfakturering mangler' : 'Lås mod dobbeltfakturering: ' + error.message, 409); return data; } };
     const fn = Object.hasOwn(OPS, op) ? OPS[op] : undefined; if (!fn) throw new EcoError('Ukendt handling', 400);
-    // Alt andet end forbindelsestest og lister kræver, at appen er bekræftet til netop det regnskab, nøglen hører til. Apps før #164 sender intet og afvises
+    if (!(Number(p.app) >= 164)) throw new EcoError('Opdatér appen på denne enhed (genindlæs den) – den er for gammel til at bruge e-conomic. Intet er sendt'); // også ping: ældre apps henter aftalenummeret dér, før de bruger databasens lås
+    // Alt andet end forbindelsestest og lister kræver, at appen er bekræftet til netop det regnskab, nøglen hører til.
     if (op !== 'ping' && op !== 'options') {
       if (!p.agreement) throw new EcoError('Appen på denne enhed er ikke bekræftet til regnskabet – genindlæs appen, og se Admin → e-conomic. Intet er sendt');
       const a = await agreement(); if (String(p.agreement) !== a) throw new EcoError(`Nøglen i Supabase hører til aftale ${a}, men appen er sat op til aftale ${str(p.agreement, 20)} – se Admin → e-conomic. Intet er sendt`);

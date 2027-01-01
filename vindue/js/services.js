@@ -180,7 +180,8 @@ export async function undoReserved(db, user, visitId, { reason = '', economic, s
 }
 const HOLD = 'FORTRYD-', HOLDING = 'Registreringen er ved at blive fortrudt på en anden enhed – prøv igen om 10 minutter';
 const lockAgreement = async (economic) => { const n = (await economic.ping()).agreementNumber; if (!n) throw new Error('e-conomic oplyste ikke aftalenummeret');
-  if (economic.agreement != null && String(n) !== economic.agreement) throw new Error(`Nøglen i Supabase hører til aftale ${n}, men appen er sat op til aftale ${economic.agreement} – se Admin → e-conomic`); return String(n); };
+  if (economic.real && !economic.agreement) throw new Error('Appen er ikke bekræftet til regnskabet – se Admin → e-conomic');
+  if (economic.real && String(n) !== economic.agreement) throw new Error(`Nøglen i Supabase hører til aftale ${n}, men appen er sat op til aftale ${economic.agreement} – se Admin → e-conomic`); return String(n); };
 /**
  * Frigiv en fortrydelses reservation, så besøget kan faktureres (eller fortrydes) igen. Kun når besøget er registreret på ny efter netop den
  * fortrydelse, eller når serveren viser, at fortrydelsen aldrig blev til noget. → 'ok' | 'busy' | 'undone' (fortrudt på en anden enhed; besøget er hentet)
