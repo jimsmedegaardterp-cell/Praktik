@@ -53,9 +53,20 @@ test('kvittering: følger det valgte forslag – fravalg kræver ny måling, og 
 test('et besøg uden adresse eller et ufuldstændigt svar: dagen er ikke målt, og kvitteringen bliver ikke grøn', async () => {
   const P = { a: { lat: 57, lng: 10 }, b: { lat: 57, lng: 10 }, c: { lat: null, street: 'Vej 1, 9870 Sindal' }, d: {}, e: { lat: null, street: ' ' } }; const pts = (...ks) => O.distinctStops(ks, (k) => P[k]);
   assert.deepEqual(pts('a', 'b', 'c'), [P.b, P.c], 'samme sted tæller én gang; adresse uden koordinater kan Google finde'); assert.equal(pts('a', 'd'), null); assert.equal(pts('a', 'e'), null); assert.equal(pts('d'), null); assert.equal(O.distinctStops(['x'], () => undefined), null);
-  const L = (n) => Array.from({ length: n }, () => ({ sec: 60, m: 1 })); assert.ok(DP.completeDay({ order: [1, 0], legs: L(3) }, 2));
-  for (const r of [{ order: [0], legs: L(3) }, { order: [0, 0], legs: L(3) }, { order: [0, 2], legs: L(3) }, { order: [0, undefined], legs: L(3) }, { order: [0, 1], legs: L(2) }, { order: [0, 1], legs: [...L(2), { sec: NaN }] }, {}, null]) assert.equal(!!DP.completeDay(r, 2), false, JSON.stringify(r));
   const t = setup(); const first = await t.solve({}); const bad = Object.keys(first.after.perDate).filter((d) => d <= first.P.end)[3];
   const r = await O.refine(first, { solve: t.solve, measure: async (x, d) => (d === bad ? { min: null, legs: [], id: null } : { min: 0, legs: [], id: d }) }); assert.equal(r.error, null); assert.equal(r.missing, 1); assert.equal(r.google[bad], undefined);
   assert.equal(O.googleReceipt(r.P, r.after, (d) => r.google[d]).missing, 1);
+});
+
+test('Googles rå svar: mangler en køretid, et ben eller rækkefølgen, er dagen ikke målt; "0s" er en rigtig tid', async () => {
+  const st = { lat: 57, lng: 10 }, stops = (n) => Array.from({ length: n }, (_, i) => ({ lat: 57 + i / 100, lng: 10 }));
+  const ask = async (n, change = () => {}, optimize = true) => { let call = 0; const f = async (_, o) => { const b = JSON.parse(o.body), m = b.intermediates.length; const r = { legs: Array.from({ length: m + 1 }, () => ({ duration: '60s', distanceMeters: 1 })), optimizedIntermediateWaypointIndex: b.optimizeWaypointOrder ? [...Array(m).keys()].reverse() : [-1] }; change(r, call++); return { ok: true, json: async () => ({ routes: [r] }) }; };
+    const r = await DP.googleDay('k', { start: st, stops: stops(n), optimize }, f); return [DP.completeDay(r, n), DP.sumLegs(r.legs).sec, r]; };
+  for (const n of [1, 2, 5, 24, 25, 50]) { const [ok, sec] = await ask(n); assert.equal(ok, true, n + ' stop'); assert.equal(sec, (n + 1) * 60); }
+  assert.equal((await ask(3, () => {}, false))[0], true, 'ingen rækkefølge, når der ikke er bedt om den');
+  const zero = await ask(3, (r) => { r.legs[1].duration = '0s'; }); assert.deepEqual([zero[0], zero[1]], [true, 180]);
+  const bad = { 'køretid udeladt': (r) => { delete r.legs[1].duration; }, 'køretid null': (r) => { r.legs[1].duration = null; }, 'køretid ulæselig': (r) => { r.legs[1].duration = 'x'; }, 'ben mangler': (r) => { r.legs.pop(); }, 'ben for meget': (r) => { r.legs.push({ duration: '1s' }); }, 'ingen ben': (r) => { delete r.legs; },
+    'rækkefølge udeladt': (r) => { delete r.optimizedIntermediateWaypointIndex; }, 'rækkefølge -1': (r) => { r.optimizedIntermediateWaypointIndex = [-1]; }, 'rækkefølge for kort': (r) => { r.optimizedIntermediateWaypointIndex.pop(); }, 'samme stop to gange': (r) => { r.optimizedIntermediateWaypointIndex[0] = r.optimizedIntermediateWaypointIndex[1]; }, 'ukendt stop': (r) => { r.optimizedIntermediateWaypointIndex[0] = 99; } };
+  for (const [name, f] of Object.entries(bad)) { assert.equal((await ask(5, f))[0], false, name); assert.equal((await ask(50, (r, k) => { if (k === 1) f(r); }))[0], false, name + ' i anden del af en lang dag'); }
+  let flip = 0; assert.equal((await ask(50, (r) => { if (flip++ === 0) r.legs.pop(); else if (flip === 2) r.legs.push({ duration: '1s' }); }))[0], false, 'manglende og ekstra ben opvejer ikke hinanden');
 });
