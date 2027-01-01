@@ -1,0 +1,38 @@
+import test from 'node:test'; import assert from 'node:assert/strict';
+import * as O from '../js/optimizer.js'; import * as D from '../js/domain.js'; import * as DP from '../js/dayplan.js'; import { gen } from '../bench/gen.mjs';
+const ST = { lat: 57.4705, lng: 10.2005 }, START = '2027-01-06';
+/** Lille opdigtet datasæt og en efterlignet Google, der er 1 min. pr. ben og 20 % langsommere end skønnet. */
+function setup() {
+  D.setHolidayShift(START); const db = gen({ mode: 'random', scale: 0.35, durMul: 0.8, season: 0 }); const A = new Map(db.addresses.map((a) => [a.id, a])), V = new Map(db.visits.map((v) => [v.id, v]));
+  const opts = { mode: 'free', start: START, startPoint: ST, ignoreRouteIds: ['RT'], maxDay: 400, factor: 1, timeMs: 400, saMs: 700 };
+  const real = (a, b) => { const k = DP.km(a, b); return k ? 1 + (k * 1.3) / 50 * 60 * 1.2 : 0; };
+  const measure = async (stops) => { const ps = [...new Map(stops.map((x) => A.get(x.addressId || V.get(x.visitId).addressId)).map((p) => [O.ptKey(p), p])).values()]; const n = ps.length, P = [...ps, ST], c = (i, j) => real(P[i], P[j]);
+    const all = [n, ...DP.improveTour(DP.optimize(n, c, n), c, n), n]; const legs = []; let min = 0; for (let i = 1; i < all.length; i++) { const m = c(all[i - 1], all[i]); min += m; legs.push([O.legKey(O.ptKey(P[all[i - 1]]), O.ptKey(P[all[i]])), m]); } return { min, legs, id: ps.map(O.ptKey).sort().join() }; };
+  return { db, opts, measure, solve: async (x) => O.optimizeAll(db, { ...opts, ...x }) };
+}
+const overs = (r, g) => Object.entries(r.after.perDate).filter(([d, x]) => d <= r.P.end && x.work + g[d] > r.P.opts.maxDay + 0.5).length;
+
+test('efterregning med Google: dage, der kun holdt med skønnet, rettes – og skønnet holder stadig', async () => {
+  const t = setup(); const first = await t.solve({}); const at = O.stopsByDate(first.P, first.moves); const g0 = {}; for (const d of Object.keys(first.after.perDate)) g0[d] = (await t.measure(at.get(d))).min;
+  assert.ok(overs(first, g0) > 0, 'forudsætning: uden efterregning er der dage over maks.');
+  const r = await O.refine(first, t); assert.equal(r.error, null); assert.equal(overs(r, r.google), 0); assert.ok(r.round >= 1);
+  // samme forslag målt alene med skønnet (som kontrollen før Gennemfør): heller ingen dag over
+  const plain = O.evaluate(O.problemFor(t.db, t.opts), r.moves); for (const [d, x] of Object.entries(plain.perDate)) if (d <= r.P.end) assert.ok(x.work + x.drive <= r.P.opts.maxDay + 1, d);
+  for (const m of r.moves) assert.ok(m.shift >= -4 && m.shift <= 10, 'vinduet holder'); // standardvinduet
+  // fingeraftrykket er det samme, når problemet bygges igen med de samme tider – ellers kunne forslaget ikke gennemføres
+  const { legs, legBias } = r.P.opts; assert.equal(r.fp, O.problemHash(O.problemFor(t.db, { ...t.opts, legs, legBias })));
+});
+
+test('efterregning: er alt i orden, beregnes der ikke igen; fejl eller stop beholder forslaget', async () => {
+  const t = setup(); const first = await t.solve({}); let n = 0; const solve = async (x) => { n++; return t.solve(x); };
+  const ok = await O.refine(first, { solve, measure: async () => ({ min: 0, legs: [], id: 'x' }) }); assert.equal(n, 0); assert.deepEqual(ok.moves, first.moves); assert.equal(ok.round, 0);
+  const bad = await O.refine(first, { solve, measure: async () => { throw new Error('kvote'); } }); assert.equal(bad.error.message, 'kvote'); assert.deepEqual(bad.moves, first.moves); assert.equal(bad.google, undefined);
+  const stop = await O.refine(first, { solve: async () => { throw new Error('stop'); }, measure: t.measure }); assert.equal(stop.error.message, 'stop'); assert.deepEqual(stop.moves, first.moves); assert.ok(stop.google, 'de målte tider beholdes');
+});
+
+test('ben: samme nøgle begge veje, aldrig under skønnet, og tillægget på umålte ben kræver mindst 10 målinger', () => {
+  const a = O.ptKey({ lat: 57.1, lng: 10 }), b = O.ptKey({ lat: 57.2, lng: 10 }); assert.equal(O.legKey(a, b), O.legKey(b, a)); assert.equal(O.ptKey({ street: 'x' }), null);
+  const mk = (n, add) => Object.fromEntries(Array.from({ length: n }, (_, i) => { const p = { lat: 57 + i / 100, lng: 10 }, q = { lat: 57.1 + i / 100, lng: 10 }; return [O.legKey(O.ptKey(p), O.ptKey(q)), (DP.km(p, q) * 1.3) / 50 * 60 + add]; }));
+  assert.deepEqual(O.legBias(mk(9, 2), 1), [0, 0, 0]); assert.ok(Math.abs(O.legBias(mk(10, 2), 1)[2] - 2) < 1e-6); assert.equal(O.legBias(mk(10, -2), 1)[2], 0);
+  const t = setup(); const P = O.problemFor(t.db, t.opts); const low = O.problemFor(t.db, { ...t.opts, legs: new Proxy({}, { get: () => 0 }) }); assert.equal(O.evaluate(low, []).drive, O.evaluate(P, []).drive);
+});
