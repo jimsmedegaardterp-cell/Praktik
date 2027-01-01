@@ -213,3 +213,22 @@ test('To forskellige linjer med samme 32-bit kontrolsum: fjernes den ene, bliver
   const seen = new Map(); let p; for (let i = 0; !p; i++) { const x = `f:${i}|x`, h = old(x); if (seen.has(h)) p = [seen.get(h), x]; seen.set(h, x); }
   const s = { flagOk: [...p] }; const other = clone(s); E.setLoose(s, 'flagOk', [p[1]]); assert.deepEqual(E.mergeLoose(s, other).flagOk, [p[1]]); assert.deepEqual(E.mergeLoose({ flagOk: [p[0]] }, { flagOk: [p[1]] }).flagOk, p);
 });
+
+/* ---- Et kundenummer, som to kunder har: den ene som kundenr., den anden som sit gamle nummer fra importen (8283203907) ---- */
+test('Samme nummer hos to kunder: noten går kun til én, når navnet afgør det; ellers til ingen – før og efter sletning, synk og genkobling', async () => {
+  for (const sameName of [true, false]) {
+    const server = new SY.MemoryBackend(); const eng = () => new SY.SyncEngine({ backend: server.as('admin'), state: { orgId: 'o' }, role: 'admin' });
+    const { db: a, id, v, c, o } = twins(); bill(a, v); if (!sameName) o.name = 'Andet Navn'; Object.assign(c, { customerNo: '101', skvizbizId: null }); Object.assign(o, { customerNo: '202', skvizbizId: 101 }); const street = a.addresses.find((x) => x.customerId === o.id).street; // tal og tekst er samme nummer
+    a.settings.carryObs = [{ no: '101', name: c.name, street, obs: 'O' }]; a.customerNotes = [{ id: 'l', customerId: null, carryNo: '101', carryName: c.name, text: 'N' }];
+    const n = (d, k) => { const e = E.exportCustomer(d, k); return [e.carried.length, e.notes.length, e.uncertainLooseNotes || 0]; };
+    assert.deepEqual([n(a, id), n(a, o.id)], sameName ? [[0, 0, 2], [0, 0, 2]] : [[1, 1, 0], [0, 0, 0]]); assert.equal(E.deleteCheck(a, id).warn.some((w) => /2 løse noter/.test(w)), sameName);
+    if (sameName) { const k = clone(a); assert.equal(S.relinkCarriedNotes(k), 0, 'begge findes: kobles ikke på'); }
+    const A = eng(), B = eng(); const b = freshDb(); await A.sync(a); await B.sync(b); b.settings.stopMin = 6; S.deleteCustomer(a, admin, id); await A.sync(a); await B.sync(b); await A.sync(a); const f = freshDb(); await eng().sync(f);
+    for (const d of [a, b, f]) { assert.deepEqual(n(d, o.id), sameName ? [0, 0, 2] : [0, 0, 0]); assert.equal(S.relinkCarriedNotes(d), 0); assert.deepEqual([d.settings.carryObs.length, d.customerNotes.length], sameName ? [1, 1] : [0, 0]); }
+    if (sameName) { S.deleteCustomer(f, admin, o.id); assert.deepEqual([f.settings.carryObs.length, f.customerNotes.length], [0, 0], 'ingen tilbage, den kan tilhøre'); }
+  }
+});
+test('Nummeret findes hos to, men navnet hos en tredje: den tredje får ikke noten', () => {
+  const { db, c, o } = twins(); const t = db.customers.find((x) => x !== c && x !== o && !x.deleted); c.name = 'Nyt Navn'; o.name = 'Også Nyt'; c.customerNo = '101'; o.skvizbizId = '101';
+  db.settings.carryObs = []; db.customerNotes = [{ id: 'l', customerId: null, carryNo: '101', carryName: t.name, text: 'N' }]; assert.equal(S.relinkCarriedNotes(db), 0); assert.equal(E.exportCustomer(db, t.id).notes.length, 0); assert.equal(E.exportCustomer(db, c.id).uncertainLooseNotes, 1);
+});
