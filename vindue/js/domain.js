@@ -148,7 +148,7 @@ function differs(v, n) {
   return [n.price != null && n.price !== v.price && 'pris', n.service && n.service !== v.service && 'opgave', n.extras && xs(n.extras) !== xs(v.extras) && 'ekstraopgaver',
     n.split && sp(n.split) !== sp(v.split) && 'provision', BILLABLE.has(v.status) && cash(n.cashAmount, n.cashPaid, n.payMethod) !== cash(c.cashAmount, c.cashPaid, c.payMethod) && 'kontant betaling'].filter(Boolean);
 }
-export function completeVisit(visit, { result, opId, by, at, note = '', price, cashPaid = false, cashAmount = 0, payMethod, service, split, extras }) {
+export function completeVisit(visit, { result, opId, by, at, note = '', price, cashPaid = false, cashAmount = 0, payMethod, service, split, extras, missed }) {
   if (!RESULTS[result]) throw new Error(`Ukendt resultat: ${result}`);
   if (visit.completion) {
     if (visit.completion.opId === opId && visit.status === result) { // samme handling gentaget – hvis indholdet også er det samme
@@ -163,7 +163,7 @@ export function completeVisit(visit, { result, opId, by, at, note = '', price, c
   const p = price ?? visit.price;
   const next = {
     ...visit, status: result, price: p, service: service || visit.service, split: split ?? visit.split, extras: extras ?? visit.extras,
-    completion: { opId, by, at, note, result, priceChanged: p !== visit.price, originalPrice: visit.price, cashPaid: (!!cashPaid || cashAmount > 0) && BILLABLE.has(result), cashAmount: BILLABLE.has(result) ? cashAmount : 0, ...((!!cashPaid || cashAmount > 0) && BILLABLE.has(result) ? { payMethod: payMethod === 'mobilepay' ? 'mobilepay' : 'kontant' } : {}) },
+    completion: { opId, by, at, note, result, priceChanged: p !== visit.price, originalPrice: visit.price, cashPaid: (!!cashPaid || cashAmount > 0) && BILLABLE.has(result), cashAmount: BILLABLE.has(result) ? cashAmount : 0, ...((!!cashPaid || cashAmount > 0) && BILLABLE.has(result) ? { payMethod: payMethod === 'mobilepay' ? 'mobilepay' : 'kontant' } : {}), ...(missed?.length ? { missed } : {}) }, // missed = ekstraopgaver, der ikke blev lavet (#118 punkt 14)
     history: [...visit.history, { at, by, action: result, note, price: p }],
   };
   return { visit: next, changed: true };
@@ -177,8 +177,8 @@ export function undoBlock(visit, invoiceLinks = []) {
 }
 /** Fortryd en registrering: besøget bliver planlagt igen. Historikken gemmer præcis hvilken registrering, så synk kan skelne den fra en ny. → { visit, draft } */
 export function undoVisit(visit, { by, at, reason = '', hold = null }) {
-  const { completion: c, split, extras, ...rest } = visit;
-  const draft = { ...(extras?.length ? { extras } : {}), ...(split?.length ? { split } : {}) };
+  const { completion: c, split, extras: billed, ...rest } = visit; const extras = [...(billed || []), ...(c.missed || [])];
+  const draft = { ...(extras.length ? { extras } : {}), ...(split?.length ? { split } : {}) };
   return { draft, visit: { ...rest, status: 'planlagt', price: c.originalPrice ?? visit.price, completion: null,
     history: [...visit.history, { at, by, action: 'fortrudt', undone: visit.status, op: c.opId ?? null, opAt: c.at, price: visitTotal(visit), note: reason, ...(hold ? { hold } : {}) }] } };
 }

@@ -23,7 +23,7 @@ const bareHistory = (hs) => { const seen = new Set(); return (hs || []).filter((
 /** Registreret arbejde: hvem, hvornår, hvor meget og til hvilken pris består (løn, omsætning, faktura); al fri tekst fjernes. */
 function bareVisit(v) {
   const x = pick(v, ['id', 'agreementId', 'customerId', 'addressId', 'routeId', 'seriesIndex', 'plannedDate', 'rhythmDate', 'status', 'price', 'durationMin', 'manual', 'split', 'payroll', 'importBatch', 'completion']);
-  if (x.completion) { const { note, ...c } = x.completion; x.completion = { ...c, note: '' }; }
+  if (x.completion) { const { note, missed, ...c } = x.completion; x.completion = { ...c, note: '' }; }
   if (v.extras) x.extras = v.extras.map((e) => ({ ...pick(e, ['price', 'min']), text: EXTRA }));
   return { ...x, service: WORK, history: bareHistory(v.history) };
 }

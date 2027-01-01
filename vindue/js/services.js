@@ -56,13 +56,55 @@ export function registerVisit(db, user, visitId, payload) {
     const maxPct = 0.2; // prisjustering > 20 % kræver admin-godkendelse
     if (Math.abs(payload.price - v.price) / v.price > maxPct) payload = { ...payload, price: v.price, note: (payload.note || '') + ` [Prisforslag ${payload.price} kr afventer godkendelse]` };
   }
+  let twice = [];
+  if (NOT_DONE.has(payload.result)) { // ekstraopgaverne blev heller ikke lavet: de gemmes på registreringen som en påmindelse, aldrig som noget, der faktureres
+    const missed = (payload.extras ?? db.vdraft?.[visitId]?.extras ?? []).filter((x) => x?.text && x.fast?.done !== 'ok').map((x) => ({ ...x, rid: x.rid || uid('x') })); // en godkendt fast ydelse kommer af sig selv
+    payload = { ...payload, extras: undefined, missed };
+  } else if (payload.extras?.some((x) => x?.rid)) { // samme ekstraopgave bekræftet på to enheder: kun den første faktureres
+    const billed = extraIds(db, visitId, D.isBillable); twice = payload.extras.filter((x) => billed.has(x?.rid)); if (twice.length) payload = { ...payload, extras: payload.extras.filter((x) => !twice.includes(x)) };
+  }
   const r = D.completeVisit(v, { ...payload, by: user.employeeId || user.id, at: payload.at || now() });
   if (r.changed) {
     db.visits[i] = r.visit; audit(db, user.id, 'visit.' + payload.result, visitId, { opId: payload.opId, price: r.visit.price });
     const c = db.customers.find((x) => x.id === v.customerId); // "Husk næste gang" er engangsnote – den er først brugt, når arbejdet er udført (ikke ved aflyst/sprunget over/forgæves)
     if (c?.rememberNext && D.isBillable(r.visit)) { r.visit.history.push({ at: payload.at || now(), action: 'husk', note: c.rememberNext }); c.rememberNext = ''; }
+    for (const x of twice) r.visit.history.push({ at: payload.at || now(), action: 'ekstraopgave allerede registreret på et andet besøg', note: x.text });
+    if (NOT_DONE.has(payload.result) && db.vdraft) delete db.vdraft[visitId];
   }
   return r;
+}
+
+/* Ekstraopgaver fra besøg, der blev sprunget over, aflyst eller var forgæves (#118 punkt 14). De står på registreringen (completion.missed) og vises
+ * på kundens åbne besøg på samme adresse, til en af dem er bekræftet. Om en påmindelse er brugt, udledes af ekstraopgavens rid – så en fjernet
+ * ekstraopgave, en fortrydelse og synk mellem enheder giver det rigtige af sig selv. */
+const NOT_DONE = new Set(['aflyst', 'forgaeves']);
+const isOpen = (v) => v.status === 'planlagt' || v.status === 'udsat';
+/** rid for ekstraopgaver, der er registreret eller skrevet på et (andet) besøg. */
+function extraIds(db, exceptId, which = (v) => D.isBillable(v) || isOpen(v)) {
+  const out = new Set(); for (const v of db.visits) if (v.id !== exceptId && which(v)) for (const x of (isOpen(v) ? db.vdraft?.[v.id]?.extras : v.extras) || []) if (x?.rid) out.add(x.rid);
+  return out;
+}
+/** Ubekræftede påmindelser, nyeste først: [{ rid, visitId, date, status, customerId, addressId, x }] */
+export function missedExtras(db) {
+  const vs = db.visits.filter((v) => v.completion?.missed?.length && NOT_DONE.has(v.status)).sort((a, b) => b.plannedDate.localeCompare(a.plannedDate)); if (!vs.length) return [];
+  const used = extraIds(db); const out = [];
+  for (const v of vs) for (const x of v.completion.missed) if (!used.has(x.rid)) { used.add(x.rid); out.push({ rid: x.rid, visitId: v.id, date: v.plannedDate, status: v.status, customerId: v.customerId, addressId: v.addressId, x }); }
+  return out;
+}
+/** Påmindelser, der hører til et åbent besøg. */
+export const missedFor = (list, v) => (isOpen(v) ? list.filter((m) => m.customerId === v.customerId && m.addressId === v.addressId && m.date <= v.plannedDate) : []);
+/** Bekræft en påmindelse: den bliver en almindelig ekstraopgave på besøget og kommer med på faktura og provision, når besøget meldes udført. */
+export function takeMissed(db, user, visitId, rid) {
+  require_(user, 'visit.complete'); const v = db.visits.find((x) => x.id === visitId); const m = v && missedFor(missedExtras(db), v).find((x) => x.rid === rid); if (!m) throw new Error('Påmindelsen er allerede brugt eller fjernet');
+  const d = (db.vdraft ||= {})[visitId] || {}; db.vdraft[visitId] = { ...d, extras: [...(d.extras || []), m.x] }; return m.x;
+}
+/** Opgaven skal ikke laves alligevel (kun admin). */
+export function forgetMissed(db, user, rid) {
+  require_(user, 'visit.correct'); let ref = null;
+  db.visits = db.visits.map((v) => { const x = v.completion?.missed?.find((y) => y.rid === rid); if (!x) return v; ref ||= v.id;
+    const { missed, ...completion } = v.completion; const rest = missed.filter((y) => y.rid !== rid);
+    return { ...v, completion: rest.length ? { ...completion, missed: rest } : completion, history: [...v.history, { at: now(), by: user.id, action: 'ekstraopgave fjernet', note: x.text }] }; });
+  if (ref) audit(db, user.id, 'visit.extraForget', ref); return !!ref;
 }
 
 /** Som registerVisit, men en fejl (fx besøget er fjernet på en anden enhed) bliver til en konflikt, så resten af en samlet handling fortsætter. */
@@ -76,6 +118,7 @@ export function undoRegistration(db, user, visitId, { reason = '', hold = null }
   const { visit, draft } = D.undoVisit(v, { by: user.id, at: now(), reason, hold });
   const from = v.history.map((h) => h.action).lastIndexOf(v.status); const used = v.history.slice(from + 1).find((h) => h.action === 'husk')?.note; // noten, som netop denne registrering brugte
   const c = db.customers.find((x) => x.id === v.customerId); if (used && c && !String(c.rememberNext || '').includes(used)) c.rememberNext = [used, c.rememberNext].filter(Boolean).join(' · ');
+  if (draft.extras) { const used = extraIds(db, visitId); draft.extras = draft.extras.filter((x) => !used.has(x?.rid)); if (!draft.extras.length) delete draft.extras; } // allerede bekræftet på et andet besøg
   db.visits[i] = visit; db.vdraft ||= {}; if (Object.keys(draft).length) db.vdraft[visitId] = draft; else delete db.vdraft[visitId];
   audit(db, user.id, 'visit.undo', visitId, { from: v.status, total: D.visitTotal(v), completedBy: v.completion.by, completedAt: v.completion.at, reason });
   eraseDeleted(db); // arbejde for en slettet kunde (kom ind senere fra en offline enhed) forsvinder helt, når det fortrydes
