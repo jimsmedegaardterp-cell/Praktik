@@ -27,11 +27,7 @@ const user = { id: 'u', role: 'admin' }; const isOther = (v) => v.routeId === 'R
 D.setHolidayShift(START); // som appen: transportbåndet for helligdage er slået til
 const db = gen({ mode, scale, durMul, season: Number(arg('season', 0)) }); // --season 0.25: en fjerdedel af kunderne holder vinterpause (dec.–feb.)
 // vægte til sammenligning, fx --margin 10 --underw 0 --minday 300 (ellers motorens standard)
-<<<<<<< HEAD
-const weights = Object.fromEntries([['margin', 'margin'], ['underw', 'underW'], ['minday', 'minDay'], ['dayfix', 'dayFix']].filter(([k]) => process.argv.includes('--' + k)).map(([k, n]) => [n, Number(arg(k))]));
-=======
 const weights = Object.fromEntries([['margin', 'margin'], ['underw', 'underW'], ['minday', 'minDay'], ['dayfix', 'dayFix'], ['frifix', 'friFix'], ['friw', 'friW'], ['friall', 'friAll']].filter(([k]) => process.argv.includes('--' + k)).map(([k, n]) => [n, Number(arg(k))]));
->>>>>>> lokal/fredag
 const leg = (a, b) => (DP.km(a, b) * 1.3) / 50 * 60;
 const live = (v) => !v.manual && (v.status === 'planlagt' || v.status === 'udsat') && !isOther(v);
 const rhythmOf = () => { const m = new Map(); for (const v of db.visits) if (live(v) && v.rhythmDate >= START && v.rhythmDate <= END) (m.get(v.agreementId) || m.set(v.agreementId, []).get(v.agreementId)).push(v.rhythmDate); for (const a of m.values()) a.sort(); return m; };
@@ -98,11 +94,7 @@ const inner = days.filter((x) => x.d >= D.addDays(START, 28) && x.d < D.addDays(
 /** Pr. ugedag i kalenderen: [brugte dage, tomme åbne dage, gns. timer på brugte dage]. Påsken (25/3-2027) er første helligdag efter START. */
 function weekdays(a, b) { const by = new Map(days.map((x) => [x.d, x.min])); const r = [0, 1, 2, 3, 4].map(() => [0, 0, 0]); for (let d = a; d < b; d = D.addDays(d, 1)) { if (D.isClosedDay(d, db.closedDays || [])) continue; const w = r[D.weekday(d)]; if (by.has(d)) { w[0]++; w[2] += by.get(d) / 60; } else w[1]++; } return r.map(([n, e, h]) => [n, e, +(h / Math.max(1, n)).toFixed(1)]); }
 const first = days.filter((x) => x.d < D.addDays(START, 14));
-<<<<<<< HEAD
-const steady = { usedDays: inner.length, workH: +(sum(inner, (x) => x.min - x.drive) / 60).toFixed(1), driveH: +(sum(inner, (x) => x.drive) / 60).toFixed(1), under6h: inner.filter((x) => x.min < 360).length, under5h: inner.filter((x) => x.min < 300).length, under4h: inner.filter((x) => x.min < 240).length, first2wH: +(sum(first, (x) => x.min) / 60).toFixed(1), first2wDays: first.length };
-=======
 const steady = { usedDays: inner.length, workH: +(sum(inner, (x) => x.min - x.drive) / 60).toFixed(1), driveH: +(sum(inner, (x) => x.drive) / 60).toFixed(1), under6h: inner.filter((x) => x.min < 360).length, under5h: inner.filter((x) => x.min < 300).length, under4h: inner.filter((x) => x.min < 240).length, first2wH: +(sum(first, (x) => x.min) / 60).toFixed(1), first2wDays: first.length, avgH: +(sum(inner, (x) => x.min) / 60 / Math.max(1, inner.length)).toFixed(2), week: weekdays(START, '2027-03-22'), weekAll: weekdays(START, END) };
->>>>>>> lokal/fredag
 const out = {
   version: optPath, secs, seed, mode, ms, phase8, early: res.P.opts.early, phaseCost: phase8 ? phaseCost : undefined, w8Halves: { before: halvesBefore, after: halves },
   optimizer: { objective: ev.objective, usedDays: optDays.length, over530: optOver(530), over540: optOver(CAP), driveH: +(optDays.reduce((s, [, x]) => s + x.drive, 0) / 60).toFixed(1) },

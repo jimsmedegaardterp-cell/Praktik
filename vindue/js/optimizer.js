@@ -467,14 +467,9 @@ export function capacity(P) {
  *  og kostede ca. 11 % flere dage og 20 % mere kørsel (syntetiske data) for ca. 15 timer mere i de første to uger. margin = planlægningsbuffer i min. under maks.: 0, så 9 t er 9 t (Jims valg 1/1-2027); lander kalenderens
  *  grovere skøn over grænsen, klarer udjævningen det, og Gennemfør kontrollerer hele kalenderen. minDay/underW: hvert minut under 6 t koster ½ minut, så korte
  *  dage samles. Målt på syntetiske data (uge 5–44): ingen dage under 5 t, 0–3 % flere dage og ca. samme kørsel. Dobbelt så hård straf gav 3–8 % flere dage, og en
-<<<<<<< HEAD
- *  hård straf ved 5 t gav langt flere dage på 5–6 t. */
-export const FREE = { lns: true, overW: 400, overRamp: 0, dayFix: 60, early: 0, gap: 0, moveCost: 2, horizonDays: 336, margin: 0, minDay: 360, underW: 0.5 };
-=======
  *  hård straf ved 5 t gav langt flere dage på 5–6 t. friFix/friMax/friW: en brugt fredag koster 60 min. ekstra og hvert minut over 7 t ½ minut, så fridage helst lægges
  *  på fredag, og fredage helst er kortere (Jims ønske 1/1-2027). swapRate: andel af søgningens træk, der bytter to hele dage i rytmen. */
 export const FREE = { lns: true, overW: 400, overRamp: 0, dayFix: 60, early: 0, gap: 0, moveCost: 2, horizonDays: 336, margin: 0, minDay: 360, underW: 0.5, friFix: 60, friMax: 420, friW: 0.5, swapRate: 0.05 };
->>>>>>> lokal/fredag
 /** Fri optimering: ruterne ignoreres – hver kunde må lægges på enhver hverdag i sit vindue (højst windowBack dage før / windowFwd efter
  *  næste besøg, rytmen bevares). Dagens maksimum (arbejde + kørsel) er en hård grænse. Nye ruter bygges bagefter ud fra kalenderen. */
 /** Præcis det problem, motoren løser for disse data og indstillinger (fri tilstand, eller ruter med givne ruteflytninger). */
