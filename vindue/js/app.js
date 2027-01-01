@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-01 #147';
+export const VERSION = '2027-01-01 #148';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -243,7 +243,7 @@ function kundekort(c) {
   const msgs = db.smsMessages.filter((m) => m.customerId === c.id).sort((a, b) => a.at.localeCompare(b.at));
   msgs.forEach((m) => (m.read = true));
   const invs = liveLinks().filter((l) => l.customerId === c.id);
-  $view.innerHTML = `<div class="row" style="margin-bottom:10px"><button data-act="back">← Kunder</button><span class="sp"></span><button data-act="editCustomer" data-id="${c.id}">Rediger</button><button data-act="exportCustomer" data-id="${c.id}">GDPR-eksport</button><button class="bad" data-act="deleteCustomer" data-id="${c.id}">Slet</button></div>
+  $view.innerHTML = `<div class="row" style="margin-bottom:10px"><button data-act="back">← Kunder</button><span class="sp"></span><button data-act="editCustomer" data-id="${c.id}">Rediger</button><button data-act="exportCustomer" data-id="${c.id}">Hent data (GDPR)</button><button class="bad" data-act="deleteCustomer" data-id="${c.id}">Slet</button></div>
   <div class="grid">
     <div class="card"><h2>${esc(c.name)} ${c.customerNo || c.skvizbizId ? `<span class="small mute">#${esc(c.customerNo || c.skvizbizId)}</span>` : ''}</h2>
       <div>📞 <a href="tel:${esc(D.normalizePhone(c.phone) || '')}">${esc(c.phone)}</a></div>
@@ -1228,6 +1228,17 @@ function undoDialog(id) {
     else { S.undoRegistration(db, ui.user, id, { reason }); save(); doSync(); }
     toast(`${c.name}: registreringen er fortrudt`);
   }); document.querySelector('#dlgBody button[value=ok]').textContent = 'Fortryd registrering';
+}
+/** Slet en kunde: først det, der står i vejen (ufaktureret arbejde, åbne fakturaer), ellers en samlet bekræftelse. */
+function deleteCustomerDialog(id) {
+  const c = cust(id); const { block, warn } = S.deleteCheck(db, id); const li = (xs) => `<ul class="small">${xs.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>`;
+  if (block.length) return openDlg(`<h2>${esc(c.name)} kan ikke slettes endnu</h2>${li(block)}`, null, 'Luk');
+  const planned = db.visits.filter((v) => v.customerId === id && (v.status === 'planlagt' || v.status === 'udsat')).length;
+  openDlg(`<h2>Slet ${esc(c.name)}?</h2><p>Navn, adresser, telefon, noter, billeder og SMS'er fjernes på alle enheder. <b>Det kan ikke fortrydes.</b></p>
+    ${li([...(planned ? [`${planned} planlagte besøg fjernes.`] : []), ...warn, 'Udført arbejde og fakturanumre bevares uden navn (løn og bogføring).', 'Kunden i e-conomic og backupfiler, du har downloadet, slettes ikke.'])}`, async () => {
+    if (!(await freshSync())) return 'Kræver net: appen skal først tjekke, om en anden enhed har registreret arbejde hos kunden.';
+    S.deleteCustomer(db, ui.user, id); ui.customer = null; ui.kSel?.delete(id); save(); doSync(); toast('Kunden er slettet');
+  }); const ok = document.querySelector('#dlgBody button[value=ok]'); ok.textContent = 'Slet kunden'; ok.className = 'bad';
 }
 /** Udfør beslutninger for besøg: [{ v, d }] → { done, moved, conflicts } */
 function applyDecisions(pairs) {
@@ -2297,7 +2308,7 @@ document.addEventListener('click', async (e) => {
       case 'delAgreement': { const a = db.agreements.find((x) => x.id === id); if (!a || !confirm(`Slet aftalen "${a.service}"? Fremtidige planlagte besøg fjernes. Udførte besøg og fakturaer bevares.`)) return;
         const r = S.deleteAgreement(db, ui.user, id, todayIso()); document.getElementById('dlg').close(); toast(`Aftalen er slettet · ${r.removedVisits} planlagte besøg fjernet`); break; }
       case 'exportCustomer': { download(`kunde-${id}.json`, S.exportCustomer(db, id)); return; }
-      case 'deleteCustomer': if (!confirm('Slet kundens persondata? Fakturaer i e-conomic påvirkes ikke.')) return; S.deleteCustomer(db, ui.user, id); ui.customer = null; break;
+      case 'deleteCustomer': return deleteCustomerDialog(id);
       case 'sendSms': { const tx = document.getElementById('smsText'); if (!tx.value.trim()) return; b.disabled = true; const m = await S.sendSms(db, ui.user, { customerId: id, text: tx.value.trim(), clientRef: b.dataset.ref || (b.dataset.ref = S.uid('sms')) }, sms); toast(m.status === 'fejlet' ? 'Fejl: ' + m.error : 'Sendt (mock)'); setTimeout(() => S.markDelivered(db, m.providerId, 'leveret') || save(), 1500); break; }
       case 'visit': return visitDialog(id);
       case 'moveFromDlg': document.getElementById('dlg').close(); return moveDialog(id);
@@ -2363,7 +2374,7 @@ document.addEventListener('click', async (e) => {
         if (!confirm(`Markér ${cs.length} kunder som i orden?`)) return; for (const c of cs) (db.settings.flagOk ||= []).push(flagKey(c, flagsOf(c)));
         S.audit(db, ui.user.id, 'customer.flagOkBulk', '-', { n: cs.length }); ui.kSel = new Set(); break; }
       case 'flagOk': { const c = cust(id); const f = D.customerFlags(c, db.addresses, db.agreements); (db.settings.flagOk ||= []).push(flagKey(c, f)); S.audit(db, ui.user.id, 'customer.flagOk', c.id); break; }
-      case 'carryForget': if (!confirm('Glem de noter/OBS, der ikke kunne kobles på en kunde?')) return; db.customerNotes = db.customerNotes.filter((x) => x.customerId || !x.carryName); delete db.settings.carryObs; break;
+      case 'carryForget': if (!confirm('Glem de noter/OBS, der ikke kunne kobles på en kunde?')) return; db.customerNotes = db.customerNotes.filter((x) => x.customerId || !x.carryName); db.settings.carryObs = []; break;
       case 'impApply': { const st = ui.imp; const n = st.plan.customers.filter((c) => st.includeDup || !c.dupeOf).length; const nu = st.plan.routeUpdates?.length || 0; const nr = st.plan.newRoutes?.length || 0;
         if (!n && !nu && !nr) return toast('Intet at importere'); if (!confirm(`Importér ${n} nye kunder${nu ? `, sæt rute på ${nu} eksisterende kunder` : ''}${nr ? ` og opret ${nr} ruter` : ''}?`)) return;
         if (!db.visits.some((v) => v.status === 'planlagt')) { // tom kalender: transportbåndet starter efter en igangværende ferie (SkvizBiz' datoer er allerede flyttet)

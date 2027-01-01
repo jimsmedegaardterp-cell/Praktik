@@ -4,6 +4,7 @@
 // serveren imens, flettes den efter faste regler (fx: en faktisk udførelse overskrives aldrig af planlægning eller udsættelse),
 // og konflikten logges med begge versioner (state.conflicts på enheden; appen skriver dem også i auditloggen på serveren).
 import { undoes } from './domain.js';
+import { eraseDeleted, eraseConflicts } from './erase.js';
 
 // Samlinger der er lister med id
 const LISTS = { customers: 'customer', addresses: 'address', agreements: 'agreement', routes: 'route', employees: 'employee', visits: 'visit',
@@ -147,6 +148,8 @@ export function resolveConflict(local, server) {
     if (rl > rs) return { take: 'local', data: withHist(L, Sv), deleted: false, note: !Sv ? 'registreret besøg genskabt (var slettet/omplanlagt)' : `"${L.status}" vinder over "${Sv.status}"` };
     return { take: 'local', data: withHist(L, Sv), deleted: false, note: `begge "${L.status}" – enhedens ændring vinder` };
   }
+  // GDPR: en slettet kunde får aldrig sine persondata igen, uanset hvad en anden enhed har ændret
+  if (local.kind === 'customer' && Sv?.deleted) return { take: 'server', note: 'kunden er slettet' };
   if (!L) return { take: 'server', note: 'ændret på en anden enhed – ikke slettet' };
   if (local.kind === 'invoice' && Sv) return mergeInvoice(L, Sv);
   // indstillingerne er én post: et nyere skift af automatik-enhed må ikke rulles tilbage af en anden ændring på den gamle enhed (#117 R4)
@@ -296,7 +299,7 @@ export class SyncEngine {
           // svaret på enhedens forrige skrivning gik tabt, og en anden enhed har ændret posten siden: enheden har intet nyere → serverens
           // version beholdes. (Kendes posten ikke fra før, er rækken på serveren enhedens egen; ellers afgør tidspunktet.) Et registreret
           // besøg viger dog aldrig for et lavere trin, og fakturaer følger altid deres egen regel.
-          const w = lost.get(k); const newer = w && !r.deleted && w.h === hash(r.data) && r.kind !== 'invoice' && (!w.ver || Date.parse(sv.updated_at) > w.at)
+          const w = lost.get(k); const newer = w && !r.deleted && !r.data?.deleted && w.h === hash(r.data) && r.kind !== 'invoice' && (!w.ver || Date.parse(sv.updated_at) > w.at)
             && (r.kind !== 'visit' || !undoes(r.data, sv.data)) && (r.kind !== 'visit' || visitRank(sv.deleted ? null : sv.data) >= visitRank(r.data));
           const m = newer ? { take: 'server', note: 'svaret på enhedens skrivning gik tabt – en nyere ændring fra en anden enhed er beholdt' } : resolveConflict(r, sv);
           this.logConflict({ at: new Date().toISOString(), kind: r.kind, id: r.id, take: m.take, note: m.note, local: r.deleted ? null : r.data, server: sv.deleted ? null : sv.data }, db);
@@ -356,6 +359,12 @@ export class SyncEngine {
   }
   /** Skub lokale ændringer op og hent andres ned. Returnerer { pushed, pulled }. */
   async sync(db) {
+    const r = await this.syncOnce(db);
+    // GDPR: kom der noget om en slettet kunde (fra en enhed, der var offline, eller i konfliktloggen), fjernes det igen – også på serveren
+    if (this.role === 'admin' && eraseDeleted(db)) r.pushed += await this.push(db);
+    eraseConflicts(this.s.conflicts, db); return r;
+  }
+  async syncOnce(db) {
     if (!this.s.lastPull || this.pullFirst) { const pulled = await this.pull(db); this.pullFirst = false; const pushed = await this.push(db); return { pushed, pulled }; }
     let pushed;
     try { pushed = await this.push(db); }

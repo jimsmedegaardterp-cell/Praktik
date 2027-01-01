@@ -366,7 +366,7 @@ test('hent kunderne igen: kundedata ryddes, opsætning bevares, noter og OBS kob
   assert.equal(db.customerNotes.find((x) => x.id === 'n1').customerId, 'k1'); assert.equal(db.customerNotes.find((x) => x.id === 'n1').addressId, 'x1');
   assert.equal(db.customerNotes.find((x) => x.id === 'n2').customerId, 'k2'); assert.ok(!('carryName' in db.customerNotes[0]));
   assert.equal(db.addresses.find((a) => a.id === 'x1').obs, 'Hunden bider'); assert.equal(db.customers.find((c) => c.id === 'k2').rememberNext, 'Ring først');
-  assert.equal(db.settings.carryObs, undefined);
+  assert.deepEqual(db.settings.carryObs, []);
   assert.equal(S.relinkCarriedNotes(db), 0); // to gange giver ikke dobbelt
   assert.equal(db.addresses.find((a) => a.id === 'x1').obs, 'Hunden bider');
 });

@@ -5,6 +5,7 @@
 //  - GDPR-sletninger (persondata må ikke komme tilbage), log, noter og SMS samt opsætningen af e-conomic
 import { resolveConflict, dropReplacedOccurrence } from './sync.js';
 import { linkHoldsVisits, undoes } from './domain.js';
+import { eraseCustomer, eraseDeleted, identityOf } from './erase.js';
 
 const registered = (v) => !!v && v.status !== 'planlagt';
 const lastAt = (v) => [v.completion?.at, ...(v.history || []).map((h) => h.at)].filter(Boolean).map(String).sort().pop() || '';
@@ -64,5 +65,6 @@ export function restoreBackup(cur, backup) {
   const from = backup.settings?.economic?.agreementNumber, to = db.settings.economic?.agreementNumber; const switched = !!from && String(from) !== String(to ?? '');
   for (const c of db.customers) { const n = cc.get(c.id); if (!n && !switched) continue; for (const k of ['economicNumber', 'economicSynced', 'economicDirty']) { if (n?.[k] !== undefined) c[k] = n[k]; else delete c[k]; } }
   const cl = byId(cur.invoiceLinks); if (switched) for (const l of db.invoiceLinks) if (!cl.has(l.id) && !l.archived) Object.assign(l, { archived: true, archivedFrom: from });
+  for (const id of gone) eraseCustomer(db, id, identityOf(backup, id)); eraseDeleted(db); // også i backuppens log, importadvarsler og noter
   return { db, kept };
 }
