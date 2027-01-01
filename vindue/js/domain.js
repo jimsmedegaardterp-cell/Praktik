@@ -136,10 +136,21 @@ export const isBillable = (v) => BILLABLE.has(v.status);
 export const visitMin = (v) => (v.durationMin ?? 15) + (v.extras || []).reduce((s, x) => s + (Number(x?.min) || 0), 0);
 export const visitTotal = (v) => (v.price || 0) + (v.extras || []).reduce((s, x) => s + (Number(x.price) || 0), 0);
 
+/** Hvad afviger en ny registrering på fra den, besøget allerede har? Felter, der ikke er angivet, sammenlignes ikke. */
+function differs(v, n) {
+  const xs = (l) => JSON.stringify((l || []).map((x) => [String(x.text || '').trim(), Number(x.price) || 0, Number(x.min) || 0]));
+  const sp = (l) => JSON.stringify((l || []).map((x) => [x.employeeId, Number(x.pct) || 0]).sort());
+  const cash = (amount, paid, how) => JSON.stringify([Number(amount) || 0, !!paid || amount > 0, !!paid || amount > 0 ? (how === 'mobilepay' ? how : 'kontant') : '']); const c = v.completion;
+  return [n.price != null && n.price !== v.price && 'pris', n.service && n.service !== v.service && 'opgave', n.extras && xs(n.extras) !== xs(v.extras) && 'ekstraopgaver',
+    n.split && sp(n.split) !== sp(v.split) && 'provision', BILLABLE.has(v.status) && cash(n.cashAmount, n.cashPaid, n.payMethod) !== cash(c.cashAmount, c.cashPaid, c.payMethod) && 'kontant betaling'].filter(Boolean);
+}
 export function completeVisit(visit, { result, opId, by, at, note = '', price, cashPaid = false, cashAmount = 0, payMethod, service, split, extras }) {
   if (!RESULTS[result]) throw new Error(`Ukendt resultat: ${result}`);
   if (visit.completion) {
-    if (visit.completion.opId === opId) return { visit, changed: false }; // samme handling gentaget
+    if (visit.completion.opId === opId && visit.status === result) { // samme handling gentaget – hvis indholdet også er det samme
+      const other = differs(visit, { price, service, split, extras, cashPaid, cashAmount, payMethod });
+      return other.length ? { visit, changed: false, conflict: `Besøget er allerede registreret som "${RESULTS[visit.status]}", men med andet indhold (${other.join(', ')})` } : { visit, changed: false };
+    }
     if (FINAL.has(visit.status)) return { visit, changed: false, conflict: `Besøget er allerede registreret som "${RESULTS[visit.status]}"` };
   }
   if (result === 'udsat') {

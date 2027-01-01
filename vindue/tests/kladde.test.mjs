@@ -61,3 +61,28 @@ test('Flyt og aflys samlet: fjernede og afsluttede besøg oplyses, resten gennem
     const n = db.visits.find((x) => x.id === c.id); assert.equal(mode === 'keep' ? n.plannedDate : n.status, mode === 'keep' ? '2027-02-17' : 'aflyst');
   }
 });
+
+test('To åbne dialoger: den anden handling afvises synligt, og kladden bevares – uanset rækkefølge', () => {
+  const start = () => { const db = seedDb(T); const v = db.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt'); return { db, v, now: () => db.visits.find((x) => x.id === v.id) }; };
+  let { db, v, now } = start(); S.finishBulk(db, admin, [v]); let r = S.moveBulk(db, admin, [v], { mode: 'skip' });
+  assert.equal(r.done, 0); assert.deepEqual(r.failed.map((x) => x.visitId), [v.id]); assert.equal(now().status, 'udfoert');
+  ({ db, v, now } = start()); S.moveBulk(db, admin, [v], { mode: 'skip' }); db.vdraft = { [v.id]: { extras: [X] } }; r = S.finishBulk(db, admin, [v]);
+  assert.equal(r.done, 0); assert.deepEqual(r.failed.map((x) => x.visitId), [v.id]); assert.equal(now().status, 'aflyst'); assert.deepEqual(db.vdraft, { [v.id]: { extras: [X] } });
+  // samme handling igen: ingen dobbeltregistrering og ingen falsk advarsel
+  const h = now().history.length; r = S.moveBulk(db, admin, [v], { mode: 'skip' }); assert.deepEqual(r, { done: 0, failed: [] }); assert.equal(now().history.length, h);
+});
+
+test('Samme rute meldt to gange: ens indhold er et genforsøg, andet indhold afvises synligt', () => {
+  const db = seedDb(T); const v = db.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt'); const now = () => db.visits.find((x) => x.id === v.id);
+  const e = { visitId: v.id, result: 'udfoert', service: v.service, split: [{ employeeId: 'e2', pct: 35 }], extras: [{ ...X, fast: { mode: 'hver', weeks: 4 } }] };
+  assert.equal(S.finishRoute(db, admin, [e]).done, 1); const first = JSON.stringify(now());
+  now().extras[0].fast.done = 'ok'; const ok = JSON.stringify(now()); // godkendt som fast ydelse imens: stadig samme registrering
+  assert.notEqual(ok, first); assert.deepEqual(S.finishRoute(db, admin, [e]), { done: 0, skipped: 0, conflicts: [], failed: [] });
+  for (const [diff, why] of [[{ extras: [{ ...X, price: 900 }] }, /ekstraopgaver/], [{ extras: [] }, /ekstraopgaver/], [{ split: [{ employeeId: 'e1', pct: 35 }] }, /provision/],
+    [{ cashAmount: 500, payMethod: 'kontant' }, /kontant/], [{ service: 'Andet' }, /opgave/], [{ result: 'aflyst' }, /Udført/], [{ result: 'forgaeves' }, /Udført/]]) {
+    const r = S.finishRoute(db, admin, [{ ...e, ...diff }]); assert.equal(r.done, 0); assert.equal(r.failed.length, 1, JSON.stringify(diff)); assert.match(r.failed[0].reason, why);
+  }
+  assert.equal(JSON.stringify(now()), ok, 'den første registrering er urørt');
+  const k = db.visits.find((x) => x.routeId === 'r1' && x.status === 'planlagt'); const c = { visitId: k.id, result: 'udfoert', cashAmount: 285, payMethod: 'kontant' };
+  S.finishRoute(db, admin, [c]); assert.equal(S.finishRoute(db, admin, [c]).failed.length, 0); assert.equal(S.finishRoute(db, admin, [{ ...c, cashAmount: 0 }]).failed.length, 1);
+});

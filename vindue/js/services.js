@@ -103,9 +103,10 @@ export function finishBulk(db, user, visits, { note = '', splitOf = () => undefi
 export function moveBulk(db, user, visits, { mode, date, note = '' }) {
   const out = { done: 0, failed: [] };
   for (const v of visits) {
-    let why; if (mode === 'skip') why = tryRegister(db, user, v.id, { result: 'aflyst', opId: 'bulk:' + v.id + ':' + v.plannedDate, note }).conflict;
+    let why, changed = true;
+    if (mode === 'skip') ({ conflict: why, changed } = tryRegister(db, user, v.id, { result: 'aflyst', opId: 'bulk-aflys:' + v.id + ':' + v.plannedDate, note }));
     else try { moveVisit(db, user, v.id, date, mode); } catch (e) { why = e.message; }
-    if (why) out.failed.push({ visitId: v.id, reason: why }); else out.done++;
+    if (why) out.failed.push({ visitId: v.id, reason: why }); else if (changed) out.done++;
   }
   return out;
 }
