@@ -275,14 +275,14 @@ async function lookupExisting(db, user, link, economic, { strict = false } = {})
     const f = economic.findBooked && await economic.findBooked(ref);
     if (f?.ambiguous) throw new Error(`${f.ambiguous} bogførte fakturaer har referencen ${ref} – kontrollér i e-conomic`);
     if (!f?.invoiceNumber) return false;
-    Object.assign(link, { status: 'bogført', invoiceNumber: f.invoiceNumber, gross: f.gross, payment: 'åben', error: null }); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return true;
+    Object.assign(link, { status: 'bogført', invoiceNumber: f.invoiceNumber, gross: f.gross, payment: 'åben', error: null }); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: f.invoiceNumber }); return { gross: f.gross };
   };
-  if (await booked()) return true;
+  const b = await booked(); if (b) return b;
   if (economic.findDraft) {
     const d = await economic.findDraft(ref);
     if (d?.unsupported) { if (strict) throw new Error('kladder kan ikke slås op – læg den nye serverfunktion "economic" i Supabase'); return false; }
     if (d?.ambiguous) throw new Error(`${d.ambiguous} kladder har referencen ${ref} – slet de overskydende i e-conomic`);
-    if (d?.draftNumber) { const isNew = link.status !== 'kladde' || link.draftNumber !== d.draftNumber; Object.assign(link, { status: 'kladde', draftNumber: d.draftNumber, error: null, ...(d.gross ? { gross: d.gross } : {}) }); if (isNew) audit(db, user.id, 'invoice.draftFound', link.id, { draftNumber: d.draftNumber }); return true; }
+    if (d?.draftNumber) { const isNew = link.status !== 'kladde' || link.draftNumber !== d.draftNumber; Object.assign(link, { status: 'kladde', draftNumber: d.draftNumber, error: null, ...(d.gross ? { gross: d.gross } : {}) }); if (isNew) audit(db, user.id, 'invoice.draftFound', link.id, { draftNumber: d.draftNumber }); return { net: d.net, gross: d.gross }; }
   }
   return strict ? booked() : false; // strict: bogført mellem de to opslag?
 }
@@ -356,8 +356,12 @@ async function pushDraft(db, user, link, economic) {
       return [{ description: `${invoiceTextFor(db, v)} – ${dc}${a?.street ?? ''} (${v.completion.at.slice(0, 10)})`, quantity: 1, unitNetPrice: v.price },
         ...(v.extras || []).filter((x) => x.text).map((x) => ({ description: `Ekstra: ${x.text} – ${a?.street ?? ''}`, quantity: 1, unitNetPrice: Number(x.price) || 0 }))]; }).flat();
     const total = D.round2(lines.reduce((s, l) => s + l.unitNetPrice * (l.quantity || 1), 0));
+    link.billed = Object.fromEntries(link.visitIds.map((id) => [id, D.billedAs(db.visits.find((x) => x.id === id))]));
+    // et dokument, der fandtes i forvejen, kan gælde en tidligere, fortrudt registrering: passer beløbet ikke, er det dokumentets eget beløb, der gælder
+    const settle = ({ net, gross } = {}) => { const tol = 0.01 * lines.length + 0.005; const off = net != null ? Math.abs(net - total) > tol : gross != null && Math.abs(gross - total * 1.25) > tol && Math.abs(gross - total) > tol;
+      if (off) for (const id of link.visitIds) link.billed[id] = [null, null]; link.total = off ? net ?? D.round2(gross / 1.25) : total; };
     // #111 HUL 3: findes fakturaen allerede (bogført eller som kladde, fx efter et tabt svar), bruges den – ingen ny kladde
-    if (await lookupExisting(db, user, link, economic)) { if (link.status === 'kladde') link.total = total; return link; }
+    const old = await lookupExisting(db, user, link, economic); if (old) { settle(old); return link; }
     await ensureCustomer(db, user, c, economic, addr);
     const dates = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at?.slice(0, 10)).filter(Boolean).sort();
     const create = () => economic.createDraftInvoice({ idempotencyKey: link.id, visitIds: link.visitIds, customerExternalId: c.economicNumber, lines,
@@ -374,9 +378,9 @@ async function pushDraft(db, user, link, economic) {
     }
     if (res.state === 'released') { applyReleased(db, user, link, res.reason); return link; }
     if (res.state) throw new Error(res.state === 'busy' ? BUSY : res.state === 'conflict' ? `Besøgene er allerede reserveret af en anden faktura (${res.refs.join(', ')}) – synkronisér og prøv igen` : 'Referencen bruges af andre besøg – kontakt support');
-    if (res.invoiceNumber) { Object.assign(link, { status: 'bogført', invoiceNumber: res.invoiceNumber, gross: res.gross, total, payment: 'åben', error: null }); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: res.invoiceNumber }); return link; }
-    const { draftNumber, gross } = res;
-    Object.assign(link, { status: 'kladde', draftNumber, error: null, total, ...(gross ? { gross } : {}) });
+    if (res.invoiceNumber) { Object.assign(link, { status: 'bogført', invoiceNumber: res.invoiceNumber, gross: res.gross, payment: 'åben', error: null }); settle(res); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: res.invoiceNumber }); return link; }
+    const { draftNumber, gross } = res; settle(res);
+    Object.assign(link, { status: 'kladde', draftNumber, error: null, ...(gross ? { gross } : {}) });
     audit(db, user.id, 'invoice.draft', link.id, { draftNumber });
   } catch (e) {
     if (e instanceof CouplingNeeded) { Object.assign(link, { status: 'kobling', error: e.message }); audit(db, user.id, 'invoice.coupling', link.id, {}); return link; }
@@ -544,6 +548,8 @@ export async function bookInvoice(db, user, linkId, economic) {
   if (link.status !== 'kladde') throw new Error('Kun kladder kan bogføres');
   if (draftsOnly(db, economic)) throw new Error('"Kun kladder" er slået til – bogfør kladden i e-conomic');
   if (link.booking) return link; // lås mod dobbeltklik
+  // gælder kladden en registrering, der er fortrudt, bogføres den aldrig (kan ikke fortrydes) – heller ikke automatisk
+  if (db.visits.some((v) => link.visitIds.includes(v.id) && D.staleOnInvoice(v, link))) { link.error = 'Kladden gælder en registrering, der er fortrudt. Slet kladden i e-conomic, og læg derefter besøgene i køen igen.'; return link; }
   link.booking = true;
   try {
     const c = db.customers.find((x) => x.id === link.customerId); const sendBy = db.settings.economic?.sendEmail === false ? 'none' : sendByFor(c);

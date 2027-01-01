@@ -90,7 +90,7 @@ test('Faktureret på en anden enhed samtidig: vises til admin, og ny registrerin
 
 /* ---- Reservation på serveren: kapløb mellem fortrydelse og fakturering (rigtig serverfunktion, efterlignet lås, to enheder) ---- */
 const two = () => {
-  const s = eco(); const rows = {}; const mk = (rest = s.rest) => { const api = Object.assign(Object.create(Object.getPrototypeOf(s.api)), s.api); api.lock = { call: async (fn, a) => { await new Promise((r) => setImmediate(r)); return rest.lock[fn](a); }, visit: async (id) => clone(rows[id] || null) }; return api; };
+  const s = eco({ autoBook: true }); const rows = {}; const mk = (rest = s.rest) => { const api = Object.assign(Object.create(Object.getPrototypeOf(s.api)), s.api); api.lock = { call: async (fn, a) => { await new Promise((r) => setImmediate(r)); return rest.lock[fn](a); }, visit: async (id) => clone(rows[id] || null) }; return api; };
   done(s.db, s.v); const b = clone(s.db); const put = (db) => { for (const v of db.visits) if (v.id === s.v.id) rows[v.id] = clone(v); }; put(s.db);
   return { ...s, a: s.db, b, A: mk(), B: mk(), rows, put, get: (d) => d.visits.find((x) => x.id === s.v.id), undo: (db, api, send = async () => { put(db); return true; }) => S.undoReserved(db, admin, s.v.id, { economic: api, send }), bill: (db, api) => S.approveInvoices(db, admin, [s.v.id], api), docs: () => Object.keys(s.rest.st.drafts).length };
 };
@@ -126,4 +126,28 @@ test('Fortryd, registrér og fortryd igen', async () => {
 test('Samlefaktura: kun det fortrudte besøg tages ud, resten faktureres', async () => {
   const t = two(); const w = t.b.visits.find((x) => x.status === 'planlagt' && x.customerId === t.v.customerId && x.id !== t.v.id); done(t.b, w); await t.undo(t.a, t.A); t.b.settings.perCustomerInvoice = true;
   await S.approveInvoices(t.b, admin, [t.v.id, w.id], t.B, { perCustomer: true }); const live = t.b.invoiceLinks.filter(D.linkHoldsVisits); assert.deepEqual(live.map((l) => [l.status, l.visitIds, l.idempotencyKey]), [['kladde', [w.id], D.idempotencyKey([w.id])]]); assert.equal(t.docs(), 1);
+});
+
+/* ---- Fortrydelsen nåede ikke serveren i 10 min., og den anden enhed fakturerede den gamle registrering (ChatGPT, #130) ---- */
+const AT = '2026-11-03T10:00:00.000Z'; const warn = (d) => D.undoneInvoiced(d.visits, d.invoiceLinks).map((x) => x.id); const join = (t) => { t.b.visits = t.b.visits.map((x) => (x.id === t.v.id ? clone(t.get(t.a)) : x)); return t.b; };
+const late = async () => { const t = two(); await t.undo(t.a, t.A, async () => false); t.rest.st.now += 601e3; const [l] = await t.bill(t.b, t.B); assert.equal(l.status, 'kladde'); return { ...t, l, old: Object.values(t.rest.st.drafts)[0].netAmount }; };
+
+test('Gammel registrering faktureret, besøget registreret igen til en anden pris: advarslen bliver, og kladden bogføres ikke, før den er afklaret', async () => {
+  const t = await late(); done(t.a, t.v, { opId: 'ny', at: AT, price: t.old + 50 }); const d = join(t); assert.deepEqual(warn(d), [t.v.id]); assert.equal(t.docs(), 1);
+  await S.bookInvoice(d, admin, t.l.id, t.B); assert.equal(t.l.status, 'kladde'); assert.match(t.l.error, /fortrudt/); assert.equal(Object.keys(t.rest.st.booked).length, 0);
+  t.rest.st.drafts = {}; await S.releaseDraft(d, admin, t.l.id, t.B); assert.deepEqual(warn(d), [], 'afklaret'); const [n] = await t.bill(d, t.B); assert.equal(n.status, 'kladde'); assert.equal(Object.values(t.rest.st.drafts)[0].netAmount, t.old + 50); assert.deepEqual(warn(d), []);
+});
+
+test('Samme forløb, men enheden med den nye registrering fakturerer selv før synk: den finder den gamle kladde og advarer', async () => {
+  const t = await late(); done(t.a, t.v, { opId: 'ny', at: AT, price: t.old + 50 }); const [l] = await t.bill(t.a, t.A); assert.equal(t.docs(), 1); assert.equal(l.total, t.old, 'kladdens eget beløb'); assert.deepEqual(warn(t.a), [t.v.id]);
+  for (const [x, y] of [[t.l, l], [l, t.l]]) { const m = SY.resolveConflict({ kind: 'invoice', id: l.id, data: clone(x) }, { data: clone(y) }); const w = m.take === 'server' ? y : m.data; assert.deepEqual(D.undoneInvoiced(t.a.visits, [w]).map((v) => v.id), [t.v.id], 'også efter synk'); }
+  const k = await late(); done(k.a, k.v, { opId: 'ny', at: AT, price: k.old + 50 }); k.rest.book(Object.keys(k.rest.st.drafts)[0]); await k.bill(k.a, k.A); assert.deepEqual(warn(k.a), [k.v.id], 'allerede bogført');
+});
+
+test('Ingen falsk alarm: almindelig ny kladde, samme pris og dag igen, tabt svar og links fra før denne version', async () => {
+  const t = two(); await t.undo(t.a, t.A); done(t.a, t.v, { opId: 'ny', at: AT, price: 999, extras: [X, { text: '', price: 5 }] }); t.put(t.a); const [l] = await t.bill(t.a, t.A); assert.equal(l.status, 'kladde'); assert.deepEqual(warn(t.a), []); await S.bookInvoice(t.a, admin, l.id, t.A); assert.equal(l.status, 'bogført');
+  const s = await late(); done(s.a, s.v, { opId: 'ny', at: s.get(s.b).completion.at }); assert.deepEqual(warn(join(s)), []);
+  const e = await late(); done(e.a, e.v, { opId: 'ny', at: AT }); assert.deepEqual(warn(join(e)), [e.v.id], 'samme pris, men fakturaen har den gamle dato');
+  const r = two(); r.rest.st.lose['POST/invoices/drafts'] = 1; const [f] = await r.bill(r.a, r.A); assert.equal(f.status, 'fejl'); r.rest.st.now += 601e3; await S.retryInvoice(r.a, admin, f.id, r.A); assert.equal(f.status, 'kladde'); assert.deepEqual(warn(r.a), []);
+  delete f.billed; assert.deepEqual(warn(r.a), []);
 });

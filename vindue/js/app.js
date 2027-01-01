@@ -1892,7 +1892,7 @@ async function ecoPushDialog(customerId) {
 /** Arbejde fra en enhed, der var offline, da kundedata blev ryddet – afklares her, før det kan faktureres. */
 function undoneCard() {
   const xs = isAdmin() ? D.undoneInvoiced(db.visits, db.invoiceLinks) : []; if (!xs.length) return '';
-  return `<div class="card" style="border-color:var(--bad)"><h2>⚠️ Fortrudt, men på en faktura (${xs.length})</h2><p class="small">En anden enhed nåede at fakturere, mens registreringen blev fortrudt. Slet kladden, eller lav en kreditnota i e-conomic.</p>
+  return `<div class="card" style="border-color:var(--bad)"><h2>⚠️ Fortrudt, men på en faktura (${xs.length})</h2><p class="small">Fakturaen gælder den gamle registrering, også hvis besøget er registreret igen. Slet kladden, eller lav en kreditnota i e-conomic.</p>
     ${xs.map((v) => `<div><a href="#" data-cust="${v.customerId}">${esc(cust(v.customerId)?.name)}</a> · ${fmt(v.plannedDate)} · ${esc(v.service)}</div>`).join('')}</div>`;
 }
 function strandedCard() {

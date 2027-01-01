@@ -180,9 +180,14 @@ export function undoVisit(visit, { by, at, reason = '', hold = null }) {
 }
 /** Er netop registreringen på b fortrudt på a? (en ny registrering har et nyt tidspunkt og er ikke ramt) */
 export const undoes = (a, b) => !!a && !!b?.completion && (a.history || []).some((h) => h.action === 'fortrudt' && h.opAt === b.completion.at && h.op === (b.completion.opId ?? null));
-/** Fortrudte besøg, som alligevel er kommet på en faktura (en anden enhed nåede det samtidig). */
-export const undoneInvoiced = (visits, invoiceLinks) => { const held = new Set(invoiceLinks.filter(linkHoldsVisits).flatMap((l) => l.visitIds));
-  return visits.filter((v) => held.has(v.id) && !isBillable(v) && (v.history || []).some((h) => h.action === 'fortrudt')); };
+/** Det, en registrering faktureres som: [beløb ekskl. moms, dato]. Gemmes på fakturalinket, så man kan se, hvilken registrering fakturaen gælder. */
+export const billedAs = (v) => [round2(visitTotal(v)), v.completion?.at?.slice(0, 10) ?? null];
+/** Gælder fakturaen en anden registrering end den, besøget har nu? (fortrudt, eller fortrudt og registreret igen med andet beløb eller anden dato) */
+export const staleOnInvoice = (v, l) => { if (!(v.history || []).some((h) => h.action === 'fortrudt')) return false; if (!isBillable(v)) return true;
+  const b = l.billed?.[v.id], n = billedAs(v); return !!b && (b[0] !== n[0] || b[1] !== n[1]); };
+/** Fortrudte besøg, hvis gamle registrering alligevel er på en faktura. Vises, til kladden er slettet eller fakturaen krediteret – også efter en ny registrering. */
+export const undoneInvoiced = (visits, invoiceLinks) => { const held = new Map(); for (const l of invoiceLinks) if (linkHoldsVisits(l)) for (const id of l.visitIds) held.set(id, [...(held.get(id) || []), l]);
+  return visits.filter((v) => held.get(v.id)?.some((l) => staleOnInvoice(v, l))); };
 
 /** Admin-rettelse: altid sporbar, og ikke tilladt når besøget allerede er knyttet til en faktura. */
 export function correctVisit(visit, { by, at, status, price, reason }, invoiceLinks = []) {
