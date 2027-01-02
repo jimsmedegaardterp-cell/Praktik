@@ -1920,3 +1920,5 @@ export function searchCustomers(db, text) {
     if (own || tasks.has(c.id)) out.set(c.id, { own, tasks: tasks.get(c.id) || [] }); }
   return out;
 }
+/** Kunder, "Vælg alle viste" må tage med: aldrig dem, der kun er fundet på opgaven, for massehandlinger (rute, pris) gælder alle kundens aftaler. */
+export const bulkIds = (found) => [...found].filter(([, x]) => x.own).map(([id]) => id);

@@ -31,3 +31,7 @@ test('en enkeltopgave findes, til den er udført', () => {
   const { db, ag } = base(); ag('g5', '1', 'Algerens', { oneOff: true, intervalWeeks: 0 }); const v = { id: 'v', agreementId: 'g5', customerId: '1', status: 'planlagt', oneOff: true }; db.visits.push(v);
   assert.deepEqual([...S.searchCustomers(db, 'algerens').keys()], ['1']); v.status = 'udført'; assert.equal(S.searchCustomers(db, 'algerens').size, 0);
 });
+test('"Vælg alle" tager ikke dem med, der kun er fundet på opgaven: massehandlinger ville også ramme kundens andre aftaler', () => {
+  const { db } = base(); assert.deepEqual(S.bulkIds(S.searchCustomers(db, 'tagrender')), []); assert.deepEqual(S.bulkIds(S.searchCustomers(db, 'vind')), ['1']);
+  assert.deepEqual(S.bulkIds(S.searchCustomers(db, 'anna')), ['2']); assert.deepEqual(S.bulkIds(S.searchCustomers(db, '')), ['1', '2', '3']);
+});
