@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-02 #197';
+export const VERSION = '2027-01-02 #200';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -2527,8 +2527,10 @@ document.addEventListener('click', async (e) => {
           S.audit(db, ui.user.id, 'routes.optimize.refused', '-', { days: chk.violations.length, max: Math.max(...chk.violations.map((x) => x.total)) });
           return alert(`Forslaget gennemføres ikke: den færdige kalender (efter helligdagsflytning og udjævning) får ${chk.violations.length} dag(e) over ${D.hm(capMin)} eller gør en allerede fuld dag værre: ${ex}${chk.violations.length > 6 ? ' …' : ''}.\n\n`
             + (full.length ? `Der er mere arbejde end plads inden for reglerne i ${full.map((bl) => `${fmt(bl.from)}–${fmt(bl.to)}`).join(', ')} (se kapacitetstabellen). Muligheder: længere vindue, flere arbejdsdage (færre lukkedage), færre kunder i perioden – eller en bevidst beslutning om overtid, som ikke kan træffes her.`
-              : 'Der burde være plads inden for reglerne. Beregn igen, gerne med længere tid.') + (chk.diag.length ? `\n\n(${chk.diag.length} dag(e) er allerede over grænsen i dag uden forslaget, fx fulde af manuelle besøg – de er ikke gjort værre.)` : ''));
+              : 'Der burde være plads inden for reglerne. Beregn igen, gerne med længere tid.') + (chk.diag.length ? `\n\n(${chk.diag.length} dag(e) er over grænsen, uden at forslaget er skyld i det: de er fulde i forvejen.)` : ''));
         }
+        // én opgave, der alene er over grænsen, må flyttes, men aldrig i stilhed
+        if (chk.solo.length && !confirm(`⚠️ ${chk.solo.length} ${chk.solo.length === 1 ? 'dag bliver' : 'dage bliver'} over ${D.hm(capMin)}, fordi én opgave alene er så lang:\n${chk.solo.slice(0, 8).map((x) => `${fmt(x.d)}: ${cust(x.customerId)?.name}, ${D.hm(x.total)} (arbejde ${D.hm(x.work)}${x.total > x.work ? ` + kørsel ${D.hm(x.total - x.work)}` : ''})`).join('\n')}${chk.solo.length > 8 ? '\n…' : ''}\n\nDer ligger ikke andet arbejde på ${chk.solo.length === 1 ? 'dagen' : 'dagene'}, og ingen dag kan rumme opgaven inden for grænsen. Gennemfør alligevel?`)) return;
         // et tidsrum, der ikke nås, er et ønske: det siges, og Jim vælger selv. confirm er synkron, så data er stadig dem, der er kontrolleret
         if (chk.windows.length && !confirm(`⚠️ Kundernes tidsrum kan ikke nås på ${chk.windows.length} ${chk.windows.length === 1 ? 'dag' : 'dage'} efter forslaget:\n${chk.windows.slice(0, 8).map((x) => `${fmt(x.d)}: ${x.lates.map((l) => `${cust(l.customerId)?.name} ${D.hm(l.late)} for sent`).join(', ')}`).join('\n')}${chk.windows.length > 8 ? '\n…' : ''}\n\nGennemfør alligevel? Besøgene kan flyttes bagefter.`)) return;
         const before = optPlanCopy(); // kopi lige før ændringen (kontrollen ovenfor ændrer intet)

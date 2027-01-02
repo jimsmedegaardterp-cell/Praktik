@@ -1728,7 +1728,7 @@ export function levelDays(db, todayIso, { capMin = 540, start = null, isOther = 
  * Den færdige kalender pr. dag: arbejde (inkl. tillæg) + stopMin pr. adresse + skønnet kørsel (luftlinje × 1,3 ved 50 km/t ×
  * kørselsfaktor) i bedste rækkefølge fra og til start – som kalenderens eget dagsskøn uden Google-tal. Bruges af regressionsmålingen
  * og til at afvise forslag, der giver dage over maks.
- * Med dayStart (minutter efter midnat) får dage, hvor en kunde har et tidsrum, også span (afgang til hjemkomst inkl. ventetid), wait, late (den største forsinkelse), lates (pr. kunde med tidsrum) og ags (dagens aftaler); total er stadig arbejde + kørsel.
+ * Med dayStart (minutter efter midnat) får dage, hvor en kunde har et tidsrum, også span (afgang til hjemkomst inkl. ventetid), wait, late (den største forsinkelse), og lates (pr. kunde med tidsrum); total er stadig arbejde + kørsel.
  */
 export function dayTotals(db, fromIso, toIso, { start = null, factor = 1, stopMin = 0, isOther = () => false, only = () => true, dayStart = null } = {}) {
   const win = new Map(); if (dayStart != null) for (const c of db.customers || []) { const w = D.wishTime(c); if (w) win.set(c.id, w); }
@@ -1743,9 +1743,9 @@ export function dayTotals(db, fromIso, toIso, { start = null, factor = 1, stopMi
     const pts = ord.map((id) => addr.get(id) || {}).filter((a) => a.lat != null); let drive = 0; let prev = start;
     for (const a of pts) { if (prev?.lat != null) drive += leg(prev, a); prev = a; } if (prev?.lat != null && start?.lat != null && pts.length) drive += leg(prev, start);
     const work = vs.reduce((s, v) => s + D.visitMin(v), 0) + ids.length * stopMin; // som kalenderens dagsskøn (tillæg tæller med)
-    out[d] = { work: Math.round(work), drive: Math.round(drive), total: Math.round(work + drive), n: vs.length };
+    out[d] = { work: Math.round(work), drive: Math.round(drive), total: Math.round(work + drive), n: vs.length, ags: vs.map((v) => v.agreementId) }; if (vs.length === 1) out[d].solo = vs[0].customerId;
     if (vs.some((v) => win.has(v.customerId))) { const m = new Map(vs.map((v) => [v.id, { a: addr.get(v.addressId) || {}, key: v.addressId || v.id, min: D.visitMin(v), win: win.get(v.customerId) || null }]));
-      const w = windowDay(vs, db.routes, (id) => m.get(id), start, { at: dayStart, stopMin, factor }); Object.assign(out[d], { span: Math.round(w.span), wait: Math.round(w.wait), late: Math.max(0, ...w.late.values()), lates: vs.filter((v) => win.has(v.customerId)).map((v) => ({ agreementId: v.agreementId, customerId: v.customerId, late: w.late.get(v.id) })), ags: vs.map((v) => v.agreementId) }); }
+      const w = windowDay(vs, db.routes, (id) => m.get(id), start, { at: dayStart, stopMin, factor }); Object.assign(out[d], { span: Math.round(w.span), wait: Math.round(w.wait), late: Math.max(0, ...w.late.values()), lates: vs.filter((v) => win.has(v.customerId)).map((v) => ({ agreementId: v.agreementId, customerId: v.customerId, late: w.late.get(v.id) }))}); }
   }
   return out;
 }
@@ -1759,6 +1759,8 @@ export const hardCapMin = (maxH) => Math.min(540, Math.round((Number(maxH) || 9)
  * flytningerne (grundlinje). En dag er et brud, hvis den er over grænsen OG forslaget gør den værre end i dag (ny dag over
  * grænsen, eller mere arbejde på en dag, der allerede er over). Dage, der allerede er over uden forslaget, er en særskilt
  * diagnose (fx fulde af manuelle besøg) – de blokerer ikke, så længe forslaget ikke lægger noget til.
+ * solo: en dag med ét eneste besøg, hvis arbejde og kørsel alene er over grænsen (fx en opgave på 10 t). En dag med den opgave kan aldrig blive kortere,
+ * så den må flyttes, men lå opgaven ikke på dagen i forvejen, skal det siges, før der gennemføres. Undtagelsen gælder ikke ventetid: den kommer af starttidspunktet, ikke af opgaven.
  * Grænsen gælder også hele dagen fra afgang til hjemkomst, når kunder har tidsrum (window: true på bruddet, med dagens aftaler). Optimeringen kender ikke
  * tidsrummene, så en ny beregning hjælper ikke; de flytninger, der giver bruddet, skal fravælges.
  * windows: kunder, der efter forslaget nås senere i forhold til deres tidsrum end i dag. Det er et ønske og blokerer ikke, men skal siges, før der gennemføres.
@@ -1767,10 +1769,11 @@ export function optApplyCheck(db, user, fm, { startIso, untilIso, todayIso, leve
   const run = (moves) => { const sim = JSON.parse(JSON.stringify(db)); if (moves) applyRouteMoves(sim, user, moves, startIso, untilIso, fm.routeAnchors); replanHolidays(sim, todayIso, level);
     return dayTotals(sim, startIso, '9999-12-31', measure || level || {}); };
   const after = run(fm.moves); const base = run(null);
-  const violations = []; const diag = [];
+  const violations = [], diag = [], solo = [];
   for (const [d, x] of Object.entries(after)) {
     const plain = x.total > capMin, span = spanOf(x); if (!plain && span <= capMin) continue; const b = base[d]?.total || 0, bs = spanOf(base[d]);
-    if (plain && (b <= capMin || x.total > b)) violations.push({ d, total: x.total, base: b });
+    if (x.n === 1 && plain && !x.wait) (base[d]?.ags.includes(x.ags[0]) ? diag : solo).push({ d, total: span, work: x.work, customerId: x.solo });
+    else if (x.n > 1 && plain && (b <= capMin || x.total > b)) violations.push({ d, total: x.total, base: b });
     else if (span > capMin && (bs <= capMin || span > bs)) violations.push({ d, total: span, base: bs, wait: x.wait, window: true, agreementIds: x.ags });
     else diag.push({ d, total: span });
   }
@@ -1778,7 +1781,7 @@ export function optApplyCheck(db, user, fm, { startIso, untilIso, todayIso, leve
   const byAg = new Map(); for (const [d, x] of Object.entries(base)) for (const l of x.lates || []) byAg.set(l.agreementId, [...(byAg.get(l.agreementId) || []), { d, late: l.late }]);
   const lateWas = (l, d) => (byAg.get(l.agreementId) || []).reduce((m, y) => (!m || Math.abs(D.diffDays(y.d, d)) < Math.abs(D.diffDays(m.d, d)) ? y : m), null)?.late ?? 0;
   const windows = Object.entries(after).map(([d, x]) => ({ d, lates: (x.lates || []).filter((l) => l.late > 0.5 && l.late > lateWas(l, d) + 0.5).map((l) => ({ customerId: l.customerId, late: Math.round(l.late) })) })).filter((x) => x.lates.length).sort((p, q) => (p.d < q.d ? -1 : 1));
-  return { windows, violations: violations.sort((p, q) => (p.d < q.d ? -1 : 1)), diag: diag.sort((p, q) => (p.d < q.d ? -1 : 1)), after, base };
+  return { windows, solo: solo.sort((p, q) => (p.d < q.d ? -1 : 1)), violations: violations.sort((p, q) => (p.d < q.d ? -1 : 1)), diag: diag.sort((p, q) => (p.d < q.d ? -1 : 1)), after, base };
 }
 
 /** #114: øjebliksbillede af besøgenes datoer før et manuelt valg; changedDates giver bagefter de datoer, valget faktisk har lagt
