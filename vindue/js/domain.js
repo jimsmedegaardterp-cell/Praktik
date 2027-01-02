@@ -82,6 +82,26 @@ export function rhythmFor(p, extraClosed = []) {
  *  rytmen ligger 8/3. En beregning "fra 15/3" skal derfor begynde på rytmedagen 8/3, ellers springes dagene efter 15/3 over. */
 export function rhythmStart(iso, extraClosed = []) { return !SHIFT_FROM || iso < SHIFT_FROM ? iso : rhythmFor(nextWorkday(iso, extraClosed), extraClosed); }
 
+/* ---------------- Kundens ugedage (c.wish.days: 0 = mandag … 4 = fredag) ----------------
+ * Rytmen er uændret. Lander en gang på en anden ugedag (fx fordi en helligdag har rykket planen), køres den på den nærmeste åbne dag, kunden kan; er to lige nær, den senere.
+ */
+/** Kundens ugedage, eller null, når alle hverdage er i orden. */
+export const wishDays = (c) => { const d = [...new Set(c?.wish?.days || [])].filter((x) => Number.isInteger(x) && x >= 0 && x < 5).sort(); return d.length && d.length < 5 ? d : null; };
+/** Nærmeste åbne dag til p på en af ugedagene, tidligst `min`. */
+export function nearestDay(p, days, extraClosed = [], min = '') {
+  for (let n = 0; n < 90; n++) for (const d of n ? [addDays(p, n), addDays(p, -n)] : [p]) if (d >= min && days.includes(weekday(d)) && !isClosedDay(d, extraClosed)) return d;
+  return p < min ? nextWorkday(min, extraClosed) : p;
+}
+/**
+ * Planlagt dato for en rytmedato hos en kunde med ugedage, tidligst `min`. Ville gangen – også på grund af `min` – lande samme dag som den næste i serien
+ * (ugekunde, hvis eneste dag er lukket eller forbi), køres den på sin almindelige dag i stedet, så to gange aldrig lægges oven i hinanden.
+ */
+export function plannedOn(r, { days = null, weeks = 0, min = '' } = {}, extraClosed = []) {
+  const p = plannedFor(r, extraClosed); if (!days) return p; const at = (x) => nearestDay(x, days, extraClosed, min); const d = at(p); if (!weeks) return d;
+  const next = at(plannedFor(addDays(r, weeks * 7), extraClosed)); if (d < next) return d;
+  const own = p < min ? nextWorkday(min, extraClosed) : p; return own === next ? nextWorkday(addDays(own, 1), extraClosed) : own;
+}
+
 /* ---------------- Besøgsplan ----------------
  * En aftale har en grundrytme: anchorDate + k * intervalWeeks.
  * Besøget får et deterministisk id `${agreementId}#${k}` → samme besøg kan aldrig dannes to gange.
@@ -103,7 +123,7 @@ export const priceChain = (a) => { const last = (a.priceHistory || []).reduce((m
 export function priceAt(a, dateIso) { if (!priceChain(a)) return a.price; let f = null; for (const h of a.priceHistory || []) if (h.from > dateIso && (!f || h.from < f.from)) f = h; return f ? f.old : a.price; }
 /** Reguleringer efter datoen: [{ from, price }] i rækkefølge. */
 export const comingPrices = (a, dateIso) => !priceChain(a) ? [] : [...new Set((a.priceHistory || []).map((h) => h.from).filter((d) => d > dateIso))].sort().map((from) => ({ from, price: priceAt(a, from) }));
-export function generateVisits(agreement, fromIso, toIso_, existing = [], extraClosed = []) {
+export function generateVisits(agreement, fromIso, toIso_, existing = [], extraClosed = [], wish = {}) {
   if (!agreement.active || !agreement.intervalWeeks) return []; // 0 = "Ikke fast"
   const have = new Set(existing.map((v) => v.id));
   // en dag, hvor aftalen allerede er registreret, får ikke et nyt planlagt besøg (fx når rytmen ændres, efter at dagens besøg er udført)
@@ -118,7 +138,7 @@ export function generateVisits(agreement, fromIso, toIso_, existing = [], extraC
     if (!inSeason(agreement, r)) continue;
     let id = `${agreement.idPrefix || agreement.id}#${k}`; while (payOnly.has(id)) id += '+'; // idPrefix sættes når rytmen/startdatoen ændres, så nye besøg ikke får gamle besøgs id
     if (have.has(id)) continue;
-    const plannedDate = plannedFor(r, extraClosed); if (taken.has(plannedDate)) continue;
+    const plannedDate = plannedOn(r, { ...wish, weeks: agreement.intervalWeeks }, extraClosed); if (taken.has(plannedDate)) continue;
     out.push({
       id, agreementId: agreement.id, customerId: agreement.customerId, addressId: agreement.addressId,
       routeId: agreement.routeId, seriesIndex: k, rhythmDate: r, plannedDate,
@@ -279,7 +299,7 @@ export function customerFlags(c, addresses, agreements) {
   return [...new Set(out)];
 }
 
-export function moveVisit(visits, agreement, visitId, newDate, mode, { by, at }, extraClosed = []) {
+export function moveVisit(visits, agreement, visitId, newDate, mode, { by, at }, extraClosed = [], days = null) {
   const v = visits.find((x) => x.id === visitId);
   if (!v) throw new Error('Besøg findes ikke');
   if (v.status !== 'planlagt' && v.status !== 'udsat') throw new Error('Kun planlagte/udsatte besøg kan flyttes');
@@ -297,7 +317,7 @@ export function moveVisit(visits, agreement, visitId, newDate, mode, { by, at },
     if (x.agreementId !== agreement.id || x.seriesIndex < v.seriesIndex) return x;
     if (x.status !== 'planlagt' && x.status !== 'udsat') return x;
     const r = rhythmDate(ag, x.seriesIndex);
-    const n = { ...x, rhythmDate: r, plannedDate: x.id === visitId ? newDate : plannedFor(r, extraClosed), status: 'planlagt' }; delete n.lvl; // ny rytme – fulde dage udjævnes igen
+    const n = { ...x, rhythmDate: r, plannedDate: x.id === visitId ? newDate : plannedOn(r, { days, weeks: agreement.intervalWeeks, min: newDate }, extraClosed), status: 'planlagt' }; delete n.lvl; // ny rytme – fulde dage udjævnes igen
     n.history = log(n, x.plannedDate);
     return n;
   }) , delta };
@@ -421,6 +441,8 @@ export function agreementFitsRoute(agreement, route) {
   if (!route || !agreement.intervalWeeks) return true;
   return routeRuns(route, agreement.anchorDate) && agreement.intervalWeeks % route.intervalWeeks === 0;
 }
+/** Blev besøget fastholdt på sin dato, da kundens ugedage blev ændret (services.setWishDays)? Så bliver det dér, til dagen er kørt. Kun en lukkedag ophæver det. */
+export const heldVisit = (v, closed = []) => !!v.held && v.held === v.plannedDate && !isClosedDay(v.plannedDate, closed);
 /** Besøg flyttet i hånden "kun denne gang" (moveVisit keep / ferieflytning): datoen er et bevidst valg og ligger fast (som services.movableVisit). */
 export const handMoved = (v) => (v.history || []).some((h) => h.action === 'flyttet');
 /** Enkeltbesøg ("Ikke fast"-kunder eller ekstra besøg). Id indeholder dato → samme dag kan ikke bookes to gange. */
