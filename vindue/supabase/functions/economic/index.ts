@@ -52,6 +52,8 @@ const customerBody = (c: any, s: any) => ({ ...contactBody(c), country: 'Danmark
   vatZone: { vatZoneNumber: num(s.vatZone, 'momszone') }, ...(s.layout ? { layout: { layoutNumber: num(s.layout, 'layout') } } : {}) });
 const normName = (v: unknown) => String(v ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
 const sameName = (a: unknown, b: unknown) => normName(a) === normName(b);
+/** Ældste app, der må bruge e-conomic. Ældre ville sende uden aftalenummer (før 164) eller fakturere samlede huse enkeltvis (før 165). */
+const MIN_APP = 165;
 /** Filtersyntaks: specialtegn escapes med $ (restdocs → "Escaping special characters"). */
 const filterText = (v: string) => encodeURIComponent(v.replace(/[$()*,[\]]/g, (ch) => '$' + ch));
 const pickCustomer = (c: any) => ({ customerNumber: c.customerNumber, name: c.name, address: c.address, zip: c.zip, city: c.city, email: c.email, mobilePhone: c.mobilePhone, phone: c.telephoneAndFaxNumber, cvr: c.corporateIdentificationNumber });
@@ -98,7 +100,7 @@ const rejected = (e: unknown) => e instanceof EcoError && /^e-conomic 4(?!08)\d\
 
 const OPS: Record<string, (p: any, ctx: Ctx) => Promise<unknown>> = {
   /** Test forbindelsen */
-  async ping() { const d = await eco('/self'); return { agreementNumber: d.agreementNumber, company: d.company?.name, userName: d.userName }; },
+  async ping() { const d = await eco('/self'); return { minApp: MIN_APP, agreementNumber: d.agreementNumber, company: d.company?.name, userName: d.userName }; },
   /** Lister til opsætningen i appen */
   async options() {
     const [layouts, paymentTerms, vatZones, customerGroups, products, journals, accounts] = await Promise.all([
@@ -214,7 +216,7 @@ Deno.serve(async (req) => {
     const ctx: Ctx = { rpc: async (name, args) => { const { data, error } = await sb.rpc(name, { o: m.org_id, ...args });
       if (error) throw new EcoError(/PGRST202|Could not find the function/i.test(`${error.code} ${error.message}`) ? 'Kør den nye schema.sql i Supabase – låsen mod dobbeltfakturering mangler' : 'Lås mod dobbeltfakturering: ' + error.message, 409); return data; } };
     const fn = Object.hasOwn(OPS, op) ? OPS[op] : undefined; if (!fn) throw new EcoError('Ukendt handling', 400);
-    if (!(Number(p.app) >= 164)) throw new EcoError('Opdatér appen på denne enhed (genindlæs den) – den er for gammel til at bruge e-conomic. Intet er sendt'); // også ping: ældre apps henter aftalenummeret dér, før de bruger databasens lås
+    if (!(Number(p.app) >= MIN_APP)) throw new EcoError('Opdatér appen på denne enhed (genindlæs den) – den er for gammel til at bruge e-conomic. Intet er sendt'); // også ping: ældre apps henter aftalenummeret dér, før de bruger databasens lås
     // Alt andet end forbindelsestest og lister kræver, at appen er bekræftet til netop det regnskab, nøglen hører til.
     if (op !== 'ping' && op !== 'options') {
       if (!p.agreement) throw new EcoError('Appen på denne enhed er ikke bekræftet til regnskabet – genindlæs appen, og se Admin → e-conomic. Intet er sendt');

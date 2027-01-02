@@ -58,7 +58,7 @@ test('fortryd uden bekræftet regnskab, eller fra en app før #164, rører hverk
   const undo = (t, api) => S.undoReserved(t.db, admin, t.v.id, { economic: api, send: async () => true }); const status = (t) => t.db.visits.find((v) => v.id === t.v.id).status;
   for (const confirmedAgreement of [undefined, null, '']) { const t = setup({ confirmedAgreement }); done(t.db, t.v); const { used, api } = withLock(t); await assert.rejects(undo(t, api), /ikke bekræftet/); assert.deepEqual(used, []); assert.equal(status(t), 'udfoert'); }
   const old = setup(); done(old.db, old.v); const { used, api } = withLock(old, (op, p) => { const { app, agreement, ...rest } = p; return old.call(op, { ...rest, app: undefined, agreement: undefined }); }); await assert.rejects(undo(old, api), /for gammel/); assert.deepEqual(used, []); assert.equal(status(old), 'udfoert');
-  for (const app of [undefined, null, 0, 163, 'x']) for (const op of ['ping', 'options', 'book', 'createInvoiceDraft']) await assert.rejects(old.call(op, { app }), /for gammel/);
+  for (const app of [undefined, null, 0, 163, 164, 'x']) for (const op of ['ping', 'options', 'book', 'createInvoiceDraft']) await assert.rejects(old.call(op, { app }), /for gammel/);
   const ok = setup(); done(ok.db, ok.v); const l = withLock(ok); await undo(ok, l.api); assert.equal(status(ok), 'planlagt'); assert.ok(l.used.includes('invoice_reserve'), 'kontrol: med det rigtige regnskab virker det');
 });
 

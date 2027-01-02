@@ -123,6 +123,7 @@ export function gdprUpdates(plan, db) {
     const c = pc.extId && byNo.get(pc.extId); if (!c) continue;
     const set = {}; const x = pc.extra;
     const want = { billingSkvizId: x.billingSkvizId ?? undefined, invoiceType: x.invoiceType, invoiceInterval: x.invoiceInterval, smsBefore: x.smsBefore, smsAfter: x.smsAfter, callBefore: x.callBefore, paymentDays: x.paymentDays, paymentTerms: x.paymentTerms, blocked: x.blocked, skvizId: x.skvizId };
+    if (c.invoiceInterval === 'betaler') delete want.invoiceInterval, delete want.paymentDays, delete want.paymentTerms; // valgt i appen – findes ikke i SkvizBiz
     if (x.ean) want.ean = x.ean; if (x.cvr) want.cvr = x.cvr; if (x.createdAt) want.createdAt = x.createdAt;
     if (pc.paymentMethod === 'kontant') want.paymentMethod = 'kontant';
     if (!c.phone && pc.phone) want.phone = pc.phone; if (!c.email && pc.email) want.email = pc.email;

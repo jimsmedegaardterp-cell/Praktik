@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-01 #164';
+export const VERSION = '2027-01-02 #166';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -59,11 +59,12 @@ async function load() {
 // Gemmer hele db i IndexedDB. Flere gem lige efter hinanden slås sammen; rækkefølgen bevares.
 let saving = null, again = false;
 let dbKey = KEY; // indlogget: hver bruger har sine egne lokale data (KEY:brugerid)
+/** → true, når det er gemt på enheden */
 function persist() {
   if (saving) { again = true; return saving; }
   saving = (async () => {
-    try { do { again = false; await KV.set(dbKey, db); } while (again); }
-    catch (e) { toast('⚠️ Kunne ikke gemme på enheden (' + (e?.name === 'QuotaExceededError' ? 'lageret er fuldt' : e?.message || e) + '). Tag en backup under Admin.'); console.error(e); }
+    try { do { again = false; await KV.set(dbKey, db); } while (again); return true; }
+    catch (e) { toast('⚠️ Kunne ikke gemme på enheden (' + (e?.name === 'QuotaExceededError' ? 'lageret er fuldt' : e?.message || e) + '). Tag en backup under Admin.'); console.error(e); return false; }
     finally { saving = null; }
   })();
   return saving;
@@ -250,19 +251,19 @@ function kunder() {
 }
 function kundekort(c) {
   const adrs = db.addresses.filter((a) => a.customerId === c.id && !a.archived);
-  const ags = db.agreements.filter((a) => a.customerId === c.id);
+  const ags = db.agreements.filter((a) => a.customerId === c.id && (!a.oneOff || nextOpen(a.id))); // en udført enkeltopgave står kun under Besøg
   const vs = db.visits.filter((v) => v.customerId === c.id).sort((a, b) => b.plannedDate.localeCompare(a.plannedDate));
   const t = todayIso();
   const msgs = db.smsMessages.filter((m) => m.customerId === c.id).sort((a, b) => a.at.localeCompare(b.at));
   msgs.forEach((m) => (m.read = true));
   const invs = liveLinks().filter((l) => l.customerId === c.id);
-  $view.innerHTML = `<div class="row" style="margin-bottom:10px"><button data-act="back">← Kunder</button><span class="sp"></span><button data-act="editCustomer" data-id="${c.id}">Rediger</button><button data-act="exportCustomer" data-id="${c.id}">Hent data (GDPR)</button><button class="bad" data-act="deleteCustomer" data-id="${c.id}">Slet</button></div>
+  $view.innerHTML = `<div class="row" style="margin-bottom:10px"><button data-act="back">← Kunder</button><span class="sp"></span>${isAdmin() ? `<button class="pri" data-act="newTask" data-id="${c.id}">+ Ny opgave</button>` : ''}<button data-act="editCustomer" data-id="${c.id}">Rediger</button><button data-act="exportCustomer" data-id="${c.id}">Hent data (GDPR)</button><button class="bad" data-act="deleteCustomer" data-id="${c.id}">Slet</button></div>
   <div class="grid">
     <div class="card"><h2>${esc(c.name)} ${c.customerNo || c.skvizbizId ? `<span class="small mute">#${esc(c.customerNo || c.skvizbizId)}</span>` : ''}</h2>
       <div>📞 <a href="tel:${esc(D.normalizePhone(c.phone) || '')}">${esc(c.phone)}</a></div>
       ${c.email ? `<div>✉️ ${esc(c.email)}</div>` : ''}
       <div class="small mute">${esc(PAY[c.paymentMethod] ?? 'Bankoverførsel')} · ${esc(c.paymentTerms)} · ${D.isVatFree(c) ? 'Momsfri' : 'Momspligtig'} · e-conomic kundenr.: ${c.economicNumber ?? '<i>ikke oprettet</i>'}${ecoReal() ? ` <button class="small" data-act="ecoLink" data-id="${c.id}">${c.economicSynced ? 'Ret kobling' : 'Kobl'}</button>${c.economicSynced ? ` <button class="small ${c.economicDirty ? 'pri' : ''}" data-act="ecoPush" data-id="${c.id}">${c.economicDirty ? 'Send ændringer til e-conomic' : 'Sammenlign med e-conomic'}</button>` : ''}` : ''}</div>
-      <div class="small mute">${esc(c.group || 'Privat kunder')} · ${esc(INVTYPE[c.invoiceType || 'email'])} · ${c.invoiceInterval === 'maaned' ? 'samlet pr. måned' : 'faktura ved hvert besøg'}${c.cvr ? ' · CVR ' + esc(c.cvr) : ''}</div>
+      <div class="small mute">${esc(c.group || 'Privat kunder')} · ${esc(INVTYPE[c.invoiceType || 'email'])} · ${{ maaned: 'samlet pr. måned', betaler: 'samlet, når egen adresse er taget' }[c.invoiceInterval] || 'faktura ved hvert besøg'}${c.cvr ? ' · CVR ' + esc(c.cvr) : ''}</div>
       <div class="row small" style="margin-top:4px">${c.callBefore ? '<span class="pill warn">📞 Ring før besøg</span>' : ''}${c.smsBefore ? '<span class="pill">SMS før besøg</span>' : ''}${c.smsAfter ? '<span class="pill">SMS efter besøg</span>' : ''}</div>
       ${S.billingText(c.billing) && !c.billTo ? `<div class="small" style="margin-top:4px">🧾 Faktura sendes til: ${c.billing.name ? esc(c.billing.name) + ', ' : ''}${esc(S.billingText(c.billing))}</div>` : ''}
       ${c.billTo && cust(c.billTo) ? `<div class="small" style="margin-top:4px">💳 Faktureres via: <a href="#" data-cust="${c.billTo}">${esc(cust(c.billTo).name)}</a></div>` : ''}
@@ -319,8 +320,9 @@ function customerForm(c, preset = null) {
     <div class="row"><label><span>CVR nr.</span><input name="cvr" value="${esc(c.cvr || '')}" style="width:120px"></label><label><span>Kontaktperson</span><input name="contact" value="${esc(c.contact || '')}"></label></div>
     <h3>Fakturering og betaling</h3>
     <div class="row"><label><span>Fakturatype</span><select name="invoiceType">${Object.entries(INVTYPE).map(([k, v]) => `<option value="${k}" ${k === (c.invoiceType || 'email') ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
-    <label><span>Fakturainterval</span><select name="invoiceInterval"><option value="besoeg" ${c.invoiceInterval !== 'maaned' ? 'selected' : ''}>Ved hvert besøg</option><option value="maaned" ${c.invoiceInterval === 'maaned' ? 'selected' : ''}>Samlet pr. måned</option></select></label>
+    <label><span>Fakturainterval</span><select name="invoiceInterval"><option value="besoeg">Ved hvert besøg</option><option value="maaned" ${c.invoiceInterval === 'maaned' ? 'selected' : ''}>Samlet pr. måned</option><option value="betaler" ${c.invoiceInterval === 'betaler' ? 'selected' : S.jointAllowed(db, !!cloud?.economic) ? '' : 'disabled'}>Saml, til egen adresse er taget</option></select></label>
     <label><span>Betalingsbetingelser: d.d. +</span><input name="paymentDays" type="number" min="0" value="${c.paymentDays ?? 8}" style="width:70px"> dage</label></div>
+    <p class="small mute">"Saml, til egen adresse er taget" er til kunder, der betaler for flere adresser: alle husene kommer på én faktura, dagen efter at kundens egen adresse er taget. Fristen regnes derfra, så 8 dage er normalt nok.${S.jointAllowed(db, !!cloud?.economic) ? '' : ' <b>Kan vælges, når den nye serverfunktion er lagt ind i Supabase, og Admin → e-conomic har været åbnet.</b>'}</p>
     <div class="row"><label><span>Betaling</span><select name="paymentMethod">${Object.entries(PAY).map(([k, v]) => `<option value="${k}" ${k === (c.paymentMethod || 'bank') ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
     <label><input type="checkbox" name="vatLiable" ${D.isVatFree(c) ? '' : 'checked'}> Momspligtig</label></div>
     ${c.billTo && cust(c.billTo) ? `<p class="small">💳 Faktureres via <b>${esc(cust(c.billTo).name)}</b> – fakturaen går til betalerens adresse, og betalerens kundekort afgør, om der er moms på.</p>` : ''}
@@ -418,7 +420,7 @@ function bulkCustomers(kind) {
     ui._smsList = cs.filter((c) => D.normalizePhone(c.phone)).map((c) => ({ c, text: D.renderTemplate(f.text, { navn: c.name.split(' ')[0] }) }));
     setTimeout(() => openDlg(`<h2>Send SMS (${ui._smsList.length})</h2>${ui._smsList.map((x, i) => `<div class="row" style="border-bottom:1px solid var(--line);padding:6px 0"><div class="sp"><b>${esc(x.c.name)}</b><div class="small mute">${esc(x.text)}</div></div><a class="btn pri" data-smsi="${i}" href="${smsLink(D.normalizePhone(x.c.phone), x.text)}">📱 Send</a></div>`).join('')}`, null, 'Luk'), 50); });
   if (kind === 'group') return openDlg(`<h2>👥 Kundegruppe for ${n} kunder</h2><label><span>Ny gruppe</span><select name="g">${GROUPS.map((g) => `<option>${esc(g)}</option>`).join('')}</select></label>`, (f) => { cs.forEach((c) => (c.group = f.g)); S.audit(db, ui.user.id, 'customers.group', '-', { n, group: f.g }); toast(`${n} kunder flyttet til ${f.g}`); });
-  if (kind === 'interval') return openDlg(`<h2>🧾 Fakturainterval for ${n} kunder</h2><label><span>Faktura</span><select name="iv"><option value="besoeg">Ved hvert besøg</option><option value="maaned">Samlet pr. måned</option></select></label>`, (f) => { cs.forEach((c) => (c.invoiceInterval = f.iv)); S.audit(db, ui.user.id, 'customers.invoiceInterval', '-', { n, v: f.iv }); toast('Fakturainterval opdateret'); });
+  if (kind === 'interval') return openDlg(`<h2>🧾 Fakturainterval for ${n} kunder</h2><label><span>Faktura</span><select name="iv"><option value="besoeg">Ved hvert besøg</option><option value="maaned">Samlet pr. måned</option>${S.jointAllowed(db, !!cloud?.economic) ? '<option value="betaler">Saml, til egen adresse er taget</option>' : ''}</select></label>`, (f) => { cs.forEach((c) => (c.invoiceInterval = f.iv)); S.audit(db, ui.user.id, 'customers.invoiceInterval', '-', { n, v: f.iv }); toast('Fakturainterval opdateret'); });
   if (kind === 'remember') return openDlg(`<h2>📝 Husk næste gang – ${n} kunder</h2><label><span>Tekst (udskrives på ruteseddel én gang)</span><input name="t" required></label>`, (f) => { cs.forEach((c) => (c.rememberNext = f.t.trim())); S.audit(db, ui.user.id, 'customers.remember', '-', { n }); toast('Gemt på ' + n + ' kunder'); });
   if (kind === 'route') { const ags = db.agreements.filter((a) => a.active && ids.includes(a.customerId));
     return openDlg(`<h2>🗺 Flyt ${n} kunder til rute</h2><label><span>Rute</span><select name="r">${db.routes.map((r) => `<option value="${r.id}">${esc(r.name)} (hver ${r.intervalWeeks}. uge · næste ${fmt(D.nextRouteDate(r, todayIso()) || todayIso())})</option>`).join('')}</select></label>
@@ -654,6 +656,38 @@ function visitDialog(id) {
     ${isAdmin() ? `<div class="row"><button type="button" data-act="obsEdit" data-a="${v.addressId}" data-c="${c.id}">✏ Beskrivelse og OBS</button><button type="button" data-act="moveFromDlg" data-id="${id}">Flyt…</button><button type="button" data-act="cancelVisit" data-id="${id}" class="bad">Aflys</button><button type="button" data-cust="${c.id}">Kundekort</button></div>` : ''}${isFlagged(v) ? `<p class="warn-t small">🔔 Meldt udsat af ${esc(v.flag.byName || '')}${v.flag.note ? ': ' + esc(v.flag.note) : ''}</p>` : ''}
     ${canUndo(v) ? `<p><button type="button" data-act="undoReg" data-id="${id}">↩ Fortryd registrering</button></p>` : ''}
     <h3>Historik</h3>${v.history.map((h) => `<div class="small">${esc(h.at?.slice?.(0, 16) ?? '')} · ${esc(h.action)} ${h.from ? esc(h.from) + ' → ' + esc(h.to) : ''} ${esc(h.note ?? '')}</div>`).join('') || '<div class="small mute">Ingen</div>'}`, null, 'Luk');
+}
+/** "+ Ny opgave" på kundekortet: skriv opgave og pris, og fakturér med det samme, læg i køen, eller planlæg den. */
+function taskDialog(customerId) {
+  const c = cust(customerId); const adrs = db.addresses.filter((a) => a.customerId === customerId && !a.archived); if (!adrs.length) return toast('Kunden mangler en adresse – tryk "+ Adresse" først');
+  const real = ecoReal(); const drafts = onlyDrafts(); const payer = S.payerOf(db, c); const shown = S.taskIntent(db, customerId, ecoApi()); const taskId = S.uid('ag');
+  openDlg(`<h2>Ny opgave – ${esc(c.name)}</h2>
+    <label style="display:block"><span>Opgave (står på fakturaen)</span><input name="text" required placeholder="Fx rens af tagrender" style="width:100%;box-sizing:border-box"></label>
+    <div class="row"><label><span>Pris ekskl. moms</span><input name="price" type="number" min="0" step="any" required style="width:120px"></label><span class="small mute" id="tGross"></span>
+      <label><span>Dato</span><input name="date" type="date" required value="${todayIso()}"></label></div>
+    ${adrs.length > 1 ? `<label><span>Adresse</span><select name="addressId">${adrs.map((a) => `<option value="${a.id}">${esc(a.street)}</option>`).join('')}</select></label>` : ''}
+    <div><label><input type="radio" name="how" value="now" checked> <b>Udført</b> – ${real ? (drafts ? 'lav en kladde i e-conomic nu' : 'lav fakturaen nu') : 'lav en kladde nu (øve-udgave)'}</label>
+      <label><input type="radio" name="how" value="queue"> <b>Udført</b> – læg den i fakturakøen</label>
+      <label><input type="radio" name="how" value="plan"> <b>Skal laves</b> – sæt den i kalenderen</label></div>
+    <div class="row" id="tDone"><label><span>Provision til</span><select name="employeeId"><option value="">Ingen</option>${db.employees.filter((e) => e.active !== false).map((e) => `<option value="${e.id}">${esc(e.name)}</option>`).join('')}</select></label></div>
+    <div class="row" id="tPlan" hidden><label><span>Rute (valgfri)</span><select name="routeId"><option value="">Ingen</option>${db.routes.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join('')}</select></label>
+      <label><span>Tid (minutter)</span><input name="durationMin" type="number" min="1" value="60" style="width:80px"></label></div>
+    ${payer !== c ? `<p class="small">💳 Fakturaen går til <b>${esc(payer.name)}</b>.</p>` : ''}`,
+  async (f) => {
+    const go = f.how === 'now'; const done = go || f.how === 'queue';
+    if (go && !(Number(f.price) > 0)) return 'Skriv en pris';
+    if (go && real && S.economicLeftovers(db)) return 'Der ligger data fra en tidligere e-conomic-opsætning. Ryd dem først under Admin → e-conomic.';
+    if (go && shown.book && !confirm(`Lav fakturaen til ${payer.name} nu? Den bogføres${db.settings.economic.sendEmail === false ? '' : ' og sendes'} med det samme.`)) return false;
+    const pct = Math.round((emp(f.employeeId)?.commissionRate ?? db.settings.commissionRate) * 1000) / 10;
+    const task = { taskId, customerId, addressId: f.addressId || adrs[0].id, text: f.text, price: f.price, date: f.date, durationMin: f.durationMin, routeId: done ? null : f.routeId, done, employeeId: f.employeeId || null, pct };
+    if (!go) { S.addTask(db, ui.user, task); await save(); return void toast(done ? 'Opgaven ligger i fakturakøen' : `Opgaven er sat i kalenderen ${fmt(f.date)}`); }
+    const sync = async () => { if (!syncer) return !ecoReal(); for (let i = 0; i < 40 && syncInfo.status === 'syncing'; i++) await new Promise((r) => setTimeout(r, 250)); await doSync(true); return syncInfo.status === 'ok'; };
+    const r = await S.invoiceTask(db, ui.user, task, { shown, economic: ecoApi, persist, sync }); await save(); const l = r.link;
+    ui.customer = null; ui.tab = 'faktura'; // går fakturaen galt, ligger opgaven her og kan prøves igen
+    toast(!l ? `Opgaven ligger i fakturakøen, men er ikke faktureret: ${r.queued}` : l.status === 'kladde' ? `Kladde ${l.draftNumber ?? ''} er oprettet` : l.status === 'bogført' ? `Faktura ${l.invoiceNumber} er lavet` : l.status === 'kobling' ? 'Vælg, hvilken kunde i e-conomic det er' : `Ikke faktureret: ${l.error || 'se listen'}`);
+  });
+  const body = document.getElementById('dlgBody'); const upd = () => { const p = Number(body.elements.price.value); const plan = body.elements.how.value === 'plan'; document.getElementById('tGross').textContent = p > 0 ? `= ${kr(S.grossOf(db, c, p))} ${D.isVatFree(payer) ? '(momsfri)' : 'inkl. moms'}` : '';
+    document.getElementById('tPlan').hidden = !plan; document.getElementById('tDone').hidden = plan; }; body.oninput = upd; upd();
 }
 /** Kunde trukket over i en anden rute: kun denne gang eller fremover på den rute. */
 function routeDropDialog(id, rid, day) {
@@ -922,7 +956,7 @@ function printView() {
   const byDay = new Map(); for (const [rid, d] of keys) byDay.set(d, [...(byDay.get(d) || []), rid]);
   const days = [...byDay.keys()].sort();
   // A4-fakturaer er slået fra indtil e-conomic er koblet på (fakturanumre skal komme derfra)
-  const invVisits = !db.settings.printInvoices ? [] : days.flatMap((d) => byDay.get(d).flatMap((rid) => routeStops(rid, d))).filter((v) => v.status === 'planlagt' || v.status === 'udsat').filter((v) => { const c = cust(v.customerId); return ((c.billTo && cust(c.billTo)) || c).invoiceType === 'print'; });
+  const invVisits = !db.settings.printInvoices ? [] : days.flatMap((d) => byDay.get(d).flatMap((rid) => routeStops(rid, d))).filter((v) => v.status === 'planlagt' || v.status === 'udsat').filter((v) => { const c = cust(v.customerId); const p = (c.billTo && cust(c.billTo)) || c; return p.invoiceType === 'print' && p.invoiceInterval !== 'betaler'; }); // samlede fakturaer kendes først bagefter
   $view.innerHTML = `<div class="toolbar noprint"><button data-act="planBack">← Kalender</button><h2 class="sp">Udskriv ${days.length} ${days.length === 1 ? 'dag' : 'dage'}${invVisits.length ? ` · ${invVisits.length} A4-fakturaer` : ''}</h2><button class="pri" data-act="print">🖨 Udskriv</button></div>
     ${invVisits.length ? '<p class="small mute noprint">Fakturaerne er til kunder med fakturatype "Papir". Fakturanummer tildeles, når fakturaen bogføres i e-conomic.</p>' : ''}
     <div class="card sheet">${days.map((d) => daySheetHtml(d, byDay.get(d).sort((a, b) => route(a).name.localeCompare(route(b).name)))).join('')}${invVisits.map(invoiceHtml).join('')}</div>`;
@@ -2002,21 +2036,27 @@ function strandedCard() {
       <div class="small mute">${!x.customer ? 'Kunden findes ikke entydigt i de nye data' : x.target ? `Ser ud til at være besøget ${fmt(x.target.plannedDate)}` : 'Intet planlagt besøg passer – lægges ind som ekstra besøg'}</div></td>
       <td>${x.customer ? `<button class="pri" data-act="strMove" data-id="${esc(x.visit.id)}">Overfør til kunden</button> ` : ''}<button class="bad" data-act="strDrop" data-id="${esc(x.visit.id)}">Slet</button></td></tr>`).join('')}</table></div>`;
 }
+/** Ventende besøg i køen: hvem og hvad der ventes på. Uden et planlagt besøg hos betaleren ville husene vente for evigt – det skal ses. */
+function waitText(p) {
+  if (!p) return ''; if (db.visits.some((v) => v.customerId === p.id && D.isBillable(v) && v.completion?.at && D.dkDate(v.completion.at) === D.dkDate(Date.now()))) return '<div class="small mute">⏳ samles på én faktura i morgen</div>';
+  const next = db.visits.filter((v) => v.customerId === p.id && (v.status === 'planlagt' || v.status === 'udsat')).map((v) => v.plannedDate).sort()[0];
+  return next ? `<div class="small mute">⏳ venter på ${esc(p.name)}s egen adresse (${fmt(next)})</div>` : `<div class="small" style="color:var(--bad)">⚠️ venter på ${esc(p.name)}, som ikke har noget planlagt besøg – vælg selv til fakturering</div>`;
+}
 function faktura() {
-  const q = invQueue().sort((a, b) => a.completion.at.localeCompare(b.completion.at));
+  const waits = S.payerWait(db); const q = invQueue().sort((a, b) => a.completion.at.localeCompare(b.completion.at));
   const links = [...liveLinks()].reverse();
   const drafts = onlyDrafts(); const manual = D.releasedVisits(db.invoiceLinks); const dirty = ecoReal() ? db.customers.filter((c) => c.economicDirty && !c.deleted) : [];
   $view.innerHTML = ecoTabs() + undoneCard() + strandedCard() + overdueCard() + cashCard() + `<div class="card"><div class="row"><h2 class="sp">Faktureringskø (${q.length})</h2><label class="small"><input type="checkbox" id="perC" ${db.settings.perCustomerInvoice ? 'checked' : ''}> Samlefaktura pr. kunde</label></div>
-    ${q.length ? `<table><tr><th><input type="checkbox" id="all" checked></th><th>Udført</th><th>Kunde</th><th class="hide-m">Ydelse</th><th>Af</th><th>Pris</th></tr>${q.map((v) => `<tr><td><input type="checkbox" class="qv" value="${v.id}" checked></td><td>${fmt(v.completion.at.slice(0, 10))}</td><td>${esc(cust(v.customerId).name)}${cust(v.customerId).billTo ? `<div class="small mute">💳 faktureres via ${esc(cust(cust(v.customerId).billTo)?.name)}</div>` : ''}</td><td class="hide-m small">${esc(v.service)}${v.status === 'delvis' ? ' (delvis)' : ''}${v.completion.priceChanged ? ' <span class="pill warn">pris ændret</span>' : ''}${manual.has(v.id) ? ' <span class="pill warn" title="Krediteret eller slettet kladde – faktureres ikke automatisk">kun i hånden</span>' : ''}${v.completion.note ? `<br>💬 ${esc(v.completion.note)}` : ''}</td><td>${esc(emp(v.completion.by)?.name ?? v.completion.by)}<div class="small mute">${esc(PAY[cust(v.customerId).paymentMethod] ?? '')}${v.completion.cashPaid ? ` <span class="pill ok">${v.completion.payMethod === 'mobilepay' ? 'MobilePay' : 'kontant'} modtaget</span>` : ''}</div></td><td>${kr(D.visitTotal(v))}</td></tr>`).join('')}</table>
+    ${q.length ? `<table><tr><th><input type="checkbox" id="all" checked></th><th>Udført</th><th>Kunde</th><th class="hide-m">Ydelse</th><th>Af</th><th>Pris</th></tr>${q.map((v) => `<tr><td><input type="checkbox" class="qv" value="${v.id}" ${waits(v) ? 'data-wait="1"' : 'checked'}></td><td>${fmt(v.completion.at.slice(0, 10))}</td><td>${esc(cust(v.customerId).name)}${cust(v.customerId).billTo ? `<div class="small mute">💳 faktureres via ${esc(cust(cust(v.customerId).billTo)?.name)}</div>` : ''}${waitText(waits(v))}</td><td class="hide-m small">${esc(v.service)}${v.status === 'delvis' ? ' (delvis)' : ''}${v.completion.priceChanged ? ' <span class="pill warn">pris ændret</span>' : ''}${manual.has(v.id) ? ' <span class="pill warn" title="Krediteret eller slettet kladde – faktureres ikke automatisk">kun i hånden</span>' : ''}${v.completion.note ? `<br>💬 ${esc(v.completion.note)}` : ''}</td><td>${esc(emp(v.completion.by)?.name ?? v.completion.by)}<div class="small mute">${esc(PAY[cust(v.customerId).paymentMethod] ?? '')}${v.completion.cashPaid ? ` <span class="pill ok">${v.completion.payMethod === 'mobilepay' ? 'MobilePay' : 'kontant'} modtaget</span>` : ''}</div></td><td>${kr(D.visitTotal(v))}</td></tr>`).join('')}</table>
     <div class="row" style="margin-top:10px"><button class="${ecoReal() ? '' : 'pri'}" data-act="approve">${ecoReal() ? (drafts ? 'Opret kladder for valgte' : 'Fakturér valgte nu') : 'Godkend valgte → opret kladder (øve-udgave)'}</button>${ecoReal() ? '' : `<label class="small"><input type="checkbox" id="fail" ${eco.failNext ? 'checked' : ''}> Simulér timeout ved næste kald</label>`}</div>
-    ${ecoReal() ? `<p class="small"><b>Automatisk:</b> færdigmeldte besøg ${drafts ? 'bliver til kladder' : 'faktureres'} af sig selv efter 5 minutter (så fejl kan nå at rettes). Kunder med "samlet pr. måned" faktureres den 1. i næste måned. Det sker, mens appen er åben på ${autoRunnerHtml()}.</p><p class="small mute">${drafts ? '<b>Kun kladder:</b> du kontrollerer og bogfører selv i e-conomic. Appen opdager det og henter betalingsstatus.' : `Fakturaerne bogføres og ${db.settings.economic.sendEmail === false ? '<b>sendes ikke</b> (slået fra under Admin)' : 'sendes pr. mail til kunder med e-mail og "Email"-faktura'}.`} Kontant registrerer du selv i e-conomic (listen ovenfor); bank og MobilePay afstemmes i e-conomic.</p>` : '<p class="small mute">⚠️ e-conomic er ikke forbundet – dette er en øve-udgave uden rigtige fakturaer. Opsætning: Admin → e-conomic.</p>'}` : '<p class="mute">Intet klar til fakturering. Registrér et besøg som udført i 📱 Dagsrute.</p>' + (ecoReal() ? `<p class="small"><b>Automatisk fakturering</b> kører på ${autoRunnerHtml()}.</p>` : '')}</div>
+    ${ecoReal() ? `<p class="small"><b>Automatisk:</b> færdigmeldte besøg ${drafts ? 'bliver til kladder' : 'faktureres'} af sig selv efter 5 minutter (så fejl kan nå at rettes). Kunder med "samlet pr. måned" faktureres den 1. i næste måned, og ⏳ venter på betalerens egen adresse. Det sker, mens appen er åben på ${autoRunnerHtml()}.</p><p class="small mute">${drafts ? '<b>Kun kladder:</b> du kontrollerer og bogfører selv i e-conomic. Appen opdager det og henter betalingsstatus.' : `Fakturaerne bogføres og ${db.settings.economic.sendEmail === false ? '<b>sendes ikke</b> (slået fra under Admin)' : 'sendes pr. mail til kunder med e-mail og "Email"-faktura'}.`} Kontant registrerer du selv i e-conomic (listen ovenfor); bank og MobilePay afstemmes i e-conomic.</p>` : '<p class="small mute">⚠️ e-conomic er ikke forbundet – dette er en øve-udgave uden rigtige fakturaer. Opsætning: Admin → e-conomic.</p>'}` : '<p class="mute">Intet klar til fakturering. Registrér et besøg som udført i 📱 Dagsrute.</p>' + (ecoReal() ? `<p class="small"><b>Automatisk fakturering</b> kører på ${autoRunnerHtml()}.</p>` : '')}</div>
   <div class="card"><div class="row"><h2 class="sp">Fakturaer${ecoReal() ? '' : ' (øve-udgave)'}</h2><button data-act="syncPay">Hent betalingsstatus</button></div>
     ${dirty.length ? `<p class="small">✏️ ${dirty.length} kunder afviger fra e-conomic (sendes ikke af sig selv): ${dirty.slice(0, 10).map((c) => `<a href="#" data-cust="${c.id}">${esc(c.name)}</a>`).join(', ')}${dirty.length > 10 ? ' …' : ''}</p>` : ''}
     ${links.length ? `<table class="stack"><tr><th>Kunde</th><th>Besøg</th><th>Beløb inkl. moms</th><th>e-conomic</th><th>Status</th><th></th></tr>${links.map((l) => `<tr><td>${esc(cust(l.customerId)?.name)}</td><td>${l.visitIds.length}</td><td>${l.gross ? kr(l.gross) : l.total ? 'ca. ' + kr(D.invoiceGross(l)) : '–'}${l.total ? `<div class="small mute">${kr(l.total)} ekskl.</div>` : ''}</td><td class="small">${l.invoiceNumber ? 'Faktura ' + l.invoiceNumber : l.draftNumber ? 'Kladde ' + l.draftNumber : '–'}${l.altInvoiceNumbers?.length ? `<div style="color:var(--bad)">⚠️ Også bogført som ${esc(l.altInvoiceNumbers.join(', '))} – kontrollér og krediter den ene i e-conomic</div>` : ''}${l.error ? `<div style="color:var(--bad)">${esc(l.error)}</div>` : ''}</td>
       <td><span class="pill ${INV[l.status]}">${INVT[l.status] || l.status}</span> ${invPay(l)}${l.sentBy === 'Email' ? ' <span class="pill">✉️ sendt</span>' : ''}${l.paymentRegistered ? ` <span class="pill ok" title="Kontant registreret i e-conomic">💵 ${l.paymentRegistered.amount ? kr(l.paymentRegistered.amount) : ''}</span>` : ''}</td>
       <td>${invButtons(l, drafts)}</td></tr>`).join('')}</table>` : '<p class="mute">Ingen endnu.</p>'}
     <p class="small mute">Status vises først som "kladde"/"bogført", når e-conomic har bekræftet. Regnskab, moms og bank ligger i e-conomic – appen henter betalingsstatus.</p></div>`;
-  const all = document.getElementById('all'); if (all) all.onchange = () => $view.querySelectorAll('.qv').forEach((x) => (x.checked = all.checked));
+  const all = document.getElementById('all'); if (all) all.onchange = () => $view.querySelectorAll('.qv').forEach((x) => (x.checked = all.checked && !x.dataset.wait)); // de ventende vælges kun ét for ét
   document.getElementById('perC').onchange = (e) => { db.settings.perCustomerInvoice = e.target.checked; save(); };
   const fl = document.getElementById('fail'); if (fl) fl.onchange = (e) => (eco.failNext = e.target.checked ? 1 : 0);
 }
@@ -2390,6 +2430,7 @@ document.addEventListener('click', async (e) => {
       case 'fitPick': { const { np, dur, res } = ui._fit; const x = res[+b.dataset.i]; const after = x.pos > 0 ? x.seq[x.pos - 1] : null;
         document.getElementById('dlg').close(); return customerForm(null, { street: np.street, lat: np.lat, lng: np.lng, routeId: x.r.id, afterAddressId: after?.id || null, afterName: after ? cust(after.customerId)?.name : null, durationMin: dur }); }
       case 'editCustomer': return customerForm(cust(id));
+      case 'newTask': return taskDialog(id);
       case 'addAddress': return openDlg(`<h2>Ny adresse</h2>${addrField({})}<label><span>Adgangsforhold</span><input name="access"></label>`, async (f) => {
         const a = { id: S.uid('adr'), customerId: id, street: f.street.trim(), access: f.access, lat: num(f.lat), lng: num(f.lng) }; await geoIfMissing(a); db.addresses.push(a); S.audit(db, ui.user.id, 'address.add', a.id); });
       case 'editAddress': return addressDialog(b.dataset.a);
@@ -2902,6 +2943,7 @@ async function ecoCard() {
   catch (e) { el.innerHTML = head + `<p class="warn-t">${esc(e.message)}</p><p class="small">Opsætning: se <b>vindue/supabase/OPSÆTNING.md → e-conomic</b>. Fakturering kører i øve-udgave, indtil forbindelsen virker.</p><button data-act="ecoRetry">Prøv igen</button>`; return; }
   const sel = (key, list, label, fmt = (x) => `${x.id} · ${x.name}`) => `<label><span>${label}</span><select data-eco="${key}"><option value="">– vælg –</option>${list.map((x) => `<option value="${esc(x.id)}" ${String(cfg[key] ?? '') === String(x.id) ? 'selected' : ''}>${esc(fmt(x))}</option>`).join('')}</select></label>`;
   // nyt regnskab? (fx skift fra prøveregnskab til det rigtige) – gamle fakturaer og kundenumre må ikke blandes med det nye
+  if ((info.minApp ?? null) !== (cfg.minApp ?? null)) { cfg.minApp = info.minApp ?? null; save(); } // S.jointAllowed
   const ag = String(info.agreementNumber || '');
   if (ag && S.confirmAgreement(db, ag)) save(); // helt ny opsætning uden gamle data
   const known = cfg.confirmedAgreement || cfg.agreementNumber;

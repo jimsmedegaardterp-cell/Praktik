@@ -67,7 +67,8 @@ export function registerVisit(db, user, visitId, payload) {
   if (r.changed) {
     db.visits[i] = r.visit; audit(db, user.id, 'visit.' + payload.result, visitId, { opId: payload.opId, price: r.visit.price });
     const c = db.customers.find((x) => x.id === v.customerId); // "Husk næste gang" er engangsnote – den er først brugt, når arbejdet er udført (ikke ved aflyst/sprunget over/forgæves)
-    if (c?.rememberNext && D.isBillable(r.visit)) { r.visit.history.push({ at: payload.at || now(), action: 'husk', note: c.rememberNext }); c.rememberNext = ''; }
+    if (c?.rememberNext && D.isBillable(r.visit) && !v.oneOff) { // en enkelt opgave (addTask) bruger ikke noten til næste vask
+      r.visit.history.push({ at: payload.at || now(), action: 'husk', note: c.rememberNext }); c.rememberNext = ''; }
     for (const x of twice) r.visit.history.push(takenEntry(r.visit, x));
     if (NOT_DONE.has(payload.result) && db.vdraft) delete db.vdraft[visitId];
   }
@@ -135,6 +136,57 @@ export function forgetMissed(db, user, rid) {
   if (ref) audit(db, user.id, 'visit.extraForget', ref); return !!ref;
 }
 
+/**
+ * Enkelt opgave på en kunde ("+ Ny opgave"): udført (klar til fakturering) eller planlagt. Gemmes som en aftale uden interval med ét besøg, så fakturering,
+ * flytning, fortryd og løn virker som for alle andre besøg. Alt kontrolleres, før noget ændres. → besøget
+ * task: { customerId, addressId, text, price, date, durationMin, routeId, done, employeeId (får provision; ellers ingen), pct }
+ */
+export function addTask(db, user, { customerId, addressId, text, price, date, durationMin = 60, routeId = null, done = false, employeeId = null, pct = 0, taskId = uid('ag') }, { nowIso = now() } = {}) {
+  require_(user, 'agreement.edit'); const had = db.visits.find((x) => x.agreementId === taskId); if (had) return had; // samme dialog sendt to gange → samme besøg, og dermed samme faktura
+  const today = D.dkDate(nowIso); const service = String(text || '').trim(); const p = D.round2(Number(price));
+  if (!db.customers.some((c) => c.id === customerId && !c.deleted)) throw new Error('Kunden findes ikke længere');
+  if (!db.addresses.some((a) => a.id === addressId && a.customerId === customerId)) throw new Error('Vælg en adresse');
+  if (!service) throw new Error('Skriv, hvad opgaven er'); if (price === '' || price == null || !Number.isFinite(p) || p < 0) throw new Error('Skriv en pris');
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(date || '') ? new Date(date + 'T00:00:00Z') : null; if (!day || Number.isNaN(+day) || day.toISOString().slice(0, 10) !== date) throw new Error('Vælg en dato');
+  const at = date === today ? nowIso : `${date}T11:00:00.000Z`; const from = db.settings.economic?.enabled ? db.settings.economic.invoiceFrom : null;
+  if (done && date > today) throw new Error('En udført opgave kan ikke ligge i fremtiden – vælg "Skal laves"');
+  if (done && from && at < from) throw new Error(`Datoen er før, e-conomic blev taget i brug (${D.dkDate(from)}). Arbejdet faktureres i SkvizBiz`);
+  const ag = { id: taskId, customerId, addressId, routeId: routeId || null, service, invoiceText: '', price: p, intervalWeeks: 0, durationMin: Math.max(1, Math.round(Number(durationMin)) || 60), anchorDate: date, seasonMonths: [], active: true, oneOff: true };
+  const v = { ...D.manualVisit(ag, date), oneOff: true }; db.agreements.push(ag); db.visits.push(v); audit(db, user.id, 'task.add', v.id, { price: p, date, done });
+  // split med 0 % = udtrykkeligt ingen provision (en tom fordeling ville give den, der registrerer, sin sats)
+  if (done) registerVisit(db, user, v.id, { result: 'udfoert', opId: uid('op'), at, split: [{ employeeId: employeeId || user.employeeId || user.id, pct: employeeId ? pct : 0 }] });
+  return db.visits.find((x) => x.id === v.id);
+}
+/** Det, brugeren får at vide i dialogen: øve eller rigtig, kladde eller bogføring, hvem der betaler, og hvilket regnskab. Ændrer det sig (synk), gælder svaret ikke længere. */
+export function taskIntent(db, customerId, economic) {
+  const c = db.customers.find((x) => x.id === customerId); const e = db.settings.economic || {}; const real = !!economic?.real;
+  return { book: real && !draftsOnly(db, economic), key: JSON.stringify([real, draftsOnly(db, economic), payerOf(db, c)?.id ?? null, real ? economic.agreement : null, e.sendEmail !== false]) };
+}
+/**
+ * "Udført – lav fakturaen nu". Opgaven skal være gemt på enheden og hos serveren, FØR e-conomic kaldes: ellers kunne den forsvinde, mens fakturaen blev stående,
+ * og blive lavet igen som en ny opgave. shown = taskIntent, da dialogen blev åbnet. persist/sync → true ved succes. → { visit, link } eller { visit, queued: hvorfor }
+ */
+const tasksRunning = new WeakMap(); // db → Map(taskId → løfte): dobbeltklik får det første kalds svar
+export function invoiceTask(db, user, task, opts) {
+  if (!tasksRunning.has(db)) tasksRunning.set(db, new Map()); const running = tasksRunning.get(db); if (running.has(task.taskId)) return running.get(task.taskId);
+  const p = invoiceTaskNow(db, user, task, opts).finally(() => running.delete(task.taskId)); running.set(task.taskId, p); return p;
+}
+async function invoiceTaskNow(db, user, task, { shown, economic, persist, sync }) {
+  if (!task.taskId) throw new Error('Opgaven mangler et id');
+  const same = () => taskIntent(db, task.customerId, economic()).key === shown.key;
+  if (!same()) throw new Error('Opsætningen eller betaleren er ændret, mens vinduet var åbent. Luk det, og prøv igen. Intet er gemt');
+  const mine = !db.visits.some((v) => v.agreementId === task.taskId); const visit = addTask(db, user, { ...task, done: true });
+  const earlier = liveLinkOf(db, visit.id); if (earlier && earlier.status !== 'fejl') return { visit, link: earlier }; // genforsøg efter succes
+  if (!(await persist())) {
+    if (!mine) throw new Error('Kunne ikke gemme på enheden. Opgaven ligger allerede i fakturakøen. Intet er sendt'); // gemt af et tidligere forsøg: røres aldrig
+    db.visits = db.visits.filter((v) => v.id !== visit.id); db.agreements = db.agreements.filter((a) => a.id !== visit.agreementId); audit(db, user.id, 'task.drop', visit.id, {}); // skærmen må ikke vise noget, der er væk ved næste start
+    throw new Error('Opgaven kunne ikke gemmes på enheden. Intet er sendt'); }
+  if (!(await sync())) return { visit, queued: 'der er ikke synkroniseret' };
+  const eco = economic(); // "synkroniseret" er ikke nok: netop denne registrering skal kunne læses på serveren
+  if (eco.real) { const row = eco.lock?.visit ? await eco.lock.visit(visit.id).catch(() => null) : null; if (row?.completion?.opId !== visit.completion?.opId) return { visit, queued: 'den kunne ikke findes på serveren endnu' }; }
+  if (!same()) return { visit, queued: 'opsætningen eller betaleren er lige blevet ændret' };
+  const [link] = await approveAndBook(db, user, [visit.id], economic(), { book: shown.book }); return link ? { visit, link } : { visit, queued: 'den er ændret på en anden enhed' };
+}
 /** Som registerVisit, men en fejl (fx besøget er fjernet på en anden enhed) bliver til en konflikt, så resten af en samlet handling fortsætter. */
 export function tryRegister(db, user, visitId, payload) { try { return registerVisit(db, user, visitId, payload); } catch (e) { return { changed: false, conflict: e.message }; } }
 
@@ -291,7 +343,9 @@ async function approveInvoicesNow(db, user, visitIds, economic, { perCustomer } 
   // en slettet kunde har hverken navn eller adresse at fakturere til (arbejdet kom ind fra en offline enhed efter sletningen)
   const queue = picked.filter((v) => !gone.has(v.customerId) && !gone.has(payerOf(v)));
   if (picked.length && !queue.length) throw new Error('Kunden er slettet og kan ikke faktureres fra appen. Fakturér i e-conomic, eller fortryd registreringen.');
-  const groups = D.groupForInvoicing(queue.map((v) => ({ ...v, customerId: payerOf(v), deliveryCustomerId: v.customerId })), { perCustomer: perCustomer ?? db.settings.perCustomerInvoice });
+  const items = queue.map((v) => ({ ...v, customerId: payerOf(v), deliveryCustomerId: v.customerId }));
+  const joint = new Set(db.customers.filter((c) => c.invoiceInterval === 'betaler').map((c) => c.id)); // "saml, til betalerens egen adresse er taget" er altid én faktura
+  const groups = [...D.groupForInvoicing(items.filter((v) => !joint.has(v.customerId)), { perCustomer: perCustomer ?? db.settings.perCustomerInvoice }), ...D.groupForInvoicing(items.filter((v) => joint.has(v.customerId)))];
   const results = [];
   const byKey = (key) => db.invoiceLinks.find((l) => l.idempotencyKey === key && !l.archived && l.status !== 'erstattet' && !D.isReleased(l));
   for (let g of groups) {
@@ -559,13 +613,25 @@ export function moveAutoRunner(settings, device, nowMs = Date.now()) { Object.as
 export function mayRunAuto(settings, device, nowMs = Date.now()) {
   const e = settings?.economic; return !!(e && device?.id && e.autoDevice === device.id && nowMs - (Date.parse(e.autoDeviceAt) || 0) >= AUTO_SETTLE_MS);
 }
+/**
+ * "Saml, til betalerens egen adresse er taget" (betalerens fakturainterval = 'betaler'): besøget venter, til betalerens egen adresse er færdigmeldt samme dag
+ * eller senere (en enkelt opgave, addTask, tæller ikke), og den dag er slut – så kommer huse fra samme dag med, uanset rækkefølgen. Huse, der tages på en senere dag, venter til næste gang.
+ * → (besøg) => betaleren, der ventes på, eller null
+ */
+export function payerWait(db, nowMs = Date.now()) {
+  const today = D.dkDate(nowMs); const byId = new Map(db.customers.map((c) => [c.id, c])); const last = new Map();
+  for (const v of db.visits) if (!v.oneOff && byId.get(v.customerId)?.invoiceInterval === 'betaler' && D.isBillable(v) && v.completion?.at) { const d = D.dkDate(v.completion.at); if (d < today && d > (last.get(v.customerId) || '')) last.set(v.customerId, d); }
+  return (v) => { const p = payerOf(db, byId.get(v.customerId)); return p?.invoiceInterval === 'betaler' && D.dkDate(v.completion.at) > (last.get(p.id) || '') ? p : null; };
+}
+/** Ældre apps kender ikke "saml" og ville fakturere husene enkeltvis. Valget åbnes derfor først, når serverfunktionen har oplyst, at den afviser dem (ping → minApp). */
+export const jointAllowed = (db, online) => !online || Number(db.settings.economic?.minApp) >= 165;
 /** Besøg, som automatikken burde have faktureret for mere end `hours` timer siden (fx fordi den valgte enhed ikke har været åben). */
 export function autoBacklog(db, { nowMs = Date.now(), hours = 2, graceMin = 5 } = {}) {
   const from = db.settings.economic?.autoFrom; if (!from) return 0;
   const month = new Date(nowMs).toISOString().slice(0, 7);
   const payer = (v) => db.customers.find((c) => c.id === (db.customers.find((x) => x.id === v.customerId)?.billTo || v.customerId));
-  const manual = D.releasedVisits(db.invoiceLinks);
-  return billableQueue(db).filter((v) => !manual.has(v.id) && v.completion.at >= from && Date.parse(v.completion.at) <= nowMs - hours * 3600e3 - graceMin * 60000
+  const manual = D.releasedVisits(db.invoiceLinks); const waits = payerWait(db, nowMs);
+  return billableQueue(db).filter((v) => !manual.has(v.id) && !waits(v) && v.completion.at >= from && Date.parse(v.completion.at) <= nowMs - hours * 3600e3 - graceMin * 60000
     && (payer(v)?.invoiceInterval !== 'maaned' || v.completion.at.slice(0, 7) < month)).length;
 }
 
@@ -582,7 +648,8 @@ export async function autoInvoice(db, user, economic, { nowMs = Date.now(), grac
   const cooling = new Set(db.invoiceLinks.filter((l) => l.status === 'fejl' && !l.archived && ((l.lastTry && nowMs - l.lastTry <= 600000) || (l.attempts || 0) >= 6)).flatMap((l) => l.visitIds));
   // krediteret/slettet kladde: kun i hånden, så prisen kan nå at blive rettet. Besøg fra et tidligere regnskabs fakturaer: også kun i hånden
   const manual = new Set([...D.releasedVisits(db.invoiceLinks), ...db.invoiceLinks.filter((l) => l.archived).flatMap((l) => l.visitIds)]);
-  const q = billableQueue(db).filter((v) => !manual.has(v.id) && Date.parse(v.completion.at) <= cutoff && v.completion.at >= from && !cooling.has(v.id));
+  const waits = payerWait(db, nowMs);
+  const q = billableQueue(db).filter((v) => !manual.has(v.id) && !waits(v) && Date.parse(v.completion.at) <= cutoff && v.completion.at >= from && !cooling.has(v.id));
   const monthly = q.filter((v) => payer(v)?.invoiceInterval === 'maaned');
   const each = q.filter((v) => payer(v)?.invoiceInterval !== 'maaned').map((v) => v.id);
   const dueMonthly = monthly.filter((v) => v.completion.at.slice(0, 7) < month).map((v) => v.id);

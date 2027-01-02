@@ -77,8 +77,8 @@ export function splitAddress(street = '') {
  * Rigtig e-conomic via serverfunktionen i Supabase. Samme grænseflade som MockEconomic (+ opslag).
  *   call(op, params) → serverfunktionen; cfg = db.settings.economic (layout, betalingsbetingelse, momszone, vare …)
  */
-/** Første version, der sender aftalenummeret med. Serverfunktionen afviser ældre apps helt, også forbindelsestesten, som de bruger, før de rører databasens lås. */
-export const ECO_APP = 164;
+/** Sendes med hvert kald: 164 sender aftalenummeret med, 165 kender "saml, til egen adresse er taget". Serverfunktionen afviser ældre apps helt, også forbindelsestesten, som de bruger, før de rører databasens lås. */
+export const ECO_APP = 165;
 export class EconomicApi {
   /** lock (kun med fælles database): { call(fn, args) → databasens låsefunktioner, visit(id) → besøget, som det står på serveren } */
   constructor(call, cfg, lock = null) {

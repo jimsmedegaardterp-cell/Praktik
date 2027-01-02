@@ -131,6 +131,9 @@ export function generateVisits(agreement, fromIso, toIso_, existing = [], extraC
 export const RESULTS = { udfoert: 'Udført', delvis: 'Delvist udført', forgaeves: 'Forgæves besøg', udsat: 'Udsat', aflyst: 'Aflyst' };
 const FINAL = new Set(['udfoert', 'delvis', 'forgaeves', 'aflyst']);
 const BILLABLE = new Set(['udfoert', 'delvis']);
+const DK_DAY = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Copenhagen', year: 'numeric', month: '2-digit', day: '2-digit' });
+/** Dansk kalenderdag (åååå-mm-dd) for et tidspunkt, uanset enhedens tidszone og sommertid. */
+export const dkDate = (t) => DK_DAY.format(new Date(t));
 export const isBillable = (v) => BILLABLE.has(v.status);
 
 /**
@@ -222,7 +225,7 @@ export function nonWindowWords(text) { return String(text || '').toLowerCase().s
 /** Hvorfor skal kunden tjekkes? Flere adresser, eller aftaler med andet end vinduesvask. */
 export function customerFlags(c, addresses, agreements) {
   const out = []; const adrs = addresses.filter((a) => a.customerId === c.id && !a.archived); if (adrs.length > 1) out.push(`${adrs.length} adresser`);
-  for (const g of agreements.filter((a) => a.customerId === c.id && a.active !== false)) { const w = nonWindowWords(g.service); if (w.length) out.push(`"${g.service}"`); }
+  for (const g of agreements.filter((a) => a.customerId === c.id && a.active !== false && !a.oneOff)) { const w = nonWindowWords(g.service); if (w.length) out.push(`"${g.service}"`); }
   return [...new Set(out)];
 }
 
