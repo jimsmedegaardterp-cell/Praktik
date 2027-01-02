@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-02 #203';
+export const VERSION = '2027-01-02 #206';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -264,7 +264,7 @@ function kundekort(c) {
     <div class="card"><h2>${esc(c.name)} ${c.customerNo || c.skvizbizId ? `<span class="small mute">#${esc(c.customerNo || c.skvizbizId)}</span>` : ''}</h2>
       <div>📞 <a href="tel:${esc(D.normalizePhone(c.phone) || '')}">${esc(c.phone)}</a></div>
       ${c.email ? `<div>✉️ ${esc(c.email)}</div>` : ''}
-      <div class="small mute">${esc(PAY[c.paymentMethod] ?? 'Bankoverførsel')} · ${esc(c.paymentTerms)} · ${D.isVatFree(c) ? 'Momsfri' : 'Momspligtig'} · e-conomic kundenr.: ${c.economicNumber ?? '<i>ikke oprettet</i>'}${ecoReal() ? ` <button class="small" data-act="ecoLink" data-id="${c.id}">${c.economicSynced ? 'Ret kobling' : 'Kobl'}</button>${c.economicSynced ? ` <button class="small ${c.economicDirty ? 'pri' : ''}" data-act="ecoPush" data-id="${c.id}">${c.economicDirty ? 'Send ændringer til e-conomic' : 'Sammenlign med e-conomic'}</button>` : ''}` : ''}</div>
+      <div class="small mute">${esc(PAY[c.paymentMethod] ?? 'Bankoverførsel')} · ${esc(c.paymentTerms)} · ${D.isVatFree(c) ? 'Momsfri' : 'Momspligtig'} · e-conomic kundenr.: ${c.economicNumber ?? '<i>ikke oprettet</i>'}${ecoReal() ? ` <button class="small" data-act="ecoLink" data-id="${c.id}">${c.economicSynced ? 'Ret kobling' : 'Kobl'}</button>${c.economicSynced ? ` <button class="small ${c.economicDirty ? 'pri' : ''}" data-act="ecoPush" data-id="${c.id}">${c.economicDirty ? 'Send ændringer til e-conomic' : 'Sammenlign med e-conomic'}</button>` : ''}` : ''}${S.badEan(c) ? `<br><b style="color:var(--bad)">⚠️ EAN "${esc(c.ean)}" er ikke 13 cifre og sendes ikke til e-conomic</b>` : ''}</div>
       <div class="small mute">${esc(c.group || 'Privat kunder')} · ${esc(INVTYPE[c.invoiceType || 'email'])} · ${{ maaned: 'samlet pr. måned', betaler: 'samlet, når egen adresse er taget' }[c.invoiceInterval] || 'faktura ved hvert besøg'}${c.cvr ? ' · CVR ' + esc(c.cvr) : ''}</div>
       <div class="row small" style="margin-top:4px">${c.callBefore ? '<span class="pill warn">📞 Ring før besøg</span>' : ''}${c.smsBefore ? '<span class="pill">SMS før besøg</span>' : ''}${c.smsAfter ? '<span class="pill">SMS efter besøg</span>' : ''}</div>
       ${S.billingText(c.billing) && !c.billTo ? `<div class="small" style="margin-top:4px">🧾 Faktura sendes til: ${c.billing.name ? esc(c.billing.name) + ', ' : ''}${esc(S.billingText(c.billing))}</div>` : ''}
@@ -2088,9 +2088,9 @@ async function ecoLinkDialog(customerId) {
 /** Vis forskellen, og send kun appens oplysninger, når Jim trykker Gem. */
 async function ecoPushDialog(customerId) {
   const c = cust(customerId); const diff = await S.customerDiff(db, c, ecoApi());
-  if (!diff.length) { delete c.economicDirty; save(); render(); return toast('Kunden er ens i e-conomic'); }
-  openDlg(`<h2>Ret kunde ${esc(c.economicNumber)} i e-conomic?</h2><table><tr><th></th><th>e-conomic nu</th><th>Bliver til</th></tr>${diff.map((d) => `<tr><td>${d.label}</td><td>${esc(d.from) || '–'}</td><td><b>${esc(d.to)}</b></td></tr>`).join('')}</table><p class="small mute">Kundegruppe, momszone, layout og betalingsbetingelse ændres ikke.</p>`,
-    async () => { await S.pushCustomer(db, ui.user, c.id, ecoApi()); await save(); toast('Kunden er rettet i e-conomic'); });
+  if (!diff.length) { delete cust(customerId)?.economicDirty; save(); render(); return toast('Kunden er ens i e-conomic'); }
+  openDlg(`<h2>Ret kunde ${esc(c.economicNumber)} i e-conomic?</h2><table><tr><th></th><th>e-conomic nu</th><th>Bliver til</th></tr>${diff.map((d) => `<tr><td>${d.label}</td><td>${esc(d.from) || '–'}</td><td>${d.skip ? `⚠️ ${esc(d.to)}. Skriv det rigtige nummer direkte i e-conomic.` : `<b>${esc(d.to)}</b>`}</td></tr>`).join('')}</table><p class="small mute">Alt andet på kundekortet i e-conomic ændres ikke.</p>`,
+    diff.some((d) => !d.skip) && (async () => { await S.pushCustomer(db, ui.user, c.id, ecoApi(), diff); await save(); toast(diff.some((d) => d.skip) ? 'Kunden er rettet i e-conomic, men EAN er IKKE sendt' : 'Kunden er rettet i e-conomic'); }));
 }
 /** Arbejde fra en enhed, der var offline, da kundedata blev ryddet – afklares her, før det kan faktureres. */
 function undoneCard() {

@@ -2,7 +2,7 @@
 // Svarer til det, der i produktion kører på serveren (med server-side adgangskontrol).
 import * as D from './domain.js';
 import { localOptimal, km, routeOrderBest, windowDay } from './dayplan.js';
-import { sameName } from './adapters.js';
+import { sameName, cleanEan, customerPayload } from './adapters.js';
 import { deleteCheck, eraseCustomer, eraseDeleted, eraseConflicts, setLoose } from './erase.js';
 
 export const uid = (p = 'id') => p + '_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
@@ -522,18 +522,38 @@ export async function linkCustomer(db, user, customerId, { number, create } = {}
     return waiting;
   });
 }
-/** Forskelle mellem appens og e-conomics kundekort (tomme felter i appen sletter intet). */
-export async function customerDiff(db, c, economic) {
-  const { byNumber: e } = await economic.findCustomer({ number: Number(c.economicNumber), name: c.name }); if (!e) throw new Error(`Kundenr. ${c.economicNumber} findes ikke i e-conomic`);
-  const { name, ...a } = billingAddress(db, c);
-  return [['Navn', e.name, c.name], ['Adresse', e.address, a.address], ['Postnr.', e.zip, a.zip], ['By', e.city, a.city], ['E-mail', e.email, c.email], ['Mobil', e.mobilePhone, c.phone], ['Telefon', e.phone, c.landline], ['CVR', e.cvr, c.cvr]]
-    .filter(([, from, to]) => to && String(from ?? '').trim() !== String(to).trim()).map(([label, from, to]) => ({ label, from: from || '', to }));
+/** Kundens EAN er ikke 13 cifre og sendes derfor ikke. Regnes ud hver gang, så advarslen først forsvinder, når nummeret er rettet. */
+export const badEan = (c) => !!String(c.ean ?? '').trim() && !cleanEan(c.ean);
+/** Kunden, som den står NU: fuld kobling (nummer, koblet, aftale) og det, der kan sendes. Ændres noget af det, gælder en visning eller kvittering ikke længere. */
+function customerNow(db, customerId) {
+  const c = db.customers.find((x) => x.id === customerId && !x.deleted); if (!c) return null;
+  const { name, ...address } = billingAddress(db, c); const data = customerPayload(c, address);
+  return { c, data, state: JSON.stringify([c.economicNumber, c.economicSynced ?? null, c.economicAgreement ?? null, data, c.ean ?? null]) };
 }
-/** Send appens kontaktoplysninger til e-conomic – kun når Jim udtrykkeligt vælger det. */
-export async function pushCustomer(db, user, customerId, economic) {
-  require_(user, 'invoice.approve');
-  const c = db.customers.find((x) => x.id === customerId); if (!isLinked(c, economic)) throw new Error('Kunden er ikke koblet til e-conomic');
-  const { name, ...address } = billingAddress(db, c); await economic.updateCustomer(c, { address }); delete c.economicDirty; audit(db, user.id, 'economic.customerUpdated', c.id, {});
+const FIELDS = [['name', 'Navn'], ['address', 'Adresse'], ['zip', 'Postnr.'], ['city', 'By'], ['email', 'E-mail'], ['mobilePhone', 'Mobil'], ['phone', 'Telefon'], ['cvr', 'CVR'], ['ean', 'EAN']]; // alt i customerPayload skal stå her
+async function customerPreview(db, customerId, economic) {
+  const was = customerNow(db, customerId); if (!was) throw new Error('Kunden findes ikke længere'); if (!isLinked(was.c, economic)) throw new Error('Kunden er ikke koblet til e-conomic');
+  const number = Number(was.c.economicNumber);
+  const { byNumber: e } = await economic.findCustomer({ number, name: was.c.name }); if (!e) throw new Error(`Kundenr. ${number} findes ikke i e-conomic`);
+  const now = customerNow(db, customerId); // synk kan have ændret eller udskiftet kunden under opslaget
+  if (now?.state !== was.state) throw new Error('Kunden blev ændret undervejs. Intet er sendt – prøv igen');
+  const old = (k) => e[k] ?? (k === 'ean' ? 'ukendt (ældre serverfunktion)' : ''); const changes = {}, expect = {}, diff = [];
+  for (const [k, label] of FIELDS) { const to = now.data[k]; if (!to || String(old(k)).trim() === to) continue; changes[k] = to; expect[k] = String(old(k)); diff.push({ label, from: old(k), to }); }
+  if (badEan(now.c)) diff.push({ label: 'EAN', from: old('ean'), to: `Sendes ikke: "${now.c.ean}" er ikke 13 cifre`, skip: true });
+  return { number, changes, expect, diff, state: now.state, key: JSON.stringify([economic.agreement ?? null, now.state, diff]) };
+}
+/** Forskelle mellem appens og e-conomics kundekort (tomme felter i appen sletter intet). Skal vises for Jim og gives videre til pushCustomer. */
+export async function customerDiff(db, c, economic) { const { diff, key } = await customerPreview(db, c.id, economic); return Object.defineProperty(diff, 'key', { value: key }); }
+/** Send ændringerne til e-conomic – kun når Jim udtrykkeligt vælger det, og kun de felter, han har set (`shown` fra customerDiff).
+ *  Er kunden, koblingen eller kortet i e-conomic ændret siden, sendes intet; serveren kontrollerer felterne igen lige før den skriver. */
+export async function pushCustomer(db, user, customerId, economic, shown) {
+  require_(user, 'invoice.approve'); if (!shown?.key) throw new Error('Ændringerne skal vises, før de sendes');
+  const p = await customerPreview(db, customerId, economic);
+  if (p.key !== shown.key || customerNow(db, customerId)?.state !== p.state) throw new Error('Oplysningerne er ændret, siden du åbnede vinduet. Intet er sendt – luk, og åbn igen');
+  if (!Object.keys(p.changes).length) throw new Error('Der er intet at sende');
+  await economic.patchCustomer(p.number, { changes: p.changes, expect: p.expect });
+  const now = customerNow(db, customerId); if (now?.state === p.state) delete now.c.economicDirty; // rettet eller koblet om imens → venter stadig
+  audit(db, user.id, 'economic.customerUpdated', customerId, { fields: Object.keys(p.changes) });
 }
 
 /** Den, der får fakturaen for en kunde. Betaleren afgør også momsen. */

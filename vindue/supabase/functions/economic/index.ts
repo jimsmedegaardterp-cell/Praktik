@@ -41,13 +41,15 @@ const num = (v: unknown, name: string) => { const n = Number(v); if (!Number.isI
 const str = (v: unknown, max: number) => (v == null ? undefined : String(v).slice(0, max) || undefined);
 const clean = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== ''));
 
+/** Kun et helt EAN på 13 cifre (mellemrum fjernes). Alt andet udelades – det må aldrig afkortes til et andet nummer. */
+const eanOf = (v: unknown) => { const t = String(v ?? '').replace(/\s+/g, ''); return /^\d{13}$/.test(t) ? t : undefined; };
 /** Kontaktfelter fra appen → e-conomic (kun det nødvendige; tomme felter udelades, så de ikke sletter noget). */
 const contactBody = (c: any) => clean({
-  name: str(c.name, 255) || 'Uden navn', address: str(c.address, 510), zip: str(c.zip, 30), city: str(c.city, 50),
-  email: str(c.email, 255), mobilePhone: str(c.mobilePhone, 50), telephoneAndFaxNumber: str(c.phone, 255), corporateIdentificationNumber: str(c.cvr, 40), ean: str(c.ean, 13),
+  name: str(c.name, 255), address: str(c.address, 510), zip: str(c.zip, 30), city: str(c.city, 50),
+  email: str(c.email, 255), mobilePhone: str(c.mobilePhone, 50), telephoneAndFaxNumber: str(c.phone, 255), corporateIdentificationNumber: str(c.cvr, 40), ean: eanOf(c.ean),
 });
 /** Ny kunde: kontaktfelter + standardopsætningen. */
-const customerBody = (c: any, s: any) => ({ ...contactBody(c), country: 'Danmark', currency: 'DKK',
+const customerBody = (c: any, s: any) => ({ name: 'Uden navn', ...contactBody(c), country: 'Danmark', currency: 'DKK',
   customerGroup: { customerGroupNumber: num(s.customerGroup, 'kundegruppe') }, paymentTerms: { paymentTermsNumber: num(s.paymentTerms, 'betalingsbetingelse') },
   vatZone: { vatZoneNumber: num(s.vatZone, 'momszone') }, ...(s.layout ? { layout: { layoutNumber: num(s.layout, 'layout') } } : {}) });
 const normName = (v: unknown) => String(v ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -56,7 +58,8 @@ const sameName = (a: unknown, b: unknown) => normName(a) === normName(b);
 const MIN_APP = 165;
 /** Filtersyntaks: specialtegn escapes med $ (restdocs → "Escaping special characters"). */
 const filterText = (v: string) => encodeURIComponent(v.replace(/[$()*,[\]]/g, (ch) => '$' + ch));
-const pickCustomer = (c: any) => ({ customerNumber: c.customerNumber, name: c.name, address: c.address, zip: c.zip, city: c.city, email: c.email, mobilePhone: c.mobilePhone, phone: c.telephoneAndFaxNumber, cvr: c.corporateIdentificationNumber });
+const pickCustomer = (c: any) => ({ customerNumber: c.customerNumber, name: c.name, address: c.address, zip: c.zip, city: c.city, email: c.email, mobilePhone: c.mobilePhone, phone: c.telephoneAndFaxNumber, cvr: c.corporateIdentificationNumber,
+  ean: c.ean ?? '' }); // altid med: mangler feltet i svaret, ved appen, at serverfunktionen er ældre
 async function lookupCustomer(number: unknown, name: unknown) {
   let byNumber = null;
   if (number) { try { byNumber = pickCustomer(await eco(`/customers/${num(number, 'kundenummer')}`)); } catch (e) { if (!(e instanceof EcoError) || !/^e-conomic 404:/.test(e.message)) throw e; } }
@@ -114,11 +117,17 @@ const OPS: Record<string, (p: any, ctx: Ctx) => Promise<unknown>> = {
   async findCustomer({ number, name }) { return lookupCustomer(number, name); },
   /** Opret en NY kunde. Er nummeret optaget, afviser e-conomic det – eksisterende kunder røres aldrig her. */
   async createCustomer({ customer, settings, number }) { return createCustomer(customer, settings, number); },
-  /** Ret kontaktfelterne på en eksisterende kunde – kun efter Jims udtrykkelige valg i appen. Kundegruppe, momszone, layout og betalingsbetingelse røres ikke. */
-  async updateCustomer({ customer, number }) {
-    const n = num(number, 'kundenummer'); const cur = await eco(`/customers/${n}`);
-    await eco(`/customers/${n}`, { method: 'PUT', body: { ...cur, ...contactBody(customer) } }); return { customerNumber: n };
+  /** Ret KUN de felter, Jim har set og godkendt (`changes`), og kun hvis e-conomic stadig har de værdier, han så (`expect`). Alt andet på kortet beholdes, som det står nu.
+   *  Tilbage er kun tiden mellem denne læsning og PUT: REST-API'et har ingen versionskontrol, vi kender. */
+  async patchCustomer({ number, changes, expect }) {
+    const n = num(number, 'kundenummer'); const keys = Object.keys(changes || {}); const body = contactBody(changes || {});
+    if (!keys.length || Object.keys(body).length !== keys.length) throw new EcoError('Ugyldige ændringer'); // ukendte, tomme eller ugyldige felter
+    const cur = await eco(`/customers/${n}`); const now: any = pickCustomer(cur); const t = (v: unknown) => String(v ?? '').trim();
+    if (keys.some((k) => typeof expect?.[k] !== 'string' || t(now[k]) !== t(expect[k]))) throw new EcoError('Kunden er ændret i e-conomic, siden du åbnede vinduet. Intet er sendt – luk, og åbn igen', 409);
+    await eco(`/customers/${n}`, { method: 'PUT', body: { ...cur, ...body } }); return { customerNumber: n };
   },
+  /** Ældre app-versioner (før #206) overskrev også felter, der ikke var vist. En åben fane kan stadig kalde den, så den afvises uden at røre e-conomic. Fakturering bruger den ikke. */
+  async updateCustomer() { throw new EcoError('Intet er sendt. Genindlæs appen, og prøv igen – denne version kan ikke længere rette kunder i e-conomic'); },
   /** Ældre app-versioner: samme sikre regler – overskriver aldrig en kunde og opretter aldrig en dublet ved tvivl. */
   async upsertCustomer({ customer, settings, number }) {
     if (number) { const n = num(number, 'kundenummer'); await eco(`/customers/${n}`); return { customerNumber: n }; }

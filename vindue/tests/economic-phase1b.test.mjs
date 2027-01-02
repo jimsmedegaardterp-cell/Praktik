@@ -74,13 +74,130 @@ test('kompatibilitet: gammel app (upsertCustomer, payment) mod ny serverfunktion
 });
 
 /* ---------------- Fare 11: ingen overskrivning ---------------- */
+const push = async (db, c, api) => S.pushCustomer(db, admin, c.id, api, await S.customerDiff(db, c, api));
 test('fare 11: samme nummer og navn → kobles uden PUT; ændringer sendes kun efter valg og rører ikke gruppe, moms, layout og betalingsbetingelse', async () => {
   const { db, rest, api, v, c } = setup(); rest.st.customers[1234] = other({ name: c.name, email: 'gammel@example.com' }); const before = structuredClone(rest.st.customers[1234]); done(db, v);
   const [l] = await S.approveInvoices(db, admin, [v.id], api); assert.equal(l.status, 'kladde'); assert.deepEqual(rest.st.customers[1234], before);
   assert.equal(c.economicDirty, true, 'anden e-mail i e-conomic skal vises'); assert.ok((await S.customerDiff(db, c, api)).some((d) => d.label === 'E-mail' && d.from === 'gammel@example.com'));
   assert.equal(rest.to('PUT', '/customers').length, 0);
-  await S.pushCustomer(db, admin, c.id, api); const x = rest.st.customers[1234]; assert.equal(x.email, 'a@example.com'); assert.ok(!c.economicDirty);
+  await push(db, c, api); const x = rest.st.customers[1234]; assert.equal(x.email, 'a@example.com'); assert.ok(!c.economicDirty);
   for (const k of ['customerGroup', 'vatZone', 'layout', 'paymentTerms']) assert.deepEqual(x[k], before[k], k);
+});
+
+const linked = (c, ean) => Object.assign(c, { economicNumber: 1234, economicSynced: true, economicAgreement: '1', ean });
+test('fare 11: EAN vises før afsendelse – ændret, ny, ens og tomt i appen', async () => {
+  const { db, rest, api, c } = setup(); const ean = async () => (await S.customerDiff(db, c, api)).filter((d) => d.label === 'EAN');
+  linked(c, '5790000000002'); rest.st.customers[1234] = other({ name: c.name, ean: '5790000000001' });
+  assert.deepEqual(await ean(), [{ label: 'EAN', from: '5790000000001', to: '5790000000002' }]);
+  delete rest.st.customers[1234].ean; assert.deepEqual(await ean(), [{ label: 'EAN', from: '', to: '5790000000002' }], 'e-conomic har intet EAN');
+  await push(db, c, api); assert.equal(rest.st.customers[1234].ean, '5790000000002'); assert.deepEqual(await ean(), []);
+  c.ean = ''; c.email = 'b@example.com'; assert.deepEqual(await ean(), [], 'tomt felt i appen sletter intet');
+  await push(db, c, api); assert.equal(rest.st.customers[1234].ean, '5790000000002');
+});
+
+test('fare 11: alt, der ændres i e-conomic, er vist i forskellen først', async () => {
+  const { db, rest, api, c } = setup(); linked(c, '5790000000002');
+  Object.assign(c, { phone: '+4511111111', landline: '98000000', cvr: '12345678', billing: { address: 'Testvej 1', zipCity: '9800 Hjørring' } });
+  const before = other({ name: 'Gammelt Navn', address: 'Gammel 1', zip: '1000', city: 'Gammelby', mobilePhone: '1', telephoneAndFaxNumber: '2', corporateIdentificationNumber: '3', ean: '5790000000001' }); rest.st.customers[1234] = before;
+  const diff = await S.customerDiff(db, c, api); await S.pushCustomer(db, admin, c.id, api, diff); const after = rest.st.customers[1234];
+  const changed = Object.keys(after).filter((k) => JSON.stringify(after[k]) !== JSON.stringify(before[k])); assert.equal(changed.length, 9);
+  assert.deepEqual(diff.map((d) => [d.from, d.to]).sort(), changed.map((k) => [before[k], after[k]]).sort());
+});
+
+test('fare 11: ældre serverfunktion oplyser ikke EAN → vises som ukendt, ikke som tomt', async () => {
+  const { db, rest, call, c } = setup(); linked(c, '5790000000002'); rest.st.customers[1234] = other({ name: c.name, ean: '5790000000002' });
+  const old = new EconomicApi(async (op, p) => { const r = await call(op, p); if (op === 'findCustomer') delete r.byNumber?.ean; return r; }, db.settings.economic);
+  const d = (await S.customerDiff(db, c, old)).find((x) => x.label === 'EAN'); assert.match(d.from, /ukendt/); assert.equal(d.to, '5790000000002');
+});
+
+const puts = (rest) => rest.to('PUT', '/customers').map(([, , b]) => b);
+test('#160: EAN med mellemrum vises og sendes ens, også når kun e-mailen er ændret', async () => {
+  for (const raw of [' 5790000000001', '5790 0000 00001', '5790000000001 ']) {
+    const { db, rest, api, c } = setup(); linked(c, raw); rest.st.customers[1234] = other({ name: c.name, ean: '5790000000001' });
+    const d = await S.customerDiff(db, c, api); assert.ok(!d.some((x) => x.label === 'EAN'), raw); await S.pushCustomer(db, admin, c.id, api, d);
+    assert.equal(puts(rest)[0].ean, '5790000000001', raw); assert.equal(puts(rest)[0].email, 'a@example.com');
+    rest.st.customers[1234].ean = '5790000000009'; const d2 = await S.customerDiff(db, c, api); assert.deepEqual([...d2], [{ label: 'EAN', from: '5790000000009', to: '5790000000001' }]);
+  }
+});
+
+test('#160: et ugyldigt EAN afkortes ikke – det sendes aldrig, og det står i forskellen', async () => {
+  for (const raw of ['57900000000012', '579000000000', '579000000000X']) {
+    const { db, rest, api, v, c } = setup(); linked(c, raw); rest.st.customers[1234] = other({ name: c.name, ean: '5790000000009' });
+    const d = await S.customerDiff(db, c, api); const row = d.find((x) => x.label === 'EAN'); assert.ok(row.skip); assert.match(row.to, /Sendes ikke/); assert.ok(row.to.includes(raw));
+    await S.pushCustomer(db, admin, c.id, api, d); assert.equal(rest.st.customers[1234].ean, '5790000000009', raw); assert.equal(rest.st.customers[1234].email, 'a@example.com');
+    // ny kunde: oprettes uden EAN, og kundekortet beder om et kig
+    for (const k of ['economicNumber', 'economicSynced', 'economicAgreement']) delete c[k]; c.customerNo = '4321'; rest.st.customers = {}; done(db, v);
+    const [l] = await S.approveInvoices(db, admin, [v.id], api); assert.equal(l.status, 'kladde'); assert.ok(!('ean' in rest.st.customers[4321])); assert.ok(S.badEan(c), 'advarslen står på kundekortet');
+  }
+});
+
+test('#160: kun det viste sendes – ændring i appen, koblingen eller e-conomic efter visningen stopper afsendelsen', async () => {
+  const change = {
+    'EAN i appen': ({ c }) => { c.ean = '5790000000003'; }, 'e-mail i appen': ({ c }) => { c.email = 'ny@example.com'; },
+    'synk udskifter kunden': ({ db, c }) => { db.customers[db.customers.indexOf(c)] = { ...structuredClone(c), phone: '+4522222222' }; },
+    'koblet til en anden': ({ rest, c }) => { rest.st.customers[77] = { ...structuredClone(rest.st.customers[1234]), customerNumber: 77 }; c.economicNumber = 77; },
+    'rettet i e-conomic': ({ rest }) => { rest.st.customers[1234].ean = '5790000000007'; },
+  };
+  for (const [name, f] of Object.entries(change)) {
+    const t = setup(); const { db, rest, api, c } = t; linked(c, '5790000000002'); c.economicDirty = true; rest.st.customers[1234] = other({ name: c.name, ean: '5790000000001' });
+    const d = await S.customerDiff(db, c, api); f(t); await assert.rejects(S.pushCustomer(db, admin, c.id, api, d), /Intet er sendt/, name);
+    assert.equal(puts(rest).length, 0, name); assert.ok(db.customers.find((x) => x.id === c.id).economicDirty, name);
+    await push(db, c, api); assert.equal(puts(rest).length, 1, name + ': kan sendes efter ny visning');
+  }
+  const { db, rest, api, c } = setup(); linked(c, '5790000000002'); rest.st.customers[1234] = other({ name: c.name }); await assert.rejects(S.pushCustomer(db, admin, c.id, api), /skal vises/); assert.equal(puts(rest).length, 0);
+});
+
+test('#160: ændres kunden, mens der sendes, går det viste afsted, og kunden venter stadig på at blive sendt', async () => {
+  for (const at of ['findCustomer', 'patchCustomer']) {
+    const { db, rest, call, c } = setup(); linked(c, '5790000000002'); c.economicDirty = true; rest.st.customers[1234] = other({ name: c.name }); let on = false;
+    const api = new EconomicApi(async (op, p) => { const r = await call(op, p); if (on && op === at) c.ean = '5790000000003'; return r; }, db.settings.economic);
+    const d = await S.customerDiff(db, c, api); on = true; const r = S.pushCustomer(db, admin, c.id, api, d);
+    if (at === 'findCustomer') { await assert.rejects(r, /Intet er sendt/); assert.equal(puts(rest).length, 0); } else { await r; assert.equal(puts(rest)[0].ean, '5790000000002'); }
+    assert.equal(c.economicDirty, true, at);
+  }
+});
+
+/** Kør `f` lige før eller efter handlingen `at` i pushCustomer. */
+const during = (t, at, f, when = 'før') => { let on = false; const api = new EconomicApi(async (op, p) => { if (on && op === at && when === 'før') f(); const r = await t.call(op, p); if (on && op === at && when === 'efter') f(); return r; }, t.db.settings.economic); return { api, start: () => { on = true; } }; };
+test('#160: rettes e-conomic mellem opslaget og serverens egen læsning, beholdes felter, der ikke er vist, og et vist felt stopper afsendelsen', async () => {
+  for (const [field, value, sent] of [['mobilePhone', '222', true], ['name', 'Nyt Navn', true], ['email', 'tredje@example.com', false]]) {
+    const t = setup(); const { db, rest, c } = t; linked(c, ''); Object.assign(c, { phone: '111', economicDirty: true }); rest.st.customers[1234] = other({ name: c.name, mobilePhone: '111', email: 'gammel@example.com' });
+    const { api, start } = during(t, 'patchCustomer', () => { rest.st.customers[1234] = { ...rest.st.customers[1234], [field]: value }; });
+    const d = await S.customerDiff(db, c, api); assert.ok(!d.some((x) => ['Mobil', 'Navn'].includes(x.label))); start(); const r = S.pushCustomer(db, admin, c.id, api, d);
+    if (sent) { await r; assert.equal(rest.st.customers[1234].email, 'a@example.com'); } else { await assert.rejects(r, /Intet er sendt/); assert.equal(puts(rest).length, 0); assert.equal(c.economicDirty, true); }
+    assert.equal(rest.st.customers[1234][field], value, field);
+  }
+});
+
+test('#160: samme kundenummer, men koblingen skifter regnskab eller ophæves → intet sendes under opslaget, og en ny kobling kvitteres aldrig', async () => {
+  for (const f of [(c) => { c.economicAgreement = '2'; }, (c) => { c.economicSynced = false; }]) {
+    for (const at of ['findCustomer', 'patchCustomer']) {
+      const t = setup(); const { db, rest, c } = t; linked(c, '5790000000002'); c.economicDirty = true; rest.st.customers[1234] = other({ name: c.name });
+      const { api, start } = during(t, at, () => f(c), 'efter'); const d = await S.customerDiff(db, c, api); start(); const r = S.pushCustomer(db, admin, c.id, api, d);
+      if (at === 'findCustomer') { await assert.rejects(r, /Intet er sendt/); assert.equal(puts(rest).length, 0); } else { await r; assert.equal(puts(rest).length, 1); }
+      assert.equal(c.economicDirty, true, at);
+    }
+  }
+});
+
+test('#160: serveren afviser ændringer uden de viste gamle værdier, ukendte felter og tomme felter; en ældre serverfunktion får intet sendt', async () => {
+  const { db, rest, call, c } = setup(); linked(c, '5790000000002'); c.economicDirty = true; rest.st.customers[1234] = other({ name: c.name });
+  for (const p of [{ changes: { email: 'x@example.com' } }, { changes: { email: 'x@example.com' }, expect: { zip: '' } }, { changes: {}, expect: {} }, { changes: { vatZone: 2 }, expect: { vatZone: '' } }, { changes: { email: '' }, expect: { email: 'anden@example.com' } }, { changes: { ean: '579' }, expect: { ean: '' } }]) await assert.rejects(call('patchCustomer', { number: 1234, ...p }), /Intet er sendt|Ugyldige ændringer/, JSON.stringify(p));
+  const ops = []; const old = new EconomicApi((op, p) => { ops.push(op); if (op === 'patchCustomer') throw new Error('Ukendt handling'); return call(op, p); }, db.settings.economic);
+  await assert.rejects(push(db, c, old), /Læg den nye serverfunktion/); assert.ok(!ops.includes('updateCustomer')); assert.equal(rest.writes().length, 0); assert.equal(c.economicDirty, true);
+});
+
+test('#160: en gammel åben fane mod den nye server → kunderettelsen afvises uden PUT, og fakturering virker stadig', async () => {
+  const { db, rest, call, api, v, c } = setup(); linked(c, ''); rest.st.customers[1234] = other({ name: c.name, mobilePhone: '222' }); const before = structuredClone(rest.st.customers[1234]);
+  await assert.rejects(call('updateCustomer', { number: 1234, customer: { id: c.id, name: c.name, mobilePhone: '111', email: 'a@example.com' } }), /Intet er sendt. Genindlæs appen/);
+  assert.equal(rest.writes().length, 0); done(db, v); const [l] = await S.approveInvoices(db, admin, [v.id], api); assert.equal(l.status, 'kladde');
+  assert.equal(rest.to('POST', '/invoices/drafts').length, 1); assert.equal(puts(rest).length, 0); assert.deepEqual(rest.st.customers[1234], before);
+});
+
+test('#160: et ugyldigt EAN bliver ved med at advare, efter at resten er sendt', async () => {
+  const { db, rest, api, c } = setup(); linked(c, '579'); c.economicDirty = true; rest.st.customers[1234] = other({ name: c.name }); await push(db, c, api);
+  assert.equal(c.economicDirty, undefined); assert.ok(S.badEan(c)); const d = await S.customerDiff(db, c, api); assert.deepEqual(d.map((x) => [x.label, x.skip]), [['EAN', true]]);
+  await assert.rejects(S.pushCustomer(db, admin, c.id, api, d), /intet at sende/); assert.equal(puts(rest).length, 1); c.ean = '5790000000002'; assert.ok(!S.badEan(c));
 });
 
 test('kunde ændret i en ældre app-version (economicSynced = false) → kobles igen via det gamle nummer, uden PUT', async () => {
