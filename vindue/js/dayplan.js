@@ -79,6 +79,40 @@ export function bestDayOrder(visits, routes, addrOf, start) {
   const a = improveTour([...Array(stops.length).keys()], cost, depot); const b = improveTour(optimize(stops.length, cost, depot), cost, depot);
   return [...(len(b) < len(a) - 1e-9 ? b : a).flatMap((i) => stops[i].ids), ...noPos];
 }
+/* ---------------- Kundens tidsrum på dagen ----------------
+ * info(id) → { a: punkt, key: adresse, min: arbejde, win: { from, to } | null }. Ankomst = starttid + kørsel + arbejde hos de forrige + ventetid. Kommer man for tidligt, ventes der.
+ */
+const UNKNOWN_LEG = 10; // minutter til/fra en adresse uden koordinater
+/** Besøg på samme adresse efter hinanden er ét stop: én ankomst, og tillægget pr. adresse tæller én gang. */
+function stopsOf(order, info, stopMin) {
+  const out = []; for (const id of order) { const x = info(id), g = out.at(-1); if (g && g.key === x.key) { g.ids.push(id); g.min += x.min; g.wins.push(x.win); } else out.push({ ids: [id], key: x.key, a: x.a, min: x.min + stopMin, wins: [x.win] }); }
+  for (const g of out) { const w = g.wins.filter(Boolean); const f = w.map((y) => y.from).filter((y) => y != null), t = w.map((y) => y.to).filter((y) => y != null); g.from = f.length ? Math.max(...f) : null; g.to = t.length ? Math.min(...t) : null; } return out;
+}
+/** Ankomsttider. legs = minutter pr. besøg i rækkefølgen + hjem (som googleDay/estimateLegs; null = ukendt). → { at: Map(id → { at, wait, late }), end, wait: ventetid i alt } */
+export function arrivals(order, info, legs, { at, stopMin = 0, fromStart = true }) {
+  let t = at, k = 0, waits = 0; const out = new Map(); const leg = () => { const i = fromStart ? k : k - 1; k++; return i < 0 ? 0 : legs[i] ?? UNKNOWN_LEG; };
+  for (const g of stopsOf(order, info, stopMin)) { for (let i = 0; i < g.ids.length; i++) t += leg(); const wait = g.from != null ? Math.max(0, g.from - t) : 0; t += wait; waits += wait; for (const id of g.ids) out.set(id, { at: t, wait, late: g.to != null ? Math.max(0, t - g.to) : 0 }); t += g.min; }
+  return { at: out, end: fromStart && order.length ? t + leg() : t, wait: waits };
+}
+/** Ret rækkefølgen, så tidsrummene holdes, når det kan lade sig gøre, med mindst mulig ekstra kørsel og ventetid. Uden tidsrum er den uændret. */
+export function orderByWindow(order, info, { start = null, at, stopMin = 0, factor = 1 }) {
+  const S = stopsOf(order, info, stopMin), n = S.length; if (n < 2 || !S.some((s) => s.from != null || s.to != null)) return order;
+  const P = [...S.map((s) => s.a), start]; const M = P.map((a) => P.map((b) => { const l = estLeg(a, b).sec; return l == null ? UNKNOWN_LEG : l / 60 * factor; })); const home = start?.lat != null;
+  // forsinkelse vejer altid tungest; derefter færrest minutter i alt (kørsel + ventetid)
+  const cost = (t) => { let c = at, late = 0, p = home ? n : -1; for (const i of t) { if (p >= 0) c += M[p][i]; const s = S[i]; if (s.from != null && c < s.from) c = s.from; if (s.to != null && c > s.to) late += c - s.to; c += s.min; p = i; } return late * 1000 + c + (home ? M[p][n] : 0); };
+  const improve = (t) => { let best = cost(t); for (let round = 0, better = true; better && round < 40; round++) { better = false;
+    for (let i = 0; i < n - 1; i++) for (let k = i + 1; k < n; k++) { const x = [...t.slice(0, i), ...t.slice(i, k + 1).reverse(), ...t.slice(k + 1)]; const c = cost(x); if (c < best - 1e-6) { t = x; best = c; better = true; } }
+    for (let L = 1; L <= 3; L++) for (let i = 0; i + L <= n; i++) { const seg = t.slice(i, i + L), rest = [...t.slice(0, i), ...t.slice(i + L)]; let hit = null; for (let j = 0; j <= rest.length; j++) { if (j === i) continue; const x = [...rest.slice(0, j), ...seg, ...rest.slice(j)]; const c = cost(x); if (c < best - 1e-6) { best = c; hit = x; } } if (hit) { t = hit; better = true; } } }
+    return { t, c: best }; };
+  const base = S.map((_, i) => i); const due = (i) => S[i].to ?? S[i].from; const timed = base.filter((i) => due(i) != null).sort((a, b) => due(a) - due(b) || a - b);
+  let built = base.filter((i) => due(i) == null); for (const i of timed) { let b = null; for (let j = 0; j <= built.length; j++) { const x = [...built.slice(0, j), i, ...built.slice(j)]; const c = cost(x); if (!b || c < b.c - 1e-6) b = { x, c }; } built = b.x; }
+  const best = [base, [...base].reverse(), built, [...timed, ...base.filter((i) => due(i) == null)]].map(improve).reduce((a, b) => (b.c < a.c - 1e-6 ? b : a)); return best.t.flatMap((i) => S[i].ids);
+}
+/** En dag med tidsrum, målt fra afgang til hjemkomst med skønnede køretider og appens egen rækkefølge. → { order, span, wait, late: Map(id → minutter for sent) } */
+export function windowDay(visits, routes, info, start, { at, stopMin = 0, factor = 1 }) {
+  const order = orderByWindow(bestDayOrder(visits, routes, (v) => info(v.id).a, start), info, { start, at, stopMin, factor }); const legs = estimateLegs(order.map((id) => info(id).a), start).map((l) => (l.sec == null ? null : l.sec / 60 * factor));
+  const r = arrivals(order, info, legs, { at, stopMin, fromStart: start?.lat != null }); return { order, span: r.end - at, wait: r.wait, late: new Map([...r.at].map(([id, x]) => [id, x.late])) };
+}
 /** Optimal rækkefølge med luftlinje (bruges uden Google, og som udgangspunkt for Google ved > 25 stop). */
 export function localOptimal(visits, addrOf, start) {
   const pts = visits.map((v) => addrOf(v)); const depot = start?.lat != null ? pts.length : null; const all = depot != null ? [...pts, start] : pts;
