@@ -79,6 +79,13 @@ export function splitAddress(street = '') {
  */
 /** Sendes med hvert kald: 164 sender aftalenummeret med, 165 kender "saml, til egen adresse er taget". Serverfunktionen afviser ældre apps helt, også forbindelsestesten, som de bruger, før de rører databasens lås. */
 export const ECO_APP = 165;
+/** EAN uden mellemrum, når det er præcis 13 cifre – ellers null. Et ugyldigt EAN sendes aldrig; det afkortes ikke til noget andet (#160). */
+export const cleanEan = (v) => { const t = String(v ?? '').replace(/\s+/g, ''); return /^\d{13}$/.test(t) ? t : null; };
+/** Præcis de kontaktoplysninger, der sendes. Forhåndsvisningen (customerDiff) bruger de samme, så det viste er det sendte. Længderne er serverfunktionens (contactBody). */
+export function customerPayload(c, address) {
+  const t = (v, max) => (v == null ? undefined : String(v).trim().slice(0, max));
+  return { name: t(c.name, 255), address: t(address?.address, 510), zip: t(address?.zip, 30), city: t(address?.city, 50), email: t(c.email, 255), mobilePhone: t(c.phone, 50), phone: t(c.landline, 255), cvr: t(c.cvr, 40), ean: cleanEan(c.ean) ?? undefined };
+}
 export class EconomicApi {
   /** lock (kun med fælles database): { call(fn, args) → databasens låsefunktioner, visit(id) → besøget, som det står på serveren } */
   constructor(call, cfg, lock = null) {
@@ -98,7 +105,7 @@ export class EconomicApi {
     if (!z || String(z) === String(this.cfg.vatZone)) throw new Error('Kunden er momsfri – vælg først en momszone til momsfri kunder under Admin → e-conomic'); return z; }
   /** Kundekobling (#111 fare 10/11). Ældre serverfunktion uden handlingerne → fejl: den gamle upsertCustomer overskriver kunder og laver dubletter, så den bruges aldrig. */
   async customerCall(op, p) { try { return await this.call(op, p); } catch (e) { if (/Ukendt handling/.test(e.message)) throw new Error('Læg den nye serverfunktion "economic" i Supabase, før nye kunder kan faktureres'); throw e; } }
-  customerData(c, address) { return { id: c.id, customerNo: c.customerNo, name: c.name, email: c.email, mobilePhone: c.phone, phone: c.landline, cvr: c.cvr, ean: c.ean, ...address }; }
+  customerData(c, address) { return { id: c.id, customerNo: c.customerNo, ...customerPayload(c, address) }; }
   findCustomer({ number, name }) { return this.customerCall('findCustomer', { number: number || null, name }); }
   async createCustomer(c, { address, number } = {}) {
     const r = await this.customerCall('createCustomer', { number: number || null, customer: this.customerData(c, address), settings: { ...this.cfg, paymentTerms: this.termFor(c), vatZone: this.zoneFor(c) } });

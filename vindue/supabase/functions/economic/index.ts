@@ -41,10 +41,12 @@ const num = (v: unknown, name: string) => { const n = Number(v); if (!Number.isI
 const str = (v: unknown, max: number) => (v == null ? undefined : String(v).slice(0, max) || undefined);
 const clean = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== ''));
 
+/** Kun et helt EAN på 13 cifre (mellemrum fjernes). Alt andet udelades – det må aldrig afkortes til et andet nummer. */
+const eanOf = (v: unknown) => { const t = String(v ?? '').replace(/\s+/g, ''); return /^\d{13}$/.test(t) ? t : undefined; };
 /** Kontaktfelter fra appen → e-conomic (kun det nødvendige; tomme felter udelades, så de ikke sletter noget). */
 const contactBody = (c: any) => clean({
   name: str(c.name, 255) || 'Uden navn', address: str(c.address, 510), zip: str(c.zip, 30), city: str(c.city, 50),
-  email: str(c.email, 255), mobilePhone: str(c.mobilePhone, 50), telephoneAndFaxNumber: str(c.phone, 255), corporateIdentificationNumber: str(c.cvr, 40), ean: str(c.ean, 13),
+  email: str(c.email, 255), mobilePhone: str(c.mobilePhone, 50), telephoneAndFaxNumber: str(c.phone, 255), corporateIdentificationNumber: str(c.cvr, 40), ean: eanOf(c.ean),
 });
 /** Ny kunde: kontaktfelter + standardopsætningen. */
 const customerBody = (c: any, s: any) => ({ ...contactBody(c), country: 'Danmark', currency: 'DKK',

@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-02 #204';
+export const VERSION = '2027-01-02 #205';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -2085,9 +2085,9 @@ async function ecoLinkDialog(customerId) {
 /** Vis forskellen, og send kun appens oplysninger, når Jim trykker Gem. */
 async function ecoPushDialog(customerId) {
   const c = cust(customerId); const diff = await S.customerDiff(db, c, ecoApi());
-  if (!diff.length) { delete c.economicDirty; save(); render(); return toast('Kunden er ens i e-conomic'); }
-  openDlg(`<h2>Ret kunde ${esc(c.economicNumber)} i e-conomic?</h2><table><tr><th></th><th>e-conomic nu</th><th>Bliver til</th></tr>${diff.map((d) => `<tr><td>${d.label}</td><td>${esc(d.from) || '–'}</td><td><b>${esc(d.to)}</b></td></tr>`).join('')}</table><p class="small mute">Kundegruppe, momszone, layout og betalingsbetingelse ændres ikke.</p>`,
-    async () => { await S.pushCustomer(db, ui.user, c.id, ecoApi()); await save(); toast('Kunden er rettet i e-conomic'); });
+  if (!diff.length) { delete cust(customerId)?.economicDirty; save(); render(); return toast('Kunden er ens i e-conomic'); }
+  openDlg(`<h2>Ret kunde ${esc(c.economicNumber)} i e-conomic?</h2><table><tr><th></th><th>e-conomic nu</th><th>Bliver til</th></tr>${diff.map((d) => `<tr><td>${d.label}</td><td>${esc(d.from) || '–'}</td><td>${d.skip ? `⚠️ ${esc(d.to)}. Skriv det rigtige nummer direkte i e-conomic.` : `<b>${esc(d.to)}</b>`}</td></tr>`).join('')}</table><p class="small mute">Kundegruppe, momszone, layout og betalingsbetingelse ændres ikke.</p>`,
+    async () => { await S.pushCustomer(db, ui.user, c.id, ecoApi(), diff); await save(); toast('Kunden er rettet i e-conomic'); });
 }
 /** Arbejde fra en enhed, der var offline, da kundedata blev ryddet – afklares her, før det kan faktureres. */
 function undoneCard() {

@@ -2,7 +2,7 @@
 // Svarer til det, der i produktion kører på serveren (med server-side adgangskontrol).
 import * as D from './domain.js';
 import { localOptimal, km, routeOrderBest, windowDay } from './dayplan.js';
-import { sameName } from './adapters.js';
+import { sameName, cleanEan, customerPayload } from './adapters.js';
 import { deleteCheck, eraseCustomer, eraseDeleted, eraseConflicts, setLoose } from './erase.js';
 
 export const uid = (p = 'id') => p + '_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
@@ -492,6 +492,7 @@ export async function customerMatches(db, c, economic) {
 function setLinked(db, user, c, number, economic, found) {
   c.economicNumber = number; if (economic.real) Object.assign(c, { economicSynced: true }, economic.agreement ? { economicAgreement: economic.agreement } : {}); delete c.economicDirty;
   if (found && c.email && String(found.email || '').trim().toLowerCase() !== c.email.trim().toLowerCase()) c.economicDirty = true; // e-conomic sender til sin egen e-mail
+  if (badEan(c)) c.economicDirty = true; // sendes ikke – skal ses på kundekortet
   audit(db, user.id, 'economic.customer', c.id, { externalId: number, linked: !!found });
 }
 async function ensureCustomer(db, user, c, economic, address) {
@@ -522,19 +523,32 @@ export async function linkCustomer(db, user, customerId, { number, create } = {}
     return waiting;
   });
 }
-/** Forskelle mellem appens og e-conomics kundekort (tomme felter i appen sletter intet). */
-export async function customerDiff(db, c, economic) {
-  const { byNumber: e } = await economic.findCustomer({ number: Number(c.economicNumber), name: c.name }); if (!e) throw new Error(`Kundenr. ${c.economicNumber} findes ikke i e-conomic`);
-  const { name, ...a } = billingAddress(db, c);
-  return [['Navn', e.name, c.name], ['Adresse', e.address, a.address], ['Postnr.', e.zip, a.zip], ['By', e.city, a.city], ['E-mail', e.email, c.email], ['Mobil', e.mobilePhone, c.phone], ['Telefon', e.phone, c.landline], ['CVR', e.cvr, c.cvr],
-    ['EAN', e.ean ?? 'ukendt (ældre serverfunktion)', c.ean]] // alt, serverfunktionen sender (contactBody), skal stå her
-    .filter(([, from, to]) => to && String(from ?? '').trim() !== String(to).trim()).map(([label, from, to]) => ({ label, from: from || '', to }));
+const badEan = (c) => !!String(c.ean ?? '').trim() && !cleanEan(c.ean);
+/** Forskellene og præcis den kunde, de er beregnet af. Kunden læses EFTER svaret fra e-conomic: synk kan have ændret eller udskiftet den imens. */
+async function customerPreview(db, customerId, economic) {
+  const find = () => { const x = db.customers.find((y) => y.id === customerId && !y.deleted); if (!x) throw new Error('Kunden findes ikke længere'); return x; };
+  const was = find(); const number = Number(was.economicNumber);
+  const { byNumber: e } = await economic.findCustomer({ number, name: was.name }); if (!e) throw new Error(`Kundenr. ${number} findes ikke i e-conomic`);
+  const c = structuredClone(find()); if (Number(c.economicNumber) !== number) throw new Error('Kundens kobling blev ændret undervejs – prøv igen');
+  const { name, ...address } = billingAddress(db, c); const p = customerPayload(c, address); const nowEan = e.ean ?? 'ukendt (ældre serverfunktion)';
+  const diff = [['Navn', e.name, p.name], ['Adresse', e.address, p.address], ['Postnr.', e.zip, p.zip], ['By', e.city, p.city], ['E-mail', e.email, p.email], ['Mobil', e.mobilePhone, p.mobilePhone], ['Telefon', e.phone, p.phone], ['CVR', e.cvr, p.cvr], ['EAN', nowEan, p.ean]] // alt i customerPayload skal stå her
+    .filter(([, from, to]) => to && String(from ?? '').trim() !== to).map(([label, from, to]) => ({ label, from: from || '', to }));
+  if (badEan(c)) diff.push({ label: 'EAN', from: nowEan, to: `Sendes ikke: "${c.ean}" er ikke 13 cifre`, skip: true });
+  return { c, address, diff, key: JSON.stringify([number, economic.agreement ?? null, diff]) };
 }
-/** Send appens kontaktoplysninger til e-conomic – kun når Jim udtrykkeligt vælger det. */
-export async function pushCustomer(db, user, customerId, economic) {
-  require_(user, 'invoice.approve');
-  const c = db.customers.find((x) => x.id === customerId); if (!isLinked(c, economic)) throw new Error('Kunden er ikke koblet til e-conomic');
-  const { name, ...address } = billingAddress(db, c); await economic.updateCustomer(c, { address }); delete c.economicDirty; audit(db, user.id, 'economic.customerUpdated', c.id, {});
+/** Forskelle mellem appens og e-conomics kundekort (tomme felter i appen sletter intet). Skal vises for Jim og gives videre til pushCustomer. */
+export async function customerDiff(db, c, economic) { const { diff, key } = await customerPreview(db, c.id, economic); return Object.defineProperty(diff, 'key', { value: key }); }
+/** Send appens kontaktoplysninger til e-conomic – kun når Jim udtrykkeligt vælger det, og kun præcis det, han har set (`shown` fra customerDiff).
+ *  Er kunden, koblingen eller kortet i e-conomic ændret siden, sendes intet. */
+export async function pushCustomer(db, user, customerId, economic, shown) {
+  require_(user, 'invoice.approve'); if (!shown?.key) throw new Error('Ændringerne skal vises, før de sendes');
+  if (!isLinked(db.customers.find((x) => x.id === customerId) || {}, economic)) throw new Error('Kunden er ikke koblet til e-conomic');
+  const { c, address, key } = await customerPreview(db, customerId, economic);
+  if (key !== shown.key) throw new Error('Oplysningerne er ændret, siden du åbnede vinduet. Intet er sendt – luk, og åbn igen');
+  await economic.updateCustomer(c, { address }); // kopien, der lige er sammenlignet
+  const now = db.customers.find((x) => x.id === customerId); const data = (x) => { const { name, ...a } = billingAddress(db, x); return JSON.stringify([customerPayload(x, a), x.ean]); };
+  if (now && data(now) === JSON.stringify([customerPayload(c, address), c.ean])) delete now.economicDirty; // rettet imens → venter stadig
+  audit(db, user.id, 'economic.customerUpdated', customerId, {});
 }
 
 /** Den, der får fakturaen for en kunde. Betaleren afgør også momsen. */
