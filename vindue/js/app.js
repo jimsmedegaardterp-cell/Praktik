@@ -683,7 +683,7 @@ function taskDialog(customerId) {
     const pct = Math.round((emp(f.employeeId)?.commissionRate ?? db.settings.commissionRate) * 1000) / 10;
     const task = { taskId, customerId, addressId: f.addressId || adrs[0].id, text: f.text, price: f.price, date: f.date, durationMin: f.durationMin, routeId: done ? null : f.routeId, done, employeeId: f.employeeId || null, pct };
     if (!go) { S.addTask(db, ui.user, task); await save(); return void toast(done ? 'Opgaven ligger i fakturakøen' : `Opgaven er sat i kalenderen ${fmt(f.date)}`); }
-    const sync = async () => { if (!syncer) return true; for (let i = 0; i < 40 && syncInfo.status === 'syncing'; i++) await new Promise((r) => setTimeout(r, 250)); await doSync(true); return syncInfo.status === 'ok'; };
+    const sync = async () => { if (!syncer) return !ecoReal(); for (let i = 0; i < 40 && syncInfo.status === 'syncing'; i++) await new Promise((r) => setTimeout(r, 250)); await doSync(true); return syncInfo.status === 'ok'; };
     const r = await S.invoiceTask(db, ui.user, task, { shown, economic: ecoApi, persist, sync }); await save(); const l = r.link;
     ui.customer = null; ui.tab = 'faktura'; // går fakturaen galt, ligger opgaven her og kan prøves igen
     toast(!l ? `Opgaven ligger i fakturakøen, men er ikke faktureret: ${r.queued}` : l.status === 'kladde' ? `Kladde ${l.draftNumber ?? ''} er oprettet` : l.status === 'bogført' ? `Faktura ${l.invoiceNumber} er lavet` : l.status === 'kobling' ? 'Vælg, hvilken kunde i e-conomic det er' : `Ikke faktureret: ${l.error || 'se listen'}`);

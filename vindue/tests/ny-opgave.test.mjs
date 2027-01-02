@@ -42,13 +42,14 @@ test('betaler for flere: en enkelt opgave hos betaleren udløser ikke samlefaktu
 
 /** "Lav nu" som dialogen gør det: dato i dag, og e-conomic-objektet laves på ny ved hvert kald. */
 function now_(over = {}) {
-  const t = setup(); const eco = () => new EconomicApi(t.call, t.db.settings.economic); const log = [];
+  const t = setup(); const rows = t.rows = new Map(); const push = t.push = () => { for (const v of t.db.visits) if (v.agreementId === 'ag_fast') rows.set(v.id, structuredClone(v)); return true; }; // serverens kopi
+  const eco = () => new EconomicApi(t.call, t.db.settings.economic, { call: async (fn, a) => t.rest.lock[fn](a), visit: async (id) => rows.get(id) || null });
   const task = { taskId: 'ag_fast', customerId: t.c.id, addressId: t.db.addresses.find((a) => a.customerId === t.c.id).id, text: 'Rens', price: '450', date: D.dkDate(Date.now()) };
-  const run = (x = {}) => S.invoiceTask(t.db, admin, task, { shown: t.shown, economic: eco, persist: async () => (log.push('gem'), true), sync: async () => (log.push('synk'), true), ...over, ...x });
-  t.shown = S.taskIntent(t.db, t.c.id, eco()); return Object.assign(t, { eco, log, run, drafts: () => Object.values(t.rest.st.drafts), posts: () => t.rest.writes().length });
+  const run = (x = {}) => S.invoiceTask(t.db, admin, task, { shown: t.shown, economic: eco, persist: async () => true, sync: async () => push(), ...over, ...x });
+  t.shown = S.taskIntent(t.db, t.c.id, eco()); return Object.assign(t, { eco, run, drafts: () => Object.values(t.rest.st.drafts), posts: () => t.rest.writes().length });
 }
 test('lav nu: gemt på enheden og synkroniseret, før e-conomic kaldes', async () => {
-  const t = now_(); const seen = []; await t.run({ persist: async () => (seen.push(['gem', t.posts()]), true), sync: async () => (seen.push(['synk', t.posts()]), true) }); assert.deepEqual(seen, [['gem', 0], ['synk', 0]]); assert.equal(t.drafts().length, 1);
+  const t = now_(); const seen = []; await t.run({ persist: async () => (seen.push(['gem', t.posts()]), true), sync: async () => (seen.push(['synk', t.posts()]), t.push()) }); assert.deepEqual(seen, [['gem', 0], ['synk', 0]]); assert.equal(t.drafts().length, 1);
 });
 test('lav nu: kan den ikke gemmes, sendes intet, og den står ikke på skærmen; næste forsøg giver én kladde', async () => {
   const t = now_(); const n = t.db.visits.length, a = t.db.agreements.length; await assert.rejects(t.run({ persist: async () => false }), /kunne ikke gemmes/); assert.deepEqual([t.posts(), t.db.visits.length, t.db.agreements.length], [0, n, a]);
@@ -61,14 +62,31 @@ test('lav nu: dobbeltklik, tabt svar og genforsøg giver ét besøg og én kladd
   const t = now_(); await Promise.all([t.run(), t.run()]); await t.run(); assert.equal(t.db.visits.filter((v) => v.agreementId === 'ag_fast').length, 1); assert.equal(t.drafts().length, 1);
   const u = now_(); u.rest.st.lose['POST/invoices/drafts'] = 1; const { link } = await u.run(); assert.equal(link.status, 'fejl'); u.rest.st.now += 11 * 60e3; await S.retryInvoice(u.db, admin, link.id, u.eco()); await u.run(); assert.equal(u.db.invoiceLinks.filter((l) => l.status === 'kladde').length, 1); assert.equal(u.drafts().length, 1);
   // appen lukkes, efter at kladden er lavet, men før den er gemt: samme besøg finder den samme kladde
-  const w = now_(); let snap; await w.run({ sync: async () => (snap = JSON.stringify(w.db), true) }); const db = JSON.parse(snap); const v = db.visits.find((x) => x.agreementId === 'ag_fast'); await S.approveAndBook(db, admin, [v.id], w.eco()); assert.equal(w.drafts().length, 1);
+  const w = now_(); let snap; await w.run({ sync: async () => (snap = JSON.stringify(w.db), w.push()) }); const db = JSON.parse(snap); const v = db.visits.find((x) => x.agreementId === 'ag_fast'); await S.approveAndBook(db, admin, [v.id], w.eco()); assert.equal(w.drafts().length, 1);
 });
 test('lav nu: ændres opsætning eller betaler, mens dialogen er åben eller under synk, sendes intet', async () => {
   const change = [(t) => (t.db.settings.economic.autoBook = true), (t) => (t.c.billTo = t.db.customers.find((c) => c.id !== t.c.id).id), (t) => (t.db.settings.economic.confirmedAgreement = '2')];
   for (const f of change) { const t = now_(); f(t); await assert.rejects(t.run(), /ændret/); assert.equal(t.posts(), 0); assert.ok(!t.db.visits.some((v) => v.agreementId === 'ag_fast'));
-    const u = now_(); const r = await u.run({ sync: async () => (f(u), true) }); assert.match(r.queued, /ændret/); assert.equal(u.posts(), 0); }
+    const u = now_(); const r = await u.run({ sync: async () => (f(u), u.push()) }); assert.match(r.queued, /ændret/); assert.equal(u.posts(), 0); }
 });
 test('lav nu: bekræftet som kladde bogføres aldrig, selv om automatisk bogføring slås til, mens kladden oprettes', async () => {
   const t = now_(); const call = t.call; t.call = async (op, p) => { const r = await call(op, p); if (op === 'createInvoiceDraft') t.db.settings.economic.autoBook = true; return r; };
   const { link } = await t.run(); assert.equal(link.status, 'kladde'); assert.equal(Object.keys(t.rest.st.booked).length, 0);
+});
+
+test('lav nu: samtidige kald, hvor gemning går godt for det ene og dårligt for det andet, fjerner aldrig en gemt opgave', async () => {
+  const later = (x) => new Promise((r) => setTimeout(() => r(x), 5));
+  for (const [first, second] of [[true, false], [false, true]]) { const t = now_(); const rs = await Promise.allSettled([t.run({ persist: () => later(first) }), t.run({ persist: async () => second })]);
+    assert.deepEqual(rs.map((r) => r.status), first ? ['fulfilled', 'fulfilled'] : ['rejected', 'rejected'], 'andet kald får det førstes svar'); assert.equal(t.db.visits.filter((v) => v.agreementId === 'ag_fast').length, first ? 1 : 0); assert.equal(t.drafts().length, first ? 1 : 0);
+    const r = await t.run(); assert.equal(r.link.status, 'kladde'); assert.equal(t.drafts().length, 1); }
+});
+test('lav nu: genforsøg efter succes eller afbrudt synk, hvor gemning nu fejler, rører hverken opgave, aftale eller kladde', async () => {
+  const t = now_(); const a = await t.run(); const b = await t.run({ persist: async () => false }); assert.equal(b.link.id, a.link.id); assert.equal(t.drafts().length, 1); assert.ok(t.db.agreements.some((x) => x.id === 'ag_fast'));
+  const u = now_(); await u.run({ sync: async () => false }); await assert.rejects(u.run({ persist: async () => false }), /allerede i fakturakøen/); assert.ok(u.db.visits.some((v) => v.agreementId === 'ag_fast')); assert.ok(u.db.agreements.some((x) => x.id === 'ag_fast')); assert.equal(u.posts(), 0);
+});
+test('lav nu: melder synk "ok", men opgaven ikke står på serveren (eller i en anden udgave), sendes intet', async () => {
+  const t = now_(); assert.match((await t.run({ sync: async () => true })).queued, /serveren/); assert.equal(t.posts(), 0);
+  const u = now_(); assert.match((await u.run({ sync: async () => { u.push(); for (const r of u.rows.values()) r.completion.opId = 'anden'; return true; } })).queued, /serveren/); assert.equal(u.posts(), 0);
+  const w = now_({ economic: () => new EconomicApi(w.call, w.db.settings.economic) }); assert.match((await w.run()).queued, /serveren/); assert.equal(w.posts(), 0, 'uden adgang til serverens kopi');
+  assert.equal((await t.run()).link.status, 'kladde', 'næste forsøg, når opgaven er på serveren');
 });
