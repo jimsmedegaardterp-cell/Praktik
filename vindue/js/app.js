@@ -1287,17 +1287,18 @@ async function freshSync() {
 }
 function undoDialog(id) {
   const v = db.visits.find((x) => x.id === id); const why = D.undoBlock(v, db.invoiceLinks); if (why) return alert(why);
-  const at = v.completion.at; const neverSent = !syncInfo.at || Date.parse(at) > syncInfo.at; const c = cust(v.customerId);
+  const at = v.completion.at; const c = cust(v.customerId);
   openDlg(`<h2>↩ Fortryd "${esc(doneLabel(v))}" – ${esc(c.name)}</h2><p>${fmt(v.plannedDate)} · ${esc(v.service)} · ${kr(D.visitTotal(v))}</p>
     <p class="small">Besøget bliver planlagt igen og kan registreres på ny.${(v.extras || []).length ? ' Ekstraopgaverne beholdes på besøget.' : ''}${v.payroll ? ' Lønnen er afregnet, så beløbet trækkes fra ved næste afregning.' : ''}${v.completion.cashPaid ? ' <b>Den registrerede kontantbetaling slettes.</b>' : ''}</p>
     <label><span>Hvorfor? (valgfrit)</span><input name="reason" placeholder="Fx forkert tryk"></label>`, async (f) => {
-    const why = await undoNow(id, at, f.reason.trim() || 'Forkert tryk', neverSent); if (why) return why;
+    const why = await undoNow(id, at, f.reason.trim() || 'Forkert tryk', { offline: true }); if (why) return why;
     toast(`${c.name}: registreringen er fortrudt`);
   }); document.querySelector('#dlgBody button[value=ok]').textContent = 'Fortryd registrering';
 }
 /** Fortryd registreringen `at`. → fejltekst, eller undefined når det er gjort */
-async function undoNow(id, at, reason, neverSent, guard = () => null) {
-  const fresh = await freshSync(); if (!fresh && !(neverSent && syncInfo.at)) return 'Kræver net: appen skal først tjekke, om besøget er faktureret på en anden enhed.';
+async function undoNow(id, at, reason, { offline = false, guard = () => null } = {}) {
+  const local = offline && S.neverLeft({ at, online: navigator.onLine, syncedAt: syncInfo.at, triedAt: syncInfo.tried }); // før forsøget på synk
+  const fresh = !local && await freshSync(); if (!fresh && !local) return 'Kræver net: appen skal først tjekke, om besøget er faktureret på en anden enhed.';
   const now = db.visits.find((x) => x.id === id); if (now?.completion?.at !== at) return 'Besøget er ændret på en anden enhed imens. Luk, og se det igen.';
   const no = guard(now); if (no) return no; // efter synk, og før noget ændres
   const api = fresh && ecoReal() ? ecoApi() : null;
@@ -1308,11 +1309,12 @@ async function undoNow(id, at, reason, neverSent, guard = () => null) {
 /** "Fjern valgte" i fakturakøen: enkelte opgaver slettes helt; faste besøg bliver planlagt igen. */
 function queueDropDialog(ids) {
   const all = ids.map((id) => db.visits.find((v) => v.id === id)).filter((v) => v?.completion); const vs = all.filter((v) => !S.dropBlock(v)), stuck = all.filter((v) => S.dropBlock(v)); if (!all.length) return toast('Vælg først det, der skal fjernes');
-  const sent = new Map(vs.map((v) => [v.id, { at: v.completion.at, never: !syncInfo.at || Date.parse(v.completion.at) > syncInfo.at }])); const one = vs.filter((v) => v.oneOff), fixed = vs.filter((v) => !v.oneOff);
+  const at = new Map(vs.map((v) => [v.id, v.completion.at])); const one = vs.filter((v) => v.oneOff), fixed = vs.filter((v) => !v.oneOff);
   const li = (xs) => `<ul class="small">${xs.map((v) => `<li><b>${esc(cust(v.customerId)?.name)}</b> · ${fmt(v.completion.at.slice(0, 10))} · ${esc(v.service)} · ${kr(D.visitTotal(v))}${v.payroll && !v.oneOff ? ' · lønnen er afregnet og trækkes fra næste gang' : ''}${v.completion.cashPaid ? ' · <b>den registrerede kontantbetaling slettes</b>' : ''}</li>`).join('')}</ul>`;
   openDlg(`<h2>${vs.length ? `Fjern ${vs.length} fra fakturakøen` : 'Kan ikke fjernes'}</h2>${one.length ? `<p><b>Slettes helt</b> (enkelte opgaver):</p>${li(one)}` : ''}${fixed.length ? `<p><b>Færdigmeldingen fortrydes</b> – besøget bliver planlagt igen og skal registreres på ny eller aflyses:</p>${li(fixed)}` : ''}${stuck.length ? `<p class="warn-t"><b>Fjernes ikke:</b> ${esc(S.dropBlock(stuck[0]))}.</p>${li(stuck)}` : ''}`, !vs.length ? null : async () => {
     const bad = []; let n = 0;
-    for (const v of vs) { const s = sent.get(v.id); try { const why = await undoNow(v.id, s.at, 'Fjernet fra fakturakøen', s.never, S.dropBlock); if (why) { bad.push(`${cust(v.customerId)?.name}: ${why}`); continue; } S.dropTask(db, ui.user, v.id); n++; } catch (e) { bad.push(`${cust(v.customerId)?.name}: ${e.message}`); } }
+    for (const v of vs) { try { const why = await undoNow(v.id, at.get(v.id), 'Fjernet fra fakturakøen', { guard: S.dropBlock }); // frisk synk og lås pr. linje: nettet kan forsvinde undervejs
+        if (why) { bad.push(`${cust(v.customerId)?.name}: ${why}`); continue; } S.dropTask(db, ui.user, v.id); n++; } catch (e) { bad.push(`${cust(v.customerId)?.name}: ${e.message}`); } }
     await save(); doSync(); toast(`${n} fjernet fra køen`); if (bad.length) alert(`${bad.length} blev ikke fjernet:\n\n${bad.join('\n')}`);
   }, vs.length ? 'Annuller' : 'Luk'); const ok = document.querySelector('#dlgBody button[value=ok]'); if (!ok) return; ok.textContent = `${fixed.length ? 'Fjern' : 'Slet'} ${vs.length}`; ok.className = 'bad';
 }
@@ -2845,7 +2847,7 @@ function scheduleSync() { clearTimeout(syncTimer); syncTimer = setTimeout(() => 
 async function doSync(force) {
   if (!syncer || gate || syncInfo.status === 'syncing') return;
   if (!navigator.onLine && !force) return renderNet();
-  syncInfo.status = 'syncing'; renderNet();
+  syncInfo.status = 'syncing'; syncInfo.tried = Date.now(); renderNet();
   try { stampAudit(); const r = await syncer.sync(db); syncInfo.status = 'ok'; syncInfo.at = Date.now(); syncInfo.error = null;
     // konflikter (løst automatisk) → auditloggen (synkes med op) + besked; kommer med i næste synk
     const nc = syncer.newConflicts.splice(0); if (nc.length) { toast(`${nc.length} synk-konflikt(er) løst automatisk – se Admin → Brugere og adgang`); scheduleSync(); } // allerede i auditloggen (onConflict)
@@ -2853,7 +2855,7 @@ async function doSync(force) {
     await persist(); await KV.set(syncer._key, syncer.s);
     if (r.pulled) { S.planAhead(db, D.addDays(todayIso(), 120)); softRender(); } else renderNet();
     autoEconomic(); notifyFlags(); uploadPushPlan();
-  } catch (e) { syncInfo.status = 'error'; syncInfo.error = e.message; renderNet(); if (force) toast('Synkronisering fejlede: ' + e.message);
+  } catch (e) { syncInfo.status = 'error'; syncInfo.tried = Date.now(); syncInfo.error = e.message; renderNet(); if (force) toast('Synkronisering fejlede: ' + e.message);
     // gem straks (også ved fejl): konflikter fra denne synk ligger i auditloggen i db, og kvitterede skrivninger i synktilstanden
     try { await persist(); await KV.set(syncer._key, syncer.s); } catch {}
     const nc = syncer.newConflicts.splice(0); if (nc.length) toast(`${nc.length} synk-konflikt(er) løst automatisk – se Admin → Brugere og adgang`); }

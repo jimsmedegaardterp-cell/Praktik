@@ -157,6 +157,11 @@ export function addTask(db, user, { customerId, addressId, text, price, date, du
   if (done) registerVisit(db, user, v.id, { result: 'udfoert', opId: uid('op'), at, split: [{ employeeId: employeeId || user.employeeId || user.id, pct: employeeId ? pct : 0 }] });
   return db.visits.find((x) => x.id === v.id);
 }
+/**
+ * Må en registrering fortrydes uden net og uden fakturalås? Kun når den beviseligt aldrig har forladt enheden: der er intet net nu, og der har hverken været en
+ * gennemført synk eller et synkforsøg siden (et forsøg kan være nået frem, selv om svaret gik tabt). Spørges ved trykket, ikke da dialogen blev åbnet.
+ */
+export const neverLeft = ({ at, online, syncedAt, triedAt }) => !online && !!syncedAt && Date.parse(at) > Math.max(+syncedAt, +triedAt || 0);
 /** Lønkørslerne findes kun som stempler på besøgene: fjernes et besøg, der har været med i en lønkørsel, forsvinder både historikken og modregningen. */
 export const onPayroll = (v) => !!(v?.payroll || v?.payrollHist?.length);
 /** Hvorfor besøget ikke kan fjernes fra fakturakøen (null = det kan det). Faste besøg bliver kun planlagt igen og beholder deres stempler. */
