@@ -40,7 +40,7 @@ export const visitsOf = (db, a, from, to, existing = [], min = from) => D.genera
 /** Hvor lander et besøg ud fra rytmen? days = kundens ugedage, base = datoen (uden udjævning), ok = må det ligge den dag? */
 function landing(db) {
   const closed = db.closedDays || [], days = wishOf(db), weeks = new Map(db.agreements.map((a) => [a.id, a.intervalWeeks]));
-  const of = (v) => days(v.customerId); return { days: of, next: (v) => D.plannedOn(D.addDays(v.rhythmDate, (weeks.get(v.agreementId) || 52) * 7), { days: of(v) }, closed), ok: (v, d) => !of(v) || of(v).includes(D.weekday(d)), base: (v) => D.plannedOn(v.rhythmDate, { days: of(v), weeks: weeks.get(v.agreementId) }, closed) };
+  const of = (v) => days(v.customerId); return { days: of, next: (v, min) => D.plannedOn(D.addDays(v.rhythmDate, (weeks.get(v.agreementId) || 52) * 7), { days: of(v), weeks: weeks.get(v.agreementId), min }, closed), ok: (v, d) => !of(v) || of(v).includes(D.weekday(d)), base: (v, min = '') => D.plannedOn(v.rhythmDate, { days: of(v), weeks: weeks.get(v.agreementId), min }, closed) };
 }
 /** Kommende besøg, der ligger på en ugedag, kunden ikke kan (flyttet i hånden, eller ingen anden mulighed). dates = kun de datoer. */
 export function wishBreaks(db, { from = '', dates = null, customerId = null } = {}) {
@@ -1085,7 +1085,8 @@ export function applyRouteMoves(db, user, moves, startIso, untilIso, routeAnchor
       // (hverdagsnormaliseret: en lørdagsrytme køres om mandagen – vinduet regnes fra den faktiske hverdag)
       const orig = a.optBase?.at === a.anchorDate ? a.optBase.orig : wkdayOf(a.anchorDate); a.optBase = { orig, at: anchor };
       if (r) a.routeId = r.id; a.anchorDate = anchor; a.idPrefix = `${a.id}~${anchor}`;
-      db.visits = D.dropVisits(db.visits, (v) => v.agreementId === a.id && v.status === 'planlagt' && !v.manual && v.plannedDate >= startIso, { by: user.id, at: now() });
+      // en gang fra før startdatoen, som udjævningen har skubbet hen over den, hører til den gamle plan og bliver (se carried i optimizer.js)
+      db.visits = D.dropVisits(db.visits, (v) => v.agreementId === a.id && v.status === 'planlagt' && !v.manual && v.plannedDate >= startIso && wkdayOf(v.rhythmDate || v.plannedDate) >= fromR, { by: user.id, at: now() });
       const nv = visitsOf(db, a, fromR, untilIso, db.visits.filter((v) => v.agreementId === a.id), startIso); db.visits.push(...nv); visits += nv.length;
       if (r) for (const v of db.visits) if (v.agreementId === a.id && v.manual && v.status === 'planlagt' && v.plannedDate >= startIso) v.routeId = r.id;
     }
@@ -1295,7 +1296,7 @@ export function clearCustomerData(db, user) {
   // hvem de gamle kunde-id'er var (kundenr., ellers navn): kommer der senere arbejde ind fra en enhed, der var offline, kan det genkendes
   const cleared = [...(db.imports || []).filter((b) => b.kind === 'ryddet'), { batchId: uid('ryd'), at: now(), kind: 'ryddet', done: [], old: Object.fromEntries(db.customers.map((c) => [c.id, no(c) ? [no(c)] : [null, c.name]])) }];
   for (const k of ['customers', 'addresses', 'agreements', 'routes', 'visits', 'invoiceLinks', 'smsMessages', 'imports']) db[k] = [];
-  db.imports = cleared; if (db.payRuns) db.payRuns = db.payRuns.map(D.voidPayRun); // numrene er brugt og må ikke genbruges
+  db.imports = cleared; if (db.payRuns) db.payRuns = db.payRuns.map((r) => D.voidPayRun(r)); // numrene er brugt og må ikke genbruges
   db.customerNotes = notes; db.dayPlans = {}; db.vdraft = {};
   db.settings.dblOk = (db.settings.dblOk || []).filter((k) => String(k).startsWith('s:')); db.settings.realData = true; // "Det er i orden" (kunde+opgaver) huskes
   audit(db, user.id, 'data.clearCustomers', '-', n);
@@ -1557,6 +1558,7 @@ export const payKey = (db, toIso) => JSON.stringify(payrollPending(db, toIso).ma
  */
 export async function settleShared(db, user, toIso, { seen, sync, claim }) {
   require_(user, 'economy.view'); if (!(await sync())) throw new Error('Kræver net: appen skal først tjekke, om lønnen er afregnet på en anden enhed. Intet er afregnet.');
+  const lost = D.lostPayRuns(db); if (lost.length) throw new Error(`Lønafregning nr. ${lost.map((r) => r.seq).join(', ')} mangler: en ældre version af appen har slettet den. Åbn appen på den enhed, der afregnede, så lægges den tilbage. Intet er afregnet.`);
   settleExtras(db); const lines = payrollPending(db, toIso); if (!lines.length) throw new Error('Intet at afregne'); if (payKey(db, toIso) !== seen) throw new Error('Beløbene er ændret på en anden enhed. Intet er afregnet. Se dem igen.');
   const amounts = {}; for (const id of new Set(lines.map((l) => l.visitId))) amounts[id] = visitCommission(db, db.visits.find((v) => v.id === id));
   const run = { ...D.nextPayRun(db), run: uid('pay'), at: now(), to: toIso, by: user.id, lines, amounts }; let mine;
@@ -1565,6 +1567,11 @@ export async function settleShared(db, user, toIso, { seen, sync, claim }) {
   if (!(db.payRuns ||= []).some((r) => r.id === run.id)) db.payRuns.push(run); D.stampPayRuns(db);
   audit(db, user.id, 'payroll.settle', run.run, { to: toIso, lines: lines.length, no: run.seq });
   return { id: run.run, at: run.at, to: toIso, lines, totals: payrollTotals(lines) };
+}
+/** Jim har opgivet at finde en mistet afregning. Nummeret forbliver brugt; besøg uden stempel kommer med igen og skal kontrolleres mod lønnen. */
+export function dropLostRun(db, user, id) {
+  require_(user, 'economy.view'); const r = D.lostPayRuns(db).find((x) => x.id === id); if (!r) return false;
+  db.payRuns = db.payRuns.map((x) => (x === r ? { ...r, void: true } : x)); audit(db, user.id, 'payroll.lost', id, { no: r.seq }); return true;
 }
 /** Tidligere afregninger (nyeste først): kørslernes egne linjer, og for afregninger uden post genskabt fra stemplerne på besøgene. */
 export function payrollRuns(db) {
@@ -1636,7 +1643,7 @@ export function replanHolidays(db, todayIso, level = null) {
     const b = L.base(v);
     if (!level && v.lvl && v.plannedDate >= from) delete v.lvl; // udjævning slået fra
     if (level?.fromIso && v.lvl && b < level.fromIso && b >= from) delete v.lvl; // skulle have været kørt før startdatoen: som planlagt
-    let p = addOpen(b, v.lvl || 0, closed); if (days && p < from) p = D.nearestDay(b, days, closed, from);
+    let p = addOpen(b, v.lvl || 0, closed); if (days && p < from) p = L.base(v, from);
     if (p !== v.plannedDate) { v.plannedDate = p; n++; }
   }
   if (level) n += levelDays(db, todayIso, level);
@@ -1660,17 +1667,21 @@ export function levelDays(db, todayIso, { capMin = 540, start = null, isOther = 
   if (levelSig.get(db) === sigOf()) return 0;
   const addr = new Map(db.addresses.map((a) => [a.id, a])); const A = (v) => addr.get(v.addressId) || {};
   const leg = (a, b) => { const k = km(a, b); return k == null ? 0 : (k * 1.3) / 50 * 60 * factor; };
-  const base = (v) => { const b = L.base(v); return b >= from ? b : L.days(v) ? D.nearestDay(b, L.days(v), closed, from) : from; };
+  const base = (v) => { const b = L.base(v); return b >= from ? b : L.days(v) ? L.base(v, from) : from; };
   // kan kunden køres på en senere dag inden for maxSlide? Ellers skal besøget med i dag og går forud for dem, der kan vente
-  const canWait = (v, d) => { if (!L.days(v)) return true; for (let x = nextOpen(d, closed), n = openBetween(base(v), x, closed); n <= maxSlide; x = nextOpen(x, closed), n++) if (L.ok(v, x)) return x < L.next(v); return false; }; // aldrig oven i kundens næste gang
+  const canWait = (v, d) => { if (!L.days(v)) return true; for (let x = nextOpen(d, closed), n = openBetween(base(v), x, closed); n <= maxSlide; x = nextOpen(x, closed), n++) if (L.ok(v, x)) return x < L.next(v, from) && !(nextOf.get(v) <= x); return false; }; // aldrig oven i kundens næste gang
   const byBase = new Map(); for (const v of mov) { const b = base(v); if (!byBase.has(b)) byBase.set(b, []); byBase.get(b).push(v); }
+  // en gang skubbes aldrig ind på samme aftales næste gang (en ugekunde kunne ellers få to besøg samme dag)
+  const nextOf = new Map(), prevOf = new Map(); for (const d of [...byBase.keys()].sort().reverse()) for (const v of byBase.get(d)) { if (!v.agreementId) continue; const x = prevOf.get(v.agreementId); if (x && x > d) nextOf.set(v, x); prevOf.set(v.agreementId, d); }
   const fixedBy = new Map(); for (const v of fixed) { if (!fixedBy.has(v.plannedDate)) fixedBy.set(v.plannedDate, []); fixedBy.get(v.plannedDate).push(v); }
   const last = [...byBase.keys()].sort().pop(); const out = new Map(); let backlog = [];
   for (let d = from, g = 0; last && (d <= last || backlog.length) && g < 800; d = nextOpen(d, closed), g++) {
     const own = byBase.get(d) || []; const byId = new Map(own.map((v) => [v.id, v]));
     const hold = backlog.filter((v) => !L.ok(v, d)); // venter på en af kundens dage
-    const all = [...backlog.filter((v) => L.ok(v, d)), ...routeOrderBest(own, db.routes, A, start).map((id) => byId.get(id))]; const must = all.filter((v) => !canWait(v, d)); const queue = must.length ? [...must, ...all.filter((v) => !must.includes(v))] : all;
+    const ready = backlog.filter((v) => L.ok(v, d)); const queue = [...ready, ...routeOrderBest(own, db.routes, A, start).map((id) => byId.get(id))];
     const groups = []; for (const v of queue) { const gl = groups[groups.length - 1]; if (gl && gl[0].addressId === v.addressId) gl.push(v); else groups.push([v]); }
+    const must = (gs) => gs.some((v) => openBetween(base(v), d, closed) >= maxSlide || nextOf.get(v) <= nextOpen(d, closed) || !canWait(v, d)); // ingen kunde skubbes mere end maxSlide dage eller ind på sin egen næste gang
+    if (groups.some(must)) groups.sort((a, b) => must(b) - must(a)); // de skal med i dag – også når dagen bliver fuld før deres plads i køen
     // dagens tur bygges op ved billigste indsættelse (som kalenderens skøn: bedste rækkefølge, ikke nødvendigvis rutens)
     let work = 0, drive = 0; const tour = []; const seen = new Set();
     const ins = (a) => { if (a.lat == null) return { c: 0, at: tour.length }; let best = Infinity, at = 0; for (let k = 0; k <= tour.length; k++) { const p = k ? tour[k - 1] : start, q = k < tour.length ? tour[k] : start; const c = leg(p, a) + leg(a, q) - leg(p, q); if (c < best) { best = c; at = k; } } return { c: best, at }; };
@@ -1678,13 +1689,16 @@ export function levelDays(db, todayIso, { capMin = 540, start = null, isOther = 
     const put = (vs, x) => { work += x.w; drive += x.c; if (x.a.lat != null) tour.splice(x.at, 0, x.a); seen.add(vs[0].addressId); };
     const fx = fixedBy.get(d) || [];
     for (const v of fx) put([v], stop([v]));
-    // dagens egen plan må være et kvarter over (ellers skubbes en hel uge for småting), men en dag, der får besøg skubbet over på sig, må aldrig komme over grænsen
-    const limit = capMin + (queue.length > own.length ? 0 : tol);
-    let i = 0;
+    // dagens egen plan må være et kvarter over (ellers skubbes en hel uge for småting), men en dag, der får besøg skubbet over på sig, må ikke komme over grænsen
+    const limit = ready.length ? capMin : capMin + tol;
+    // den billigste indsættelse undervejs kan give en længere tur end dagens bedste rækkefølge: kan hele dagen nås i den (samme mål som dayTotals), skubbes intet
+    const real = () => { const vs = [...fx, ...queue], ids = [...new Set(vs.map((v) => v.addressId))]; const pts = localOptimal(ids.map((id) => ({ id, a: addr.get(id) || {} })), (x) => x.a, start).map((id) => addr.get(id) || {}).filter((a) => a.lat != null);
+      let t = vs.reduce((n, v) => n + D.visitMin(v), 0) + ids.length * stopMin, p = start; for (const a of pts) { if (p?.lat != null) t += leg(p, a); p = a; } return p?.lat != null && start?.lat != null && pts.length ? t + leg(p, start) : t; };
+    let i = 0, whole = null;
     for (; i < groups.length; i++) {
       const gs = groups[i]; const x = stop(gs); const tot = work + x.w + drive + x.c;
-      const forced = gs.some((v) => openBetween(base(v), d, closed) >= maxSlide || !canWait(v, d)); // ingen kunde skubbes mere end maxSlide dage
-      if (tot > limit && !forced && (i > 0 || fx.length)) break; // en tom dag tager altid mindst ét stop
+      const forced = must(gs);
+      if (tot > limit && !forced && (i > 0 || fx.length) && !(whole ??= real() <= limit)) break; // en tom dag tager altid mindst ét stop
       for (const v of gs) out.set(v, d); put(gs, x);
     }
     backlog = [...hold, ...groups.slice(i).flat()];

@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-02 #174';
+export const VERSION = '2027-01-02 #180';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -1908,6 +1908,7 @@ function payCard() {
   const hrs = (eId) => mins(db.visits.filter((v) => lines.some((l) => l.e === eId && l.kind === 'ny' && l.visitId === v.id)));
   const empRows = (T, L) => Object.entries(T).map(([e, x]) => `<tr><td>${esc(emp(e)?.name || e)}</td><td style="text-align:right">${x.n}</td><td style="text-align:right">${L ? D.hm(L(e)) : ''}</td><td style="text-align:right">${kr(Math.round(x.base))}</td><td style="text-align:right">${x.fix ? kr(x.fix) : '–'}</td><td style="text-align:right"><b>${kr(x.com)}</b></td></tr>`).join('');
   return `<div class="card"><h2>💵 Løn – provision siden sidste afregning</h2>
+    ${D.lostPayRuns(db).map((r) => `<div class="warnbox">⚠️ Lønafregning nr. ${r.seq} mangler. En ældre version af appen har slettet den. Åbn appen på den enhed, der afregnede, og synkronisér, så kommer den tilbage. Der kan ikke afregnes imens. <button class="small" data-act="payLost" data-id="${r.id}">Den kan ikke findes …</button></div>`).join('')}
     ${first ? `<p>Vælg hvilke besøg den første afregning skal tage med (udført fra og med):</p><div class="row"><input type="date" id="payFrom" value="${t.slice(0, 8)}01"><button class="pri" data-act="payFromSet">Gem startdato</button></div><p class="small mute">Besøg udført før datoen regnes som allerede afregnet (fx i SkvizBiz).</p>`
     : `<div class="row"><label>Til og med <input type="date" id="payTo" value="${ui.payTo}"></label><span class="sp small mute">${runs.length ? `Sidst afregnet ${fmtTs(runs[0].at)} (til og med ${fmt(runs[0].to)})` : `Første afregning – besøg fra ${fmt(db.settings.payrollFrom)}`}</span></div>
     <table class="stack"><tr><th>Medarbejder</th><th style="text-align:right">Nye besøg</th><th style="text-align:right">Timer</th><th style="text-align:right">Grundlag</th><th style="text-align:right">Rettelser</th><th style="text-align:right">Provision</th></tr>${empRows(tot, hrs) || '<tr><td colspan="6" class="mute">Intet at afregne 👍</td></tr>'}</table>
@@ -2479,6 +2480,7 @@ document.addEventListener('click', async (e) => {
         try { r = syncer ? await S.settleShared(db, ui.user, to, { seen, sync: freshSync, claim: (run) => syncer.claim('payrun', run, (x) => x?.run === run.run) }) : S.settlePayroll(db, ui.user, to); await save(); }
         catch (er) { alert(er.message); return render(); } finally { ui._paying = false; }
         doSync(); runCsv(r); toast('Afregnet – løngrundlag hentet'); render(); return danlonDialog(r); }
+      case 'payLost': if (!confirm('Opgiv at finde afregningen?\n\nBesøg fra den kan komme med i næste afregning igen. Sammenlign derfor næste løngrundlag med det, der allerede er udbetalt, før du bruger det.')) return; S.dropLostRun(db, ui.user, id); break;
       case 'payCsv': { const r = S.payrollRuns(db).find((x) => x.id === id); if (r) runCsv(r); return; }
       case 'odAll': ui.odSel = new Set(overdueLinks().map((l) => l.id)); break;
       case 'remindSel': return remindDialog();
@@ -2497,7 +2499,7 @@ document.addEventListener('click', async (e) => {
         const staleMsg = 'Kalenderen eller indstillingerne er ændret, siden forslaget blev beregnet (fx synk fra en anden enhed, et udført besøg, en ny fridag eller en anden maks.-dag).\n\nBeregn forslaget igen, før det gennemføres.';
         if (stale()) return alert(staleMsg);
         const fm = O.finalMoves(o.P, sel); const nR = o.routeMoves.filter((m) => !o.routeOff.has(m.key)).length;
-        if (!confirm(`${o.free ? `Flyt ${fm.moves.length} kunder til nye dage permanent fra ${fmt(o.start)}? Bagefter bygges nye ruter ud fra kalenderen.` : `Flyt ${nR} hele ruter og ${sel.length} enkeltkunder permanent (${fm.moves.length} kunder i alt) fra ${fmt(o.start)}?`}${o.gr && (o.gr.over || (o.gInfo && o.gr.missing)) ? `\n\n⚠️ ${[o.gr.over ? `${o.gr.over} ${o.gr.over === 1 ? 'dag' : 'dage'} over ${o.maxH} t med Googles køretider` : '', o.gr.missing ? `${o.gr.missing} ${o.gr.missing === 1 ? 'dag' : 'dage'} er ikke kontrolleret med Google` : ''].filter(Boolean).join(', og ')}.` : ''}\n\nDet kan fortrydes bagefter med "Fortryd optimering", og backup-filen kan altid gendannes.`)) return;
+        const nFix = fm.moves.filter((m) => m.realign && !m.shift).length; if (!confirm(`${o.free ? `Flyt ${fm.moves.length - nFix} kunder til nye dage permanent fra ${fmt(o.start)}?${nFix ? ` ${nFix} kunder bliver på deres næste dag, og deres senere besøg følger rytmen derfra.` : ''} Bagefter bygges nye ruter ud fra kalenderen.` : `Flyt ${nR} hele ruter og ${sel.length} enkeltkunder permanent (${fm.moves.length} kunder i alt) fra ${fmt(o.start)}?`}${o.gr && (o.gr.over || (o.gInfo && o.gr.missing)) ? `\n\n⚠️ ${[o.gr.over ? `${o.gr.over} ${o.gr.over === 1 ? 'dag' : 'dage'} over ${o.maxH} t med Googles køretider` : '', o.gr.missing ? `${o.gr.missing} ${o.gr.missing === 1 ? 'dag' : 'dage'} er ikke kontrolleret med Google` : ''].filter(Boolean).join(', og ')}.` : ''}\n\nDet kan fortrydes bagefter med "Fortryd optimering", og backup-filen kan altid gendannes.`)) return;
         // beskeden skal nå at blive vist, før kontrollen optager siden. Imens er Gennemfør låst, og det, der blev bekræftet, skal stadig være det valgte
         const resNow = o.res; const chosen = () => JSON.stringify([[...(o.off || [])].sort(), [...o.routeOff].sort()]); const chosenNow = chosen();
         toast('Kontrollerer hele kalenderen – det kan tage lidt tid …'); o.applying = true; try { await new Promise((r) => setTimeout(r, 60)); } finally { o.applying = false; }
@@ -2523,7 +2525,7 @@ document.addEventListener('click', async (e) => {
         const delta = S.planDelta(before, db); // synkront lige efter ændringen – før enhver await (synk kan ikke nå at blande sig)
         o.res = null; o.backupOk = false; await optSaveOp('optimering', delta); // nulstilles før ventetiden, så et tryk mere ikke gør noget
         ui._google = {}; KV.set('vindue-gcache', {}).catch(() => {});
-        toast(`${r.moved} kunder flyttet (${r.visits} besøg planlagt)`); render();
+        toast(`${r.moved} kunder lagt på plads (${r.visits} besøg planlagt)`); render();
         // kunderne har stadig deres gamle rutenavn på de nye dage → byg ruter, så hver dag bliver én rute
         return rebuildDialog(true); }
       case 'optUndo': case 'optOrig': { const all = (await KV.get('vindue-optops')) || []; const ops = act === 'optUndo' ? all.slice(-1) : all; if (!ops.length) return toast('Intet at fortryde');
