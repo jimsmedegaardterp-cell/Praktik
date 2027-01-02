@@ -4,7 +4,7 @@
 //  - kunder/adresser/aftaler/ruter, som de hører til, hvis backuppen ikke har dem
 //  - GDPR-sletninger (persondata må ikke komme tilbage), log, noter og SMS samt opsætningen af e-conomic
 import { resolveConflict, dropReplacedOccurrence } from './sync.js';
-import { linkHoldsVisits, undoes } from './domain.js';
+import { linkHoldsVisits, undoes, payStamps, voidPayRun, stampPayRuns } from './domain.js';
 import { eraseCustomer, eraseDeleted, identityOf, reviveLoose } from './erase.js';
 
 const registered = (v) => !!v && v.status !== 'planlagt';
@@ -14,7 +14,10 @@ const byId = (xs) => new Map((xs || []).map((x) => [x.id, x]));
 /** → { db, kept: { visits, invoices, deleted, removedVisits } }. `cur` og `backup` ændres ikke. Er de nuværende data testdata, gendannes backuppen, som den er. */
 export function restoreBackup(cur, backup) {
   const db = structuredClone(backup); const kept = { visits: 0, invoices: 0, deleted: 0 };
-  if (!cur?.settings?.realData) return { db, kept };
+  // lønkørsler tages aldrig om igen: de nuværende gælder. Er de nuværende data testdata, er kun numrene brugt
+  const real = !!cur?.settings?.realData; const runs = new Map((db.payRuns || []).map((r) => [r.id, r])); for (const r of cur?.payRuns || []) if ((real && !(r.lost && runs.has(r.id))) || !runs.has(r.id)) runs.set(r.id, real ? r : voidPayRun(r));
+  if (runs.size) db.payRuns = structuredClone([...runs.values()]);
+  if (!real) return { db, kept };
   cur = structuredClone(cur);
   for (const k of ['customers', 'addresses', 'agreements', 'routes', 'employees', 'visits', 'invoiceLinks', 'customerNotes', 'smsMessages', 'audit']) db[k] ||= [];
   const add = (col, x) => { if (x && !db[col].some((y) => y.id === x.id)) db[col].push(x); };
@@ -29,8 +32,9 @@ export function restoreBackup(cur, backup) {
   const bv = byId(db.visits); const cv = byId(cur.visits); const billed = new Set(db.invoiceLinks.flatMap((l) => l.visitIds || [])); const late = [];
   for (const v of cur.visits || []) { const b = bv.get(v.id);
     if (undoes(v, b)) { bv.set(v.id, v); if (cur.vdraft?.[v.id]) (db.vdraft ||= {})[v.id] = cur.vdraft[v.id]; continue; } // fortrudt siden backuppen
-    if (registered(v) ? !registered(b) || lastAt(v) >= lastAt(b) : !b && billed.has(v.id)) { if (!registered(b)) { kept.visits++; late.push(v); } bv.set(v.id, v); } }
-  db.visits = [...bv.values()];
+    if (registered(v) ? !registered(b) || lastAt(v) >= lastAt(b) : !b && (billed.has(v.id) || payStamps(v).length)) { if (!registered(b)) { kept.visits++; late.push(v); } bv.set(v.id, v); } }
+  for (const [id, b] of bv) { const v = cv.get(id); if (v && v !== b && payStamps(v).length > payStamps(b).length) bv.set(id, { ...b, payroll: v.payroll, ...(v.payrollHist ? { payrollHist: v.payrollHist } : {}) }); }
+  db.visits = [...bv.values()]; stampPayRuns(db);
 
   // det, de beholdte poster hører til
   const cc = byId(cur.customers), ca = byId(cur.addresses), cg = byId(cur.agreements), cr = byId(cur.routes);

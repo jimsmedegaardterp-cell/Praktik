@@ -152,7 +152,7 @@ export function applyImportPlan(db, plan, { batchId, uid, includeDuplicates = fa
 
 /** Fortryd import: kun muligt hvis ingen besøg fra batchen er registreret/faktureret. */
 export function rollbackImport(db, batchId) {
-  const touched = db.visits.filter((v) => v.importBatch === batchId && v.status !== 'planlagt');
+  const touched = db.visits.filter((v) => v.importBatch === batchId && (v.status !== 'planlagt' || D.payTrace(v)));
   if (touched.length) throw new Error(`${touched.length} besøg fra importen er allerede registreret – kan ikke fortrydes automatisk`);
   const cids = new Set(db.customers.filter((c) => c.importBatch === batchId).map((c) => c.id));
   if (db.smsMessages.some((m) => cids.has(m.customerId)) || db.invoiceLinks.some((l) => cids.has(l.customerId)))
