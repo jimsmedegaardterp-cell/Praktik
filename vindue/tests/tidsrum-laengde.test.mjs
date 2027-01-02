@@ -70,3 +70,8 @@ test('Gennemfør: en opgave, der alene er for lang, meldes særskilt med kunde o
   const far = at(530, '', 10).solo.find((x) => x.d === DAY); assert.ok(far.work === 530 && far.total > 540, 'kørslen kan være det, der gør den for lang');
   const stay = mk([[600]]), s = chk(stay, []); assert.deepEqual(s.solo, [], 'den lå der i forvejen: kun diagnose'); assert.ok(s.diag.some((x) => x.d === DAY));
 });
+test('Gennemfør: en for lang opgave meldes, når den er ny på dagen, uanset hvor mange minutter der lå der før', () => {
+  const swap = mk([[600], [600, '', '', W]]), c = chk(swap, [move(swap, 0, W), move(swap, 1, DAY)]); assert.deepEqual([c.violations, c.diag], [[], []]); assert.deepEqual([DAY, W].map((d) => c.solo.find((x) => x.d === d)?.customerId), ['c1', 'c0'], 'to opgaver bytter dag');
+  const multi = mk([[400], [300], [600, '', '', W]]), r = chk(multi, [move(multi, 0, '2027-03-11'), move(multi, 1, '2027-03-12'), move(multi, 2, DAY)]); assert.equal(r.solo.find((x) => x.d === DAY)?.customerId, 'c2', 'dagen gik fra 700 til 600 min, men opgaven er ny');
+  const left = mk([[600], [60]]), l = chk(left, [move(left, 1, W)]); assert.deepEqual(l.solo, [], 'opgaven blev, og det andet arbejde flyttede væk'); assert.ok(l.diag.some((x) => x.d === DAY && x.total === 600));
+});
