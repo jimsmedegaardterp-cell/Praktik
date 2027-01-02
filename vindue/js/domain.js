@@ -398,6 +398,16 @@ export function renderTemplate(tpl, vars) {
 /** Varsel-skabelonen siger "i morgen". Er besøget ikke i morgen (fx fredag → mandag), står der kun datoen. */
 export const warnTemplate = (tpl, dateIso, todayIso) => (dateIso === addDays(todayIso, 1) ? tpl : tpl.replace(/i morgen[\s,–-]*(\(\{dato\}\)|\{dato\})/gi, '{dato}').replace(/i morgen/gi, '{dato}'));
 
+/** → (besøg) => har kunden fået varsel om den dato, besøget ligger på nu? Varsler fra før #207 har ingen dato og gælder besøget, uanset hvor det ligger. */
+export function warnedFor(messages) {
+  const m = new Map();
+  for (const x of messages) if (x.clientRef?.startsWith('varsel:')) { const id = x.clientRef.slice(7); if (!m.has(id)) m.set(id, new Set()); m.get(id).add(x.forDate || '*'); }
+  return (v) => { const s = m.get(v.id); return !!s && (s.has('*') || s.has(v.plannedDate)); };
+}
+/** Beskeder fra den tidligere testknap blev aldrig sendt, selv om status er "afsendt"/"leveret". */
+export const isMockSms = (m) => m.dir === 'ud' && String(m.providerId || '').startsWith('mock-');
+export const smsStatus = (m) => (isMockSms(m) ? 'test, ikke sendt' : m.status);
+
 /** Indgående SMS → kunde via normaliseret nummer. Flere kunder med samme nummer → manuel. */
 export function matchInbound(phone, customers) {
   const p = normalizePhone(phone);
