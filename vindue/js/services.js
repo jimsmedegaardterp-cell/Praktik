@@ -1626,12 +1626,16 @@ export function levelDays(db, todayIso, { capMin = 540, start = null, isOther = 
   const leg = (a, b) => { const k = km(a, b); return k == null ? 0 : (k * 1.3) / 50 * 60 * factor; };
   const base = (v) => { const b = D.plannedFor(v.rhythmDate, closed); return b < from ? from : b; };
   const byBase = new Map(); for (const v of mov) { const b = base(v); if (!byBase.has(b)) byBase.set(b, []); byBase.get(b).push(v); }
+  // en gang skubbes aldrig ind på samme aftales næste gang (en ugekunde kunne ellers få to besøg samme dag)
+  const nextOf = new Map(), prevOf = new Map(); for (const d of [...byBase.keys()].sort().reverse()) for (const v of byBase.get(d)) { if (!v.agreementId) continue; const x = prevOf.get(v.agreementId); if (x && x > d) nextOf.set(v, x); prevOf.set(v.agreementId, d); }
   const fixedBy = new Map(); for (const v of fixed) { if (!fixedBy.has(v.plannedDate)) fixedBy.set(v.plannedDate, []); fixedBy.get(v.plannedDate).push(v); }
   const last = [...byBase.keys()].sort().pop(); const out = new Map(); let backlog = [];
   for (let d = from, g = 0; last && (d <= last || backlog.length) && g < 800; d = nextOpen(d, closed), g++) {
     const own = byBase.get(d) || []; const byId = new Map(own.map((v) => [v.id, v]));
     const queue = [...backlog, ...routeOrderBest(own, db.routes, A, start).map((id) => byId.get(id))];
     const groups = []; for (const v of queue) { const gl = groups[groups.length - 1]; if (gl && gl[0].addressId === v.addressId) gl.push(v); else groups.push([v]); }
+    const must = (gs) => gs.some((v) => openBetween(base(v), d, closed) >= maxSlide || nextOf.get(v) <= nextOpen(d, closed)); // ingen kunde skubbes mere end maxSlide dage eller ind på sin egen næste gang
+    if (groups.some(must)) groups.sort((a, b) => must(b) - must(a)); // de skal med i dag – også når dagen bliver fuld før deres plads i køen
     // dagens tur bygges op ved billigste indsættelse (som kalenderens skøn: bedste rækkefølge, ikke nødvendigvis rutens)
     let work = 0, drive = 0; const tour = []; const seen = new Set();
     const ins = (a) => { if (a.lat == null) return { c: 0, at: tour.length }; let best = Infinity, at = 0; for (let k = 0; k <= tour.length; k++) { const p = k ? tour[k - 1] : start, q = k < tour.length ? tour[k] : start; const c = leg(p, a) + leg(a, q) - leg(p, q); if (c < best) { best = c; at = k; } } return { c: best, at }; };
@@ -1647,7 +1651,7 @@ export function levelDays(db, todayIso, { capMin = 540, start = null, isOther = 
     let i = 0, whole = null;
     for (; i < groups.length; i++) {
       const gs = groups[i]; const x = stop(gs); const tot = work + x.w + drive + x.c;
-      const forced = gs.some((v) => openBetween(base(v), d, closed) >= maxSlide); // ingen kunde skubbes mere end maxSlide dage
+      const forced = must(gs);
       if (tot > limit && !forced && (i > 0 || fx.length) && !(whole ??= real() <= limit)) break; // en tom dag tager altid mindst ét stop
       for (const v of gs) out.set(v, d); put(gs, x);
     }

@@ -46,3 +46,27 @@ for (const n of [1, 2, 4]) test(`start på den dag, et besøg er skubbet til (${
 test('besøg skubbet hen over en lukket startuge: samme antal gange før og efter', () => {
   const db = mk(3, 200); db.closedDays = ['2027-02-08', '2027-02-09']; S.replanHolidays(db, T, LV); const start = '2027-02-10'; const first = (d) => d.visits.filter((v) => v.status === 'planlagt' && v.plannedDate >= start && v.plannedDate < '2027-03-01').length; const n = first(db); assert.equal(n, 3); const P = prob(db, start), fm = O.finalMoves(P, []); S.applyRouteMoves(db, admin, fm.moves, start, END, fm.routeAnchors); S.replanHolidays(db, T, LV); assert.equal(first(db), n);
 });
+/* fund fra ChatGPT på #157 (8307924921): den fastlåste gang og kundens næste gang må ikke lande samme dag */
+/** Én kunde hver w. uge fra mandag 8/2; faste opgaver på 9 t fylder dagene, så gangen 8/2 skubbes `days` arbejdsdage. */
+function pushed(w, days, closed = []) {
+  D.setHolidayShift(T); const db = S.emptyDb(); db.closedDays = closed; db.customers.push({ id: 'c0' }); db.addresses.push({ id: 'a0', customerId: 'c0', ...PT });
+  db.agreements.push({ id: 'g0', customerId: 'c0', addressId: 'a0', routeId: null, service: 'V', price: 1, intervalWeeks: w, durationMin: 60, anchorDate: B, seasonMonths: [], active: true }); S.planAhead(db, END, B);
+  let d = D.plannedFor(B, closed); for (let i = 0; i < days; i++) { db.visits.push({ id: 'fixed' + i, manual: true, plannedDate: d, rhythmDate: d, addressId: 'a0', status: 'planlagt', durationMin: 540 }); d = D.nextWorkday(D.addDays(d, 1), closed); }
+  S.replanHolidays(db, T, LV); const v = db.visits.find((x) => x.agreementId === 'g0' && x.rhythmDate === B); assert.equal(v.plannedDate, d, 'forudsætning: skubbet'); return { db, v, start: d };
+}
+const move = (it, c) => ({ key: it.key, agreementIds: it.agreementIds, addressId: it.addressId, customerId: it.customerId, toRoute: null, shift: c.shift, anchors: Object.fromEntries(c.anchors) });
+for (const w of [1, 2, 4, 8]) for (const closed of [[], ['2027-02-10', '2027-02-11', '2027-02-17']]) test(`skubbet gang og næste gang aldrig samme dag: hver ${w}. uge${closed.length ? ', med lukkedage' : ''}`, () => {
+  for (const days of [1, 2, 3, 4]) { const { db, v, start } = pushed(w, days, closed); const P = prob(db, start), it = P.items[0]; assert.ok(it.cands.length); const r0 = D.rhythmFor(start, closed), natural = D.diffDays(r0, it.d0.get('g0'));
+    for (const c of [null, ...it.cands]) { const x = structuredClone(db); if (c) assert.ok(D.diffDays(r0, c.anchors.get('g0')) >= Math.min(w * 3.5, natural), `for tæt på: ${c.anchors.get('g0')}`);
+      const fm = O.finalMoves(P, c ? [move(it, c)] : []); const occ = (c ? c.occ : it.cur).map((y) => D.plannedFor(y.date, closed)).sort(); S.applyRouteMoves(x, admin, fm.moves, start, END, fm.routeAnchors);
+      for (const after of [false, true]) { if (after) S.replanHolidays(x, T, LV); const mine = dates(x).filter((y) => y >= start); assert.equal(new Set(mine).size, mine.length, mine.slice(0, 4).join()); assert.ok(x.visits.some((y) => y.id === v.id && y.status === 'planlagt')); if (!after) assert.deepEqual(mine.filter((y) => y < '2027-07-01'), [start, ...occ].filter((y) => y < '2027-07-01'), 'præcis den faste gang + motorens'); } } }
+});
+test('udjævning: en ugekunde skubbes ikke ind på sin egen næste gang', () => {
+  const { db } = pushed(1, 4); for (const d of ['2027-02-12']) db.visits.push({ id: 'f' + d, manual: true, plannedDate: d, rhythmDate: d, addressId: 'a0', status: 'planlagt', durationMin: 540 });
+  S.replanHolidays(db, T, LV); const x = dates(db); assert.deepEqual(x.slice(0, 2), ['2027-02-12', '2027-02-15']); assert.equal(new Set(x).size, x.length);
+});
+test('udjævning: også når ugekunden står bag andre i køen, kommer den med før sin egen næste gang', () => {
+  const { db } = pushed(1, 4); db.customers.push({ id: 'c1' }); db.addresses.push({ id: 'a1', customerId: 'c1', lat: PT.lat + 0.01, lng: PT.lng });
+  const a = { id: 'e1', customerId: 'c1', addressId: 'a1', routeId: null, service: 'V', price: 1, intervalWeeks: 8, durationMin: 500, anchorDate: B, seasonMonths: [], active: true }; db.agreements.push(a); db.visits.push(...D.generateVisits(a, B, '2027-02-20', [], [])); // e1 står før g0 i dagens rækkefølge
+  db.visits.push({ id: 'f12', manual: true, plannedDate: '2027-02-12', rhythmDate: '2027-02-12', addressId: 'a0', status: 'planlagt', durationMin: 540 }); S.replanHolidays(db, T, LV); const x = dates(db); assert.equal(x[0], '2027-02-12'); assert.equal(new Set(x).size, x.length);
+});
