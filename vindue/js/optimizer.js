@@ -52,9 +52,9 @@ function nextRhythm(a, fromIso) { const step = a.intervalWeeks * 7; const k = Ma
 /** Strukturen beregnes på normale uger: kun weekend er lukket (helligdage/ferie flyttes som altid, når besøgene dannes). */
 const wkday = (d) => { const w = D.weekday(d); return w === 5 ? D.addDays(d, 2) : w === 6 ? D.addDays(d, 1) : d; };
 const isOff = (d) => D.weekday(d) >= 5;
-function occN(a, anchor, n, end, slack, wrap = (p) => p) {
+function occN(a, anchor, n, end, slack, wrap = (p) => p, land = (x, r) => wkday(r)) {
   const out = []; const step = a.intervalWeeks * 7; const lim = D.addDays(end, slack);
-  for (let r = anchor, g = 0; out.length < n && g < 400; r = D.addDays(r, step), g++) { if (!D.inSeason(a, r)) continue; const p = wkday(r); if (p > lim) return null; out.push(wrap(p)); }
+  for (let r = anchor, g = 0; out.length < n && g < 400; r = D.addDays(r, step), g++) { if (!D.inSeason(a, r)) continue; const p = land(a, r); if (p > lim) return null; out.push(wrap(p)); }
   return out.length === n ? out : null;
 }
 /** Motordage, der i kalenderen er en fredag. Kun til den første lukkedag rykker ugedagene (transportbåndet): derefter er det andre kunder, der rammer fredag. */
@@ -80,6 +80,9 @@ export function buildProblem(db, opts = {}) {
   // ring: efter slutningen → starten (H er hele uger, så ugedagen bevares). Fri tilstand: lineær (som den rigtige kalender) – besøg efter
   // slutningen lander på "hale-dage", der kun tæller kørsel/overtid; ellers ville ringen fylde de første dage med besøg, der i virkeligheden kommer efter perioden.
   const wrap = free && o.linear !== false ? (p) => p : (p) => { while (p > end) p = D.addDays(p, -H); return p; };
+  // kunder med bestemte ugedage: gangen ligger på den motordag, der svarer til den dato, kalenderen giver den (D.plannedOn)
+  const wish = new Map(); for (const c of db.customers || []) { const d = D.wishDays(c); if (d) wish.set(c.id, d); }
+  const land = (a, r) => { const days = wish.get(a.customerId); return days ? wkday(inv(D.plannedOn(r, { days, weeks: a.intervalWeeks, min: o.start }, closed))) : wkday(r); }; const weeksOf = new Map(db.agreements.map((a) => [a.id, a.intervalWeeks]));
   const ign = new Set(o.ignoreRouteIds || []); const excl = new Set([...(o.excludeRouteIds || []), ...ign]);
   const addrById = new Map(db.addresses.map((a) => [a.id, a]));
   const pts = [o.startPoint?.lat != null ? o.startPoint : null]; const ptIdx = new Map();
@@ -113,7 +116,8 @@ export function buildProblem(db, opts = {}) {
   const movable = new Set([...groups.values()].flat().map((a) => a.id));
   const live = (v) => (v.status === 'planlagt' || v.status === 'udsat') && !offDay(v) && rd(v) >= start && rd(v) <= end;
   const isMovableVisit = (v) => movable.has(v.agreementId) && !locked(v) && v.status === 'planlagt';
-  const fixed = db.visits.filter((v) => live(v) && !isMovableVisit(v) && !ign.has(v.routeId)).map((v) => ({ date: rd(v), pt: ptOf(v.addressId), min: (v.durationMin ?? 15) + (o.stopMin || 0), visitId: v.id }));
+  const on = (v) => (!locked(v) && wish.has(v.customerId) ? land({ customerId: v.customerId, intervalWeeks: weeksOf.get(v.agreementId) }, v.rhythmDate || v.plannedDate) : rd(v)); // dagen, besøget faktisk ligger på
+  const fixed = db.visits.filter((v) => live(v) && !isMovableVisit(v) && !ign.has(v.routeId)).map((v) => ({ date: on(v), pt: ptOf(v.addressId), min: (v.durationMin ?? 15) + (o.stopMin || 0), visitId: v.id }));
   const items = [];
   for (const [key, ags] of groups) {
     const pt = ptOf(ags[0].addressId); const from = routeById.get(ags[0].routeId); const addressId = ags[0].addressId;
@@ -126,8 +130,8 @@ export function buildProblem(db, opts = {}) {
     // nuværende besøg (flyttes ruten i fase 1, følger kunden med)
     // antal besøg i perioden (normale uger, i sæson) – samme antal for alle muligheder
     const nOf = new Map(ags.map((a) => { let n = 0; for (let r = d0.get(a.id); r <= end; r = D.addDays(r, a.intervalWeeks * 7)) if (D.inSeason(a, r)) n++; return [a.id, n]; }));
-    const occFor = (a, anchor, slack = o.windowFwd) => occN(a, anchor, nOf.get(a.id), end, slack, wrap);
-    const cur = merge(ags.flatMap((a) => (occFor(a, D.addDays(d0.get(a.id), sh)) || occN(a, D.addDays(d0.get(a.id), sh), nOf.get(a.id), end, 400, wrap) || []).map((d) => mk(d, a))));
+    const occFor = (a, anchor, slack = o.windowFwd) => occN(a, anchor, nOf.get(a.id), end, slack, wrap, land); const can = (anchors) => ags.every((a) => !wish.has(a.customerId) || land(a, anchors.get(a.id)) === anchors.get(a.id)); // kun til kundens egne dage
+    const cur = merge(ags.flatMap((a) => (occFor(a, D.addDays(d0.get(a.id), sh)) || occN(a, D.addDays(d0.get(a.id), sh), nOf.get(a.id), end, 400, wrap, land) || []).map((d) => mk(d, a))));
     const cands = []; const why = [];
     if (pt < 0) { items.push({ key, agreementIds: ags.map((a) => a.id), addressId, customerId: ags[0].customerId, routeId: ags[0].routeId, rcls, pt, ref, d0, nOf, curShift: sh, cur, cands, why, whyAll: 'adressen mangler koordinater (Admin → Manglende koordinater)' }); continue; }
     if (o.mode === 'free') { // fri: enhver hverdag i vinduet – ruterne er ligegyldige (nye ruter bygges bagefter ud fra kalenderen)
@@ -136,7 +140,7 @@ export function buildProblem(db, opts = {}) {
       const lo = -o.windowBack - Math.min(...ags.map(movedSoFar)), hi = o.windowFwd - Math.max(...ags.map(movedSoFar));
       for (let s = lo; s <= hi; s++) {
         if (!s) continue; const anchors = new Map(ags.map((a) => [a.id, D.addDays(d0.get(a.id), s)]));
-        if ([...anchors.values()].some((d) => d < start || isOff(d))) continue;
+        if ([...anchors.values()].some((d) => d < start || isOff(d)) || !can(anchors)) continue;
         const os = ags.map((a) => occFor(a, anchors.get(a.id), Math.max(o.windowFwd, hi))); if (os.some((x) => !x)) continue;
         cands.push({ routeId: rid, shift: s, anchors, occ: merge(ags.flatMap((a, i) => os[i].map((date) => mk(date, a)))) });
       }
@@ -149,7 +153,7 @@ export function buildProblem(db, opts = {}) {
         if (s === sh) continue; // samme dato giver ingen gevinst
         const anchors = new Map(ags.map((a) => [a.id, D.addDays(d0.get(a.id), s)]));
         // egen rute: må lægges på enhver arbejdsdag i vinduet (også dage uden ruter); andre ruter: kun deres dage
-        if ([...anchors.values()].some((d) => d < start || (r.id !== from.id && !runsOn(r, d)) || isOff(d))) continue;
+        if ([...anchors.values()].some((d) => d < start || (r.id !== from.id && !runsOn(r, d)) || isOff(d)) || !can(anchors)) continue;
         const os = ags.map((a) => occFor(a, anchors.get(a.id))); if (os.some((x) => !x)) continue;
         const occ = ags.flatMap((a, i) => os[i].map((date) => mk(date, a)));
         cands.push({ routeId: r.id, shift: s, anchors, occ });
@@ -161,7 +165,7 @@ export function buildProblem(db, opts = {}) {
         for (const a of ags) { const Id = a.intervalWeeks * 7; const later = D.addDays(d0.get(a.id), P), earlier = D.addDays(later, -Id);
           const pick = o.phase === 'later' ? later : o.phase === 'earlier' ? (earlier >= start ? earlier : null) : (earlier >= start ? earlier : later);
           if (!pick) break; anchors.set(a.id, pick); }
-        if (anchors.size < ags.length || [...anchors.values()].some((d) => d < start || (r.id !== from.id && !runsOn(r, d)) || isOff(d))) continue;
+        if (anchors.size < ags.length || [...anchors.values()].some((d) => d < start || (r.id !== from.id && !runsOn(r, d)) || isOff(d)) || !can(anchors)) continue;
         const os = ags.map((a) => occFor(a, anchors.get(a.id), o.windowFwd + P)); if (os.some((x) => !x)) continue;
         const shift = D.diffDays(ref, anchors.get(ags.find((a) => d0.get(a.id) === ref).id));
         cands.push({ routeId: r.id, shift, anchors, phase: true, occ: ags.flatMap((a, i) => os[i].map((date) => mk(date, a))) });
@@ -183,7 +187,7 @@ export function buildProblem(db, opts = {}) {
       for (let s = -o.windowBack; s <= o.windowFwd; s++) {
         if (!s) continue; const anchors = ags.map(({ it, a }) => D.addDays(it.d0.get(a.id), s));
         if (anchors.some((d) => d < start || isOff(d))) continue;
-        const os = ags.map(({ it, a }, i) => occN(a, anchors[i], it.nOf.get(a.id), end, o.windowFwd, wrap)); if (os.some((x) => !x)) continue;
+        const os = ags.map(({ it, a }, i) => occN(a, anchors[i], it.nOf.get(a.id), end, o.windowFwd, wrap, land)); if (os.some((x) => !x)) continue;
         cands.push({ routeId: r.id, shift: s, occ: ags.flatMap(({ it, a }, i) => os[i].map((date) => ({ date, min: (a.durationMin ?? 15) + (o.stopMin || 0), pt: it.pt, addressId: it.addressId }))) });
       }
       const first = mine.map((it) => it.ref).sort()[0];

@@ -33,13 +33,26 @@ export function can(user, action) {
 function require_(user, action) { if (!can(user, action)) throw new Error(`Ingen adgang: ${action}`); }
 
 /* --------- Planlægning --------- */
+/** Kundernes ugedage (kundekortet): (kunde-id) => dage eller null. Slås op én gang, så store lister er hurtige. */
+const wishOf = (db) => { const m = new Map(); for (const c of db.customers || []) { const d = D.wishDays(c); if (d) m.set(c.id, d); } return (id) => m.get(id) || null; };
+/** Aftalens gange i perioden, på kundens ugedage og tidligst `min`. */
+export const visitsOf = (db, a, from, to, existing = [], min = from) => D.generateVisits(a, from, to, existing, db.closedDays, { days: D.wishDays((db.customers || []).find((c) => c.id === a.customerId)), min });
+/** Hvor lander et besøg ud fra rytmen? days = kundens ugedage, base = datoen (uden udjævning), ok = må det ligge den dag? */
+function landing(db) {
+  const closed = db.closedDays || [], days = wishOf(db), weeks = new Map(db.agreements.map((a) => [a.id, a.intervalWeeks]));
+  const of = (v) => days(v.customerId); return { days: of, next: (v) => D.plannedOn(D.addDays(v.rhythmDate, (weeks.get(v.agreementId) || 52) * 7), { days: of(v) }, closed), ok: (v, d) => !of(v) || of(v).includes(D.weekday(d)), base: (v) => D.plannedOn(v.rhythmDate, { days: of(v), weeks: weeks.get(v.agreementId) }, closed) };
+}
+/** Kommende besøg, der ligger på en ugedag, kunden ikke kan (flyttet i hånden, eller ingen anden mulighed). dates = kun de datoer. */
+export function wishBreaks(db, { from = '', dates = null, customerId = null } = {}) {
+  const L = landing(db); return db.visits.filter((v) => isOpen(v) && v.plannedDate >= from && (!dates || dates.includes(v.plannedDate)) && (!customerId || v.customerId === customerId) && !L.ok(v, v.plannedDate)).sort((a, b) => (a.plannedDate < b.plannedDate ? -1 : 1));
+}
 export function planAhead(db, untilIso, fromIso) {
   let added = 0;
   for (const ag of db.agreements) {
     const mine = db.visits.filter((v) => v.agreementId === ag.id);
     // start fra sidste eksisterende indeks for at undgå at genskabe gamle besøg
     const from = mine.length ? D.addDays(mine.reduce((m, v) => (v.rhythmDate > m ? v.rhythmDate : m), ''), 1) : (fromIso || ag.anchorDate);
-    const nv = D.generateVisits(ag, from < ag.anchorDate ? ag.anchorDate : from, untilIso, mine, db.closedDays);
+    const nv = visitsOf(db, ag, from < ag.anchorDate ? ag.anchorDate : from, untilIso, mine);
     db.visits.push(...nv); added += nv.length;
   }
   return added;
@@ -324,8 +337,10 @@ export function moveVisit(db, user, visitId, newDate, mode) {
   require_(user, 'visit.move');
   if (!db.visits.some((x) => x.id === visitId)) throw new Error('Besøg findes ikke');
   const v = db.visits.find((x) => x.id === visitId);
+  const days = D.wishDays(db.customers.find((c) => c.id === v.customerId)); // kun denne gang: Jims valg gælder. Permanent: planen ville flytte kunden tilbage til en af dagene
+  if (mode === 'shift' && days && !days.includes(D.weekday(newDate))) throw new Error('Kunden kan ikke den ugedag. Flyt kun denne gang, eller ret ugedagene på kundekortet.');
   const ai = db.agreements.findIndex((a) => a.id === v.agreementId);
-  const r = D.moveVisit(db.visits, db.agreements[ai], visitId, newDate, mode, { by: user.id, at: now() }, db.closedDays);
+  const r = D.moveVisit(db.visits, db.agreements[ai], visitId, newDate, mode, { by: user.id, at: now() }, db.closedDays, days);
   db.visits = r.visits; db.agreements[ai] = r.agreement; alignPrices(db, newDate, v.agreementId); // prisen følger den nye dato med det samme
   audit(db, user.id, 'visit.move', visitId, { newDate, mode });
 }
@@ -1012,7 +1027,7 @@ export function moveToRoute(db, user, agreementIds, routeId, todayIso, untilIso)
     if (a.intervalWeeks) {
       a.anchorDate = anchor; a.idPrefix = `${a.id}~${anchor}`;
       db.visits = D.dropVisits(db.visits, (v) => v.agreementId === a.id && v.status === 'planlagt' && !v.manual && v.plannedDate >= todayIso, { by: user.id, at: now() });
-      const nv = D.generateVisits(a, anchor, untilIso, db.visits.filter((v) => v.agreementId === a.id), db.closedDays); db.visits.push(...nv); visits += nv.length;
+      const nv = visitsOf(db, a, anchor, untilIso, db.visits.filter((v) => v.agreementId === a.id), todayIso); db.visits.push(...nv); visits += nv.length;
     }
     for (const v of db.visits) if (v.agreementId === a.id && v.status === 'planlagt' && v.manual && v.plannedDate >= todayIso) v.routeId = routeId;
     r.order = [...(r.order || []).filter((x) => x !== a.addressId), a.addressId];
@@ -1071,7 +1086,7 @@ export function applyRouteMoves(db, user, moves, startIso, untilIso, routeAnchor
       const orig = a.optBase?.at === a.anchorDate ? a.optBase.orig : wkdayOf(a.anchorDate); a.optBase = { orig, at: anchor };
       if (r) a.routeId = r.id; a.anchorDate = anchor; a.idPrefix = `${a.id}~${anchor}`;
       db.visits = D.dropVisits(db.visits, (v) => v.agreementId === a.id && v.status === 'planlagt' && !v.manual && v.plannedDate >= startIso, { by: user.id, at: now() });
-      const nv = D.generateVisits(a, fromR, untilIso, db.visits.filter((v) => v.agreementId === a.id), db.closedDays); db.visits.push(...nv); visits += nv.length;
+      const nv = visitsOf(db, a, fromR, untilIso, db.visits.filter((v) => v.agreementId === a.id), startIso); db.visits.push(...nv); visits += nv.length;
       if (r) for (const v of db.visits) if (v.agreementId === a.id && v.manual && v.status === 'planlagt' && v.plannedDate >= startIso) v.routeId = r.id;
     }
     if (!r || oldRoute === r.id) { moved++; continue; } // samme rute, ny dato – rækkefølgen er uændret
@@ -1227,7 +1242,7 @@ export function undoDelta(db, delta, todayIso, out = { reverted: 0, restored: 0,
     // mens horisonten, operationen og "Planlæg mere" bagefter udvidede, fyldes uden mellemrum
     const h = half(agId); const end = oldEnd.get(agId); const lo = end ? D.addDays(end, 1) : D.addDays(w.lo, 1 - h), hi = D.addDays(w.hi, h - 1);
     const covers = [...db.visits.filter((v) => v.agreementId === agId).map((v) => ({ id: v.id, d: key(v) })), ...(tomb.get(agId) || []).map((d) => ({ id: null, d }))];
-    const occ = D.generateVisits(a, lo < a.anchorDate ? a.anchorDate : lo, hi, [], db.closedDays); const used = new Set(); const rest = [];
+    const occ = visitsOf(db, a, lo < a.anchorDate ? a.anchorDate : lo, hi, [], todayIso); const used = new Set(); const rest = [];
     for (const o of occ) { const c = covers.find((x) => x.id === o.id); if (c) used.add(c); else rest.push(o); }
     for (const o of rest) { let best = null, bd = h + 1; for (const c of covers) { if (used.has(c)) continue; const dd = Math.abs(D.diffDays(c.d, o.rhythmDate)); if (dd < bd) { best = c; bd = dd; } }
       if (best) used.add(best); else { db.visits.push(o); out.regenerated++; } }
@@ -1273,7 +1288,8 @@ export function clearCustomerData(db, user) {
   // OBS (særlig opmærksomhed) og "husk næste gang" findes heller ikke i SkvizBiz
   const no = (c) => c.customerNo || c.skvizbizId || null;
   const obs = [...db.addresses.filter((a) => a.obs && cust.has(a.customerId)).map((a) => ({ id: uid('o'), no: no(cust.get(a.customerId)), name: cust.get(a.customerId).name, street: a.street, obs: a.obs })),
-    ...db.customers.filter((c) => c.rememberNext).map((c) => ({ id: uid('o'), no: no(c), name: c.name, rememberNext: c.rememberNext }))];
+    ...db.customers.filter((c) => c.rememberNext).map((c) => ({ id: uid('o'), no: no(c), name: c.name, rememberNext: c.rememberNext })),
+    ...db.customers.filter((c) => c.wish && !c.deleted).map((c) => ({ id: uid('o'), no: no(c), name: c.name, wish: c.wish }))];
   db.settings.carryObs = [...(db.settings.carryObs || []), ...obs]; // id: samme note kan gemmes igen senere, selv om en tidligere er koblet på (setLoose)
   const n = { customers: db.customers.length, visits: db.visits.length, routes: db.routes.length, notes: notes.length, obs: obs.length };
   // hvem de gamle kunde-id'er var (kundenr., ellers navn): kommer der senere arbejde ind fra en enhed, der var offline, kan det genkendes
@@ -1355,6 +1371,7 @@ export function relinkCarriedNotes(db) {
     if (!c || (x.obs && !a)) { left.push(x); continue; }
     if (x.obs && !String(a.obs || '').includes(x.obs)) a.obs = [a.obs, x.obs].filter(Boolean).join(' · ');
     if (x.rememberNext && !String(c.rememberNext || '').includes(x.rememberNext)) c.rememberNext = [c.rememberNext, x.rememberNext].filter(Boolean).join(' · ');
+    if (x.wish && !c.wish) c.wish = x.wish;
     n++;
   }
   if (db.settings.carryObs) setLoose(db.settings, 'carryObs', left); // tom liste, ikke delete: indstillinger flettes ved synk, så en fjernet nøgle kommer igen fra de andre enheder
@@ -1443,12 +1460,12 @@ const wkdayOf = (d) => { const w = D.weekday(d); return w === 5 ? D.addDays(d, 2
 export function planRoutesFromCalendar(db, { fromIso, excludeRouteIds = [], startPoint = null, defaultEmployeeId = null } = {}) {
   const excl = new Set([...excludeRouteIds, ...db.routes.filter(freeRoute).map((r) => r.id)]); const BASE = '2000-01-03';
   const addrOf = (id) => db.addresses.find((a) => a.id === id);
-  const groups = new Map(); let untouched = 0;
+  const groups = new Map(); let untouched = 0; const L = landing(db);
   for (const a of db.agreements) {
     if (!a.active || !a.intervalWeeks || (a.routeId && excl.has(a.routeId))) continue; // også aftaler uden rute (fri optimering kan have flyttet dem)
     const v = db.visits.filter((x) => x.agreementId === a.id && !x.manual && (x.status === 'planlagt' || x.status === 'udsat') && x.plannedDate >= fromIso).sort((x, y) => (x.plannedDate < y.plannedDate ? -1 : 1))[0];
     if (!v) { untouched++; continue; }
-    const rd = wkdayOf(v.rhythmDate); // den hverdag besøget faktisk køres (weekend-rytme → mandag), ikke en egen weekend-rute
+    const rd = wkdayOf(L.days(v) ? D.rhythmFor(L.base(v), db.closedDays || []) : v.rhythmDate); // den hverdag besøget faktisk køres (weekend-rytme → mandag), ikke en egen weekend-rute
     const C = cycleFor(a.intervalWeeks); const P = C * 7; const slot = ((D.diffDays(BASE, rd) % P) + P) % P;
     const k = C + '@' + slot; if (!groups.has(k)) groups.set(k, { key: k, C, anchor: rd, agreementIds: [], from: {} });
     const g = groups.get(k); g.agreementIds.push(a.id); if (rd < g.anchor) g.anchor = rd; if (a.routeId) g.from[a.routeId] = (g.from[a.routeId] || 0) + 1;
@@ -1577,7 +1594,7 @@ export function addFixedExtra(db, user, visit, { text, price, min = 0, mode = 'h
     price: Number(price) || 0, intervalWeeks: iw, durationMin: Math.max(0, Math.round(Number(min) || 0)), anchorDate: D.addDays(r, iw * 7),
     seasonMonths: mode === 'hver' ? [...(parent?.seasonMonths || [])] : [], active: true, fromVisit: visit.id };
   db.agreements.push(ag);
-  db.visits.push(...D.generateVisits(ag, ag.anchorDate, D.addDays(todayIso, horizonDays), [], closed));
+  db.visits.push(...visitsOf(db, ag, ag.anchorDate, D.addDays(todayIso, horizonDays), [], todayIso));
   audit(db, user.id, 'agreement.fixedExtra', ag.id, { visit: visit.id, mode, intervalWeeks: iw, price: ag.price });
   return ag;
 }
@@ -1612,13 +1629,15 @@ export const levelFrom = (todayIso, closed = []) => nextOpen(nextOpen(todayIso, 
  */
 export function replanHolidays(db, todayIso, level = null) {
   let n = 0; const closed = db.closedDays || []; const from = levelFrom(todayIso, closed);
-  const free = new Set(db.routes.filter(freeRoute).map((r) => r.id));
+  const free = new Set(db.routes.filter(freeRoute).map((r) => r.id)); const L = landing(db);
   for (const v of db.visits) {
     if (!movableVisit(v) || v.plannedDate < todayIso || free.has(v.routeId)) continue; // fri rute: datoerne sættes frit
-    const b = D.plannedFor(v.rhythmDate, closed);
+    const days = L.days(v); if (days && v.plannedDate < from && !D.isClosedDay(v.plannedDate, closed)) continue; // ugedage flytter intet i dag og næste arbejdsdag (SMS er sendt)
+    const b = L.base(v);
     if (!level && v.lvl && v.plannedDate >= from) delete v.lvl; // udjævning slået fra
     if (level?.fromIso && v.lvl && b < level.fromIso && b >= from) delete v.lvl; // skulle have været kørt før startdatoen: som planlagt
-    const p = addOpen(b, v.lvl || 0, closed); if (p !== v.plannedDate) { v.plannedDate = p; n++; }
+    let p = addOpen(b, v.lvl || 0, closed); if (days && p < from) p = D.nearestDay(b, days, closed, from);
+    if (p !== v.plannedDate) { v.plannedDate = p; n++; }
   }
   if (level) n += levelDays(db, todayIso, level);
   return n;
@@ -1634,20 +1653,23 @@ export function levelDays(db, todayIso, { capMin = 540, start = null, isOther = 
   const closed = db.closedDays || []; let from = levelFrom(todayIso, closed); if (fromIso && fromIso > from) from = D.nextWorkday(fromIso, closed); // først fra en valgt dato
   const free = new Set(db.routes.filter(freeRoute).map((r) => r.id));
   const live = db.visits.filter((v) => v.plannedDate >= from && v.status !== 'aflyst' && v.status !== 'forgaeves' && !isOther(v) && !D.offPlan(v) && !free.has(v.routeId));
-  const mov = live.filter(movableVisit); const fixed = live.filter((v) => !movableVisit(v));
+  const L = landing(db); const mov = live.filter(movableVisit); const fixed = live.filter((v) => !movableVisit(v));
   // samme input → samme resultat; spring beregningen over, når intet er ændret (kører ved hver visning)
   const sigOf = () => [from, capMin, factor, stopMin, start?.lat, start?.lng, closed.join(), db.routes.map((r) => r.id + ':' + (r.order || []).join(',')).join(';'),
-    mov.map((v) => `${v.id}@${v.rhythmDate}>${v.plannedDate}:${v.durationMin}:${v.addressId}:${v.routeId}`).join(), fixed.map((v) => `${v.id}@${v.plannedDate}:${v.durationMin}:${v.addressId}`).join()].join('|');
+    mov.map((v) => `${v.id}@${v.rhythmDate}>${v.plannedDate}:${v.durationMin}:${v.addressId}:${v.routeId}:${L.days(v) || ''}`).join(), fixed.map((v) => `${v.id}@${v.plannedDate}:${v.durationMin}:${v.addressId}`).join()].join('|');
   if (levelSig.get(db) === sigOf()) return 0;
   const addr = new Map(db.addresses.map((a) => [a.id, a])); const A = (v) => addr.get(v.addressId) || {};
   const leg = (a, b) => { const k = km(a, b); return k == null ? 0 : (k * 1.3) / 50 * 60 * factor; };
-  const base = (v) => { const b = D.plannedFor(v.rhythmDate, closed); return b < from ? from : b; };
+  const base = (v) => { const b = L.base(v); return b >= from ? b : L.days(v) ? D.nearestDay(b, L.days(v), closed, from) : from; };
+  // kan kunden køres på en senere dag inden for maxSlide? Ellers skal besøget med i dag og går forud for dem, der kan vente
+  const canWait = (v, d) => { if (!L.days(v)) return true; for (let x = nextOpen(d, closed), n = openBetween(base(v), x, closed); n <= maxSlide; x = nextOpen(x, closed), n++) if (L.ok(v, x)) return x < L.next(v); return false; }; // aldrig oven i kundens næste gang
   const byBase = new Map(); for (const v of mov) { const b = base(v); if (!byBase.has(b)) byBase.set(b, []); byBase.get(b).push(v); }
   const fixedBy = new Map(); for (const v of fixed) { if (!fixedBy.has(v.plannedDate)) fixedBy.set(v.plannedDate, []); fixedBy.get(v.plannedDate).push(v); }
   const last = [...byBase.keys()].sort().pop(); const out = new Map(); let backlog = [];
   for (let d = from, g = 0; last && (d <= last || backlog.length) && g < 800; d = nextOpen(d, closed), g++) {
     const own = byBase.get(d) || []; const byId = new Map(own.map((v) => [v.id, v]));
-    const queue = [...backlog, ...routeOrderBest(own, db.routes, A, start).map((id) => byId.get(id))];
+    const hold = backlog.filter((v) => !L.ok(v, d)); // venter på en af kundens dage
+    const all = [...backlog.filter((v) => L.ok(v, d)), ...routeOrderBest(own, db.routes, A, start).map((id) => byId.get(id))]; const must = all.filter((v) => !canWait(v, d)); const queue = must.length ? [...must, ...all.filter((v) => !must.includes(v))] : all;
     const groups = []; for (const v of queue) { const gl = groups[groups.length - 1]; if (gl && gl[0].addressId === v.addressId) gl.push(v); else groups.push([v]); }
     // dagens tur bygges op ved billigste indsættelse (som kalenderens skøn: bedste rækkefølge, ikke nødvendigvis rutens)
     let work = 0, drive = 0; const tour = []; const seen = new Set();
@@ -1659,14 +1681,14 @@ export function levelDays(db, todayIso, { capMin = 540, start = null, isOther = 
     let i = 0;
     for (; i < groups.length; i++) {
       const gs = groups[i]; const x = stop(gs); const tot = work + x.w + drive + x.c;
-      const forced = gs.some((v) => openBetween(base(v), d, closed) >= maxSlide); // ingen kunde skubbes mere end maxSlide dage
+      const forced = gs.some((v) => openBetween(base(v), d, closed) >= maxSlide || !canWait(v, d)); // ingen kunde skubbes mere end maxSlide dage
       if (tot > capMin + tol && !forced && (i > 0 || fx.length)) break; // et kvarter over er i orden (ellers skubbes en hel uge for småting); en tom dag tager altid mindst ét stop
       for (const v of gs) out.set(v, d); put(gs, x);
     }
-    backlog = groups.slice(i).flat();
+    backlog = [...hold, ...groups.slice(i).flat()];
   }
   let n = 0;
-  for (const [v, d] of out) { const k = openBetween(D.plannedFor(v.rhythmDate, closed), d, closed); if (k) v.lvl = k; else delete v.lvl; if (v.plannedDate !== d) { v.plannedDate = d; n++; } }
+  for (const [v, d] of out) { const k = openBetween(L.base(v), d, closed); if (k) v.lvl = k; else delete v.lvl; if (v.plannedDate !== d) { v.plannedDate = d; n++; } }
   levelSig.set(db, sigOf()); return n; // tilstanden efter udjævningen – næste visning springer beregningen over, til noget ændres
 }
 /**
@@ -1743,17 +1765,17 @@ export function shortDayProposals(db, { fromIso, toIso, minDay = 360, capMin = 5
   const near = { ...db, routes: db.routes, addresses: [] }, used = new Map(db.addresses.map((a) => [a.id, a])), memo = new Map(), stop = measure.stopMin || 0;
   const T = (vs, d) => { const k = d + '|' + vs.map((v) => v.id).join(); if (!memo.has(k)) memo.set(k, dayTotals({ ...near, addresses: [...new Set(vs.map((v) => v.addressId))].map((id) => used.get(id)).filter(Boolean), visits: vs.map((v) => (v.plannedDate === d ? v : { ...v, plannedDate: d })) }, d, d, measure)[d]?.total || 0); return memo.get(k); };
   const fits = (vs, d) => Math.round(vs.reduce((s, v) => s + D.visitMin(v), 0) + new Set(vs.map((v) => v.addressId)).size * stop) <= capMin ? T(vs, d) : Infinity;
-  const loose = looseOn(db);
+  const loose = looseOn(db), L = landing(db);
   const out = [];
   for (const d of [...by.keys()].sort()) { // stigende dato: en modtagerdag er altid behandlet før og tømmes derfor ikke selv bagefter
     const vs = by.get(d); const total = T(vs, d); if (total >= minDay || !vs.every(loose)) continue;
     const to = [...by.keys()].filter((t) => t < d && D.diffDays(t, d) <= back && !D.isClosedDay(t, closed)).sort(); if (!to.length) continue;
     const was = new Map(to.map((t) => [t, T(by.get(t), t)])); let plan = null;
-    for (const t of to) { const after = fits([...by.get(t), ...vs], t); if (after <= capMin && (!plan || after - was.get(t) < plan.cost)) plan = { cost: after - was.get(t), days: new Map([[t, vs]]) }; }
+    for (const t of to) { if (!vs.every((v) => L.ok(v, t))) continue; const after = fits([...by.get(t), ...vs], t); if (after <= capMin && (!plan || after - was.get(t) < plan.cost)) plan = { cost: after - was.get(t), days: new Map([[t, vs]]) }; }
     if (!plan) { // del dagen: den længste adresse først, hver på den dag, hvor den koster mindst
       const grp = new Map(); for (const v of vs) grp.set(v.addressId, [...(grp.get(v.addressId) || []), v]); const days = new Map(); let ok = true, cost = 0; const w = (g) => g.reduce((s, v) => s + D.visitMin(v), 0);
       for (const g of [...grp.values()].sort((a, b) => w(b) - w(a))) { let best = null;
-        for (const t of to) { const now = [...by.get(t), ...(days.get(t) || [])]; const b = T(now, t), a = fits([...now, ...g], t); if (a <= capMin && (!best || a - b < best.c)) best = { t, c: a - b }; }
+        for (const t of to) { if (!g.every((v) => L.ok(v, t))) continue; const now = [...by.get(t), ...(days.get(t) || [])]; const b = T(now, t), a = fits([...now, ...g], t); if (a <= capMin && (!best || a - b < best.c)) best = { t, c: a - b }; }
         if (!best) { ok = false; break; } days.set(best.t, [...(days.get(best.t) || []), ...g]); cost += best.c; }
       if (ok) plan = { cost, days };
     }
@@ -1767,9 +1789,9 @@ export function shortDayProposals(db, { fromIso, toIso, minDay = 360, capMin = 5
 export function collectShortDay(db, user, p, opts) {
   require_(user, 'visit.move'); const day = p.parts.flatMap((q) => q.ids).map((id) => db.visits.find((v) => v.id === id));
   // samme krav som i forslaget: netop disse besøg udgør hele dagen, de må flyttes, og hver modtagerdag er åben, inden for grænsen, i brug og ikke for fuld
-  const by = liveDays(db, opts.fromIso, opts.toIso, opts.measure); const src = by.get(p.date) || [], all = new Set(day.map((v) => v?.id)), loose = looseOn(db);
+  const by = liveDays(db, opts.fromIso, opts.toIso, opts.measure); const src = by.get(p.date) || [], all = new Set(day.map((v) => v?.id)), loose = looseOn(db), L = landing(db);
   const ok = src.length === day.length && src.every((v) => all.has(v.id) && loose(v)) && p.parts.every((q) => { const ids = new Set(q.ids);
-    return by.has(q.to) && q.to < p.date && D.diffDays(q.to, p.date) <= (opts.back ?? 4) && !D.isClosedDay(q.to, db.closedDays || []) && (dayTotals({ ...db, visits: db.visits.map((v) => (ids.has(v.id) ? { ...v, plannedDate: q.to } : v)) }, q.to, q.to, opts.measure)[q.to]?.total || 0) <= (opts.capMin ?? 540); });
+    return by.has(q.to) && day.every((v) => !ids.has(v.id) || L.ok(v, q.to)) && q.to < p.date && D.diffDays(q.to, p.date) <= (opts.back ?? 4) && !D.isClosedDay(q.to, db.closedDays || []) && (dayTotals({ ...db, visits: db.visits.map((v) => (ids.has(v.id) ? { ...v, plannedDate: q.to } : v)) }, q.to, q.to, opts.measure)[q.to]?.total || 0) <= (opts.capMin ?? 540); });
   if (!ok) throw new Error('Kalenderen er ændret imens – se forslagene igen');
   const before = day.map((v) => structuredClone(v)); for (const q of p.parts) for (const id of q.ids) moveVisit(db, user, id, q.to, 'keep');
   for (const d of [p.date, ...p.parts.map((q) => q.to)]) if (db.dayPlans?.[d]) delete db.dayPlans[d];

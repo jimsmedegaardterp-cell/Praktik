@@ -1,0 +1,85 @@
+// Kundens ugedage (kundekortet): overholdes, når besøg dannes, flyttes, udjævnes, samles og optimeres. Kun syntetiske data.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as D from '../js/domain.js';
+import * as S from '../js/services.js';
+import * as O from '../js/optimizer.js';
+import { gen } from '../bench/gen.mjs';
+
+const admin = { id: 'u', role: 'admin' }; const PT = { lat: 57.47, lng: 10.2 }; const clone = (x) => structuredClone(x);
+const MON = '2027-02-01', T = '2027-01-27', END = '2027-06-30'; const wd = (d) => D.weekday(d);
+/** spec: [{ d: startdato, days, weeks, min }] – én kunde pr. linje, alle ved startadressen. */
+function mk(spec, { shift = T, closed = [], until = END } = {}) {
+  D.setHolidayShift(shift); const db = S.emptyDb(); db.closedDays = closed; db.routes.push({ id: 'r', name: 'R', intervalWeeks: 4, anchorDate: MON, order: [] });
+  spec.forEach(({ d = MON, days, weeks = 4, min = 30 }, i) => { db.customers.push({ id: 'c' + i, name: 'K' + i, ...(days ? { wish: { days } } : {}) }); db.addresses.push({ id: 'a' + i, customerId: 'c' + i, street: 'Vej ' + i, ...PT });
+    db.agreements.push({ id: 'g' + i, customerId: 'c' + i, addressId: 'a' + i, routeId: 'r', service: 'Vinduer', price: 100, intervalWeeks: weeks, durationMin: min, anchorDate: d, seasonMonths: [], active: true }); });
+  S.planAhead(db, until, MON); return db;
+}
+const of = (db, i) => db.visits.filter((v) => v.customerId === 'c' + i).sort((a, b) => (a.plannedDate < b.plannedDate ? -1 : 1)); const dates = (db, i) => of(db, i).map((v) => v.plannedDate);
+const level = (o = {}) => ({ capMin: 540, start: PT, ...o });
+
+test('kundens dage: ingen, alle fem og ugyldige valg betyder alle hverdage', () => {
+  assert.deepEqual([undefined, [], [0, 1, 2, 3, 4], [7, 'x'], [3, 1, 1]].map((days) => D.wishDays({ wish: { days } })), [null, null, null, null, [1, 3]]); assert.equal(D.wishDays(null), null);
+});
+test('nærmeste tilladte ugedag: før eller efter, den senere når de er lige nær, aldrig en lukket dag og aldrig før grænsen', () => {
+  const n = (d, days, closed = [], min) => D.nearestDay(d, days, closed, min); assert.equal(n('2027-02-02', [0]), '2027-02-01'); assert.equal(n('2027-02-05', [0]), '2027-02-08'); assert.equal(n('2027-02-02', [0, 2]), '2027-02-03');
+  assert.equal(n('2027-02-02', [0], ['2027-02-01']), '2027-02-08'); assert.equal(n('2027-02-02', [0], [], '2027-02-02'), '2027-02-08');
+});
+test('en helligdag rykker ruterne: kunden bliver på sine dage, de andre følger ruten, og rytmen er uændret', () => {
+  const db = mk([{ days: [0] }, {}, { d: '2027-02-02', days: [1, 2] }], { closed: ['2027-02-10'] }); assert.ok(dates(db, 0).every((d) => wd(d) === 0), dates(db, 0).join()); assert.ok(dates(db, 1).some((d) => wd(d) !== 0), 'kontrast: uden ønske rykker kunden'); assert.ok(dates(db, 2).every((d) => [1, 2].includes(wd(d))));
+  assert.deepEqual(of(db, 0).map((v) => v.rhythmDate), of(db, 1).map((v) => v.rhythmDate)); assert.equal(dates(db, 0).length, dates(db, 1).length);
+  db.closedDays = ['2027-02-10', '2027-03-02']; S.replanHolidays(db, T); assert.ok(dates(db, 0).every((d) => wd(d) === 0)); const snap = JSON.stringify(db); assert.equal(S.replanHolidays(db, T), 0); assert.equal(JSON.stringify(db), snap, 'gentagelig');
+});
+test('ugekunde, hvis eneste dag er lukket: to gange lander ikke på samme dag, og ingen gang forsvinder', () => {
+  const db = mk([{ days: [0], weeks: 1 }, { weeks: 1 }], { closed: [] }); const ds = dates(db, 0); assert.equal(new Set(ds).size, ds.length); assert.equal(ds.length, dates(db, 1).length); const off = ds.filter((d) => wd(d) !== 0); assert.ok(off.length >= 1 && off.length <= 3, off.join()); // 2. påskedag og 2. pinsedag
+  assert.deepEqual(S.wishBreaks(db, { from: MON }).map((v) => v.plannedDate), off);
+});
+test('ugedage gemt på en eksisterende kunde: kommende besøg flyttes, men ikke i dag, næste arbejdsdag eller det, Jim selv har flyttet', () => {
+  const db = mk([{ d: '2027-02-03' }, { d: '2027-02-03' }, { d: '2027-02-03' }]); S.moveVisit(db, admin, of(db, 1)[0].id, '2027-02-04', 'keep'); for (const c of db.customers.slice(0, 2)) c.wish = { days: [0] };
+  const a = clone(db); S.replanHolidays(a, '2027-02-02'); assert.equal(dates(a, 0)[0], '2027-02-03', 'næste arbejdsdag ligger fast'); assert.ok(dates(a, 0).slice(1).every((d) => wd(d) === 0));
+  S.replanHolidays(db, '2027-01-29'); assert.equal(dates(db, 0)[0], '2027-02-08', 'mandag 1/2 er næste arbejdsdag, så det bliver ugen efter'); assert.equal(dates(db, 1)[0], '2027-02-04'); assert.deepEqual(S.wishBreaks(db, { customerId: 'c1' }).map((v) => v.plannedDate), ['2027-02-04']); assert.ok(dates(db, 2).some((d) => wd(d) !== 0));
+  delete db.customers[0].wish; S.replanHolidays(db, '2027-01-29'); assert.deepEqual(dates(db, 0), dates(db, 2), 'ønsket fjernet: som før');
+});
+test('flytning: kun denne gang er tilladt med advarsel, permanent til en forkert dag afvises, og permanent til en rigtig dag holder', () => {
+  const db = mk([{ days: [0, 3] }]); const id = of(db, 0)[1].id; const snap = JSON.stringify(db); assert.throws(() => S.moveVisit(db, admin, id, '2027-03-02', 'shift'), /ugedag/); assert.throws(() => S.moveVisitToRoute(db, admin, id, 'r', '2027-03-02', true), /ugedag/); assert.equal(JSON.stringify(db), snap);
+  const k = clone(db); S.moveVisit(k, admin, id, '2027-03-02', 'keep'); S.replanHolidays(k, T, level()); assert.equal(S.wishBreaks(k, { dates: ['2027-03-02'] }).length, 1);
+  S.moveVisit(db, admin, id, '2027-03-04', 'shift'); S.replanHolidays(db, T, level()); assert.equal(dates(db, 0)[1], '2027-03-04'); assert.ok(dates(db, 0).every((d) => [0, 3].includes(wd(d))));
+});
+test('udjævning: en fuld dag rykker dem, der kan; kunder med faste dage venter højst til en af deres dage', () => {
+  const full = [{ days: [0], min: 200 }, { min: 200 }, { min: 200 }, { min: 200, days: [0, 2] }]; const db = mk(full); S.replanHolidays(db, T, level()); const ds = [0, 1, 2, 3].map((i) => dates(db, i)[0]);
+  assert.equal(ds[0], MON); assert.ok([MON, '2027-02-03'].includes(ds[3]), ds[3]); assert.ok(ds.some((d) => d > MON)); for (const d of new Set(ds)) assert.ok(S.dayTotals(db, d, d, { start: PT })[d].total <= 555, d);
+  const snap = JSON.stringify(db); assert.equal(S.replanHolidays(db, T, level()), 0); assert.equal(JSON.stringify(db), snap);
+  const only = (weeks) => { const x = mk([{ days: [0], min: 300, weeks }, { days: [0], min: 300, weeks }, { min: 100 }]); S.replanHolidays(x, T, level()); return x; }; const four = only(4); assert.deepEqual([dates(four, 0)[0], dates(four, 1)[0]].sort(), [MON, '2027-02-08'], 'højst 5 arbejdsdage, som for alle andre');
+  const week = only(1); assert.deepEqual([dates(week, 0)[0], dates(week, 1)[0]], [MON, MON], 'ugekunder skubbes ikke oven i næste gang: dagen bliver for lang'); assert.equal(dates(week, 2)[0], '2027-02-02', 'den, der kan vente, viger'); for (const i of [0, 1]) assert.equal(new Set(dates(week, i)).size, dates(week, i).length);
+});
+test('permanent flytning: også de senere gange efter en helligdag ligger på kundens dage med det samme', () => {
+  const db = mk([{ days: [0, 3] }], { closed: ['2027-03-10'] }); S.moveVisit(db, admin, of(db, 0)[1].id, '2027-03-04', 'shift'); assert.equal(dates(db, 0)[1], '2027-03-04'); assert.ok(dates(db, 0).every((d) => [0, 3].includes(wd(d))), dates(db, 0).join());
+});
+test('en kunde, der kun kan den dag, kommer med, selv om den står sidst på en overfyldt rute', () => {
+  const db = mk([{ min: 300 }, { min: 300 }, { min: 100, days: [0], weeks: 1 }]); S.replanHolidays(db, T, level()); assert.equal(dates(db, 2)[0], MON); assert.ok(dates(db, 1)[0] > MON);
+});
+test('motoren: kunder flyttes kun til deres egne dage, og faste kunder tæller på den dag, de faktisk køres', () => {
+  for (const mode of ['free', 'customers']) { const db = mk([{ days: [0, 2] }, {}, { d: '2027-02-03', days: [0] }]); db.routes.push({ id: 'x', name: 'X', intervalWeeks: 4, anchorDate: '2027-02-03', order: [] }); db.agreements[2].routeId = 'x'; for (const v of of(db, 2)) v.routeId = 'x';
+    const P = O.buildProblem(db, { ...(mode === 'free' ? O.FREE : {}), mode, start: MON, startPoint: PT, excludeRouteIds: ['x'] }); const it = (i) => P.items.find((x) => x.customerId === 'c' + i); const on = (i) => new Set(it(i).cands.flatMap((c) => [...c.anchors.values()].map(wd)));
+    assert.deepEqual([...on(0)].sort(), [0, 2], mode); assert.ok(on(1).size > 2, 'kontrast'); assert.ok(P.fixed.length && P.fixed.every((f) => wd(D.plannedFor(f.date)) === 0), 'udelukket rute'); }
+});
+test('saml dage: et besøg samles kun på en dag, kunden kan – også når kalenderen er ændret, siden forslaget blev lavet', () => {
+  const o = { fromIso: MON, toIso: '2027-02-26', minDay: 360, capMin: 540, back: 4, measure: { start: PT } }; const spec = (days) => [{ min: 300 }, { d: '2027-02-02', min: 400 }, { d: '2027-02-03', min: 60, days }]; const to = (days) => S.shortDayProposals(mk(spec(days)), o).filter((p) => p.date === '2027-02-03').map((p) => p.parts.map((q) => q.to));
+  assert.equal(to(undefined).length, 1); assert.deepEqual(to([1, 2]), [['2027-02-02']]); assert.deepEqual(to([0, 2]), [['2027-02-01']]); assert.deepEqual(to([2]), []);
+  const db = mk(spec()); const p = S.shortDayProposals(db, o).find((x) => x.date === '2027-02-03'); db.customers[2].wish = { days: [2] }; assert.throws(() => S.collectShortDay(db, admin, p, o), /ændret/);
+});
+test('ruteopbygning fra kalenderen: kunden kommer på ruten for den dag, den faktisk køres', () => {
+  const db = mk([{ d: '2027-02-03', days: [0] }, { d: MON }, { d: '2027-02-03' }]); const g = S.planRoutesFromCalendar(db, { fromIso: MON }).groups.map((x) => x.agreementIds.sort()); assert.deepEqual(g.sort(), [['g0', 'g1'], ['g2']]);
+});
+test('ny import: ønsket kobles på kunden igen', () => {
+  const db = mk([{ days: [0, 2] }]); db.customers[0].customerNo = '12'; S.clearCustomerData(db, admin); db.customers.push({ id: 'ny', name: 'K0', customerNo: '12' }); S.relinkCarriedNotes(db); assert.deepEqual(D.wishDays(db.customers[0]), [0, 2]);
+});
+test('rutefri optimering på et større datasæt med lukkedage: motoren regner på kalenderens dage, og efter Gennemfør og udjævning ligger alle på en af deres dage', () => {
+  const START = '2027-01-06'; D.setHolidayShift('2027-01-04'); const db = gen({ mode: 'random', scale: 0.25, durMul: 0.8, season: 0 }); db.closedDays = ['2027-02-15', '2027-02-16', '2027-02-17']; db.customers ||= [];
+  const ids = [...new Set(db.agreements.map((a) => a.customerId))]; const have = new Set(db.customers.map((c) => c.id)); for (const id of ids) if (!have.has(id)) db.customers.push({ id, name: id }); const sets = [[0], [1, 2], [4], [0, 1, 2, 3]]; db.customers.forEach((c, i) => { if (i % 3 === 0) c.wish = { days: sets[(i / 3) % 4] }; });
+  const opts = { mode: 'free', start: START, startPoint: PT, ignoreRouteIds: ['RT'], maxDay: 480, factor: 1, timeMs: 400, saMs: 900 }; S.replanHolidays(db, '2027-01-04'); const P = O.problemFor(db, opts);
+  // motorens nuværende dage = kalenderens (bortset fra det, der ligger fast i de første dage)
+  const cal = new Map(); for (const v of db.visits) { const k = v.addressId; cal.set(k, [...(cal.get(k) || []), v.plannedDate]); } let n = 0; for (const it of P.items.filter((x) => db.customers.find((c) => c.id === x.customerId)?.wish)) for (const o of it.cur) { const d = D.plannedFor(o.date, db.closedDays); if (d < '2027-01-11' || d > '2027-04-15') continue; n++; assert.ok(cal.get(it.addressId).includes(d), it.key + ' ' + d); } assert.ok(n > 20, String(n));
+  const r = O.optimizeAll(db, opts); assert.ok(r.moves.some((m) => db.customers.find((c) => c.id === m.customerId)?.wish), 'kunder med ønsker kan også flyttes'); S.applyRouteMoves(db, admin, r.moves, START, '2027-08-01'); S.replanHolidays(db, '2027-01-04', level({ capMin: 480 })); assert.deepEqual(S.wishBreaks(db, { from: START }).filter((v) => !v.manual && !D.handMoved(v) && !D.isClosedDay(v.plannedDate)).map((v) => [v.id, v.plannedDate]), []);
+  const snap = JSON.stringify(db.visits); S.replanHolidays(db, '2027-01-04', level({ capMin: 480 })); assert.equal(JSON.stringify(db.visits), snap, 'stabil');
+});
