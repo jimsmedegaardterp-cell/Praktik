@@ -166,14 +166,24 @@ export function taskIntent(db, customerId, economic) {
  * "Udført – lav fakturaen nu". Opgaven skal være gemt på enheden og hos serveren, FØR e-conomic kaldes: ellers kunne den forsvinde, mens fakturaen blev stående,
  * og blive lavet igen som en ny opgave. shown = taskIntent, da dialogen blev åbnet. persist/sync → true ved succes. → { visit, link } eller { visit, queued: hvorfor }
  */
-export async function invoiceTask(db, user, task, { shown, economic, persist, sync }) {
+const tasksRunning = new WeakMap(); // db → Map(taskId → løfte): dobbeltklik får det første kalds svar
+export function invoiceTask(db, user, task, opts) {
+  if (!tasksRunning.has(db)) tasksRunning.set(db, new Map()); const running = tasksRunning.get(db); if (running.has(task.taskId)) return running.get(task.taskId);
+  const p = invoiceTaskNow(db, user, task, opts).finally(() => running.delete(task.taskId)); running.set(task.taskId, p); return p;
+}
+async function invoiceTaskNow(db, user, task, { shown, economic, persist, sync }) {
+  if (!task.taskId) throw new Error('Opgaven mangler et id');
   const same = () => taskIntent(db, task.customerId, economic()).key === shown.key;
   if (!same()) throw new Error('Opsætningen eller betaleren er ændret, mens vinduet var åbent. Luk det, og prøv igen. Intet er gemt');
-  const visit = addTask(db, user, { ...task, done: true });
-  if (!(await persist())) { // ikke gemt: fjernes igen, så skærmen ikke viser noget, der er væk ved næste start
-    db.visits = db.visits.filter((v) => v.id !== visit.id); db.agreements = db.agreements.filter((a) => a.id !== visit.agreementId); audit(db, user.id, 'task.drop', visit.id, {});
+  const mine = !db.visits.some((v) => v.agreementId === task.taskId); const visit = addTask(db, user, { ...task, done: true });
+  const earlier = liveLinkOf(db, visit.id); if (earlier && earlier.status !== 'fejl') return { visit, link: earlier }; // genforsøg efter succes
+  if (!(await persist())) {
+    if (!mine) throw new Error('Kunne ikke gemme på enheden. Opgaven ligger allerede i fakturakøen. Intet er sendt'); // gemt af et tidligere forsøg: røres aldrig
+    db.visits = db.visits.filter((v) => v.id !== visit.id); db.agreements = db.agreements.filter((a) => a.id !== visit.agreementId); audit(db, user.id, 'task.drop', visit.id, {}); // skærmen må ikke vise noget, der er væk ved næste start
     throw new Error('Opgaven kunne ikke gemmes på enheden. Intet er sendt'); }
   if (!(await sync())) return { visit, queued: 'der er ikke synkroniseret' };
+  const eco = economic(); // "synkroniseret" er ikke nok: netop denne registrering skal kunne læses på serveren
+  if (eco.real) { const row = eco.lock?.visit ? await eco.lock.visit(visit.id).catch(() => null) : null; if (row?.completion?.opId !== visit.completion?.opId) return { visit, queued: 'den kunne ikke findes på serveren endnu' }; }
   if (!same()) return { visit, queued: 'opsætningen eller betaleren er lige blevet ændret' };
   const [link] = await approveAndBook(db, user, [visit.id], economic(), { book: shown.book }); return link ? { visit, link } : { visit, queued: 'den er ændret på en anden enhed' };
 }
