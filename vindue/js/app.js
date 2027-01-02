@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-02 #166';
+export const VERSION = '2027-01-02 #167';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -257,7 +257,7 @@ function kundekort(c) {
   const msgs = db.smsMessages.filter((m) => m.customerId === c.id).sort((a, b) => a.at.localeCompare(b.at));
   msgs.forEach((m) => (m.read = true));
   const invs = liveLinks().filter((l) => l.customerId === c.id);
-  $view.innerHTML = `<div class="row" style="margin-bottom:10px"><button data-act="back">← Kunder</button><span class="sp"></span>${isAdmin() ? `<button class="pri" data-act="newTask" data-id="${c.id}">+ Ny opgave</button>` : ''}<button data-act="editCustomer" data-id="${c.id}">Rediger</button><button data-act="exportCustomer" data-id="${c.id}">Hent data (GDPR)</button><button class="bad" data-act="deleteCustomer" data-id="${c.id}">Slet</button></div>
+  $view.innerHTML = `<div class="row" style="margin-bottom:10px"><button data-act="back">← Kunder</button><span class="sp"></span>${isAdmin() ? `<button class="pri" data-act="newTask" data-id="${c.id}">+ Ny opgave</button>` : ''}${c.email ? `<a class="btn" href="mailto:${esc(encodeURIComponent(c.email.trim()).replace(/%40/g, '@'))}">✉️ E-mail</a>` : ''}${isAdmin() ? `<button data-act="invNote" data-id="${c.id}">🧾 Besked på faktura</button>` : ''}<button data-act="editCustomer" data-id="${c.id}">Rediger</button><button data-act="exportCustomer" data-id="${c.id}">Hent data (GDPR)</button><button class="bad" data-act="deleteCustomer" data-id="${c.id}">Slet</button></div>
   <div class="grid">
     <div class="card"><h2>${esc(c.name)} ${c.customerNo || c.skvizbizId ? `<span class="small mute">#${esc(c.customerNo || c.skvizbizId)}</span>` : ''}</h2>
       <div>📞 <a href="tel:${esc(D.normalizePhone(c.phone) || '')}">${esc(c.phone)}</a></div>
@@ -268,6 +268,8 @@ function kundekort(c) {
       ${S.billingText(c.billing) && !c.billTo ? `<div class="small" style="margin-top:4px">🧾 Faktura sendes til: ${c.billing.name ? esc(c.billing.name) + ', ' : ''}${esc(S.billingText(c.billing))}</div>` : ''}
       ${c.billTo && cust(c.billTo) ? `<div class="small" style="margin-top:4px">💳 Faktureres via: <a href="#" data-cust="${c.billTo}">${esc(cust(c.billTo).name)}</a></div>` : ''}
       ${(() => { const kids = db.customers.filter((x) => x.billTo === c.id && !x.deleted); return kids.length ? `<div class="small" style="margin-top:4px">💳 Betaler for ${kids.length}: ${kids.slice(0, 12).map((k) => `<a href="#" data-cust="${k.id}">${esc(k.name)}</a>`).join(', ')}${kids.length > 12 ? ' …' : ''}</div>` : ''; })()}
+      ${c.invoiceNote?.text ? `<div class="small" style="margin-top:4px">🧾 Besked på ${c.invoiceNote.every ? 'alle fakturaer' : 'næste faktura'}: <i>${esc(c.invoiceNote.text)}</i></div>` : ''}
+      ${isAdmin() ? (() => { const b = S.balanceOf(db, c.id, t); return b.n ? `<div style="margin-top:4px">💰 Skylder <b>${kr(b.open)}</b>${b.overdue ? ` · <b style="color:var(--bad)">forfaldent ${kr(b.overdue)}</b>` : ''} <span class="small mute">(${b.n} faktura${b.n > 1 ? 'er' : ''} fra appen)</span></div>` : ''; })() : ''}
       ${c.rememberNext ? `<div class="warnbox">Husk næste gang: ${esc(c.rememberNext)}</div>` : ''}
       ${S.missedExtras(db).filter((m) => m.customerId === c.id).map((m) => `<div class="warnbox">⏰ Ekstraopgave: ${missedTxt(m)}${missedForget(m)}</div>`).join('')}
       ${(() => { const f = flagsOf(c); return f.length ? `<div class="warnbox">⚑ Tjek: ${esc(f.join(' · '))} ${adrFix(c).map(({ g }) => `<button class="small" data-act="agrAddr" data-id="${g.id}">📍 Flyt "${esc(g.service)}" til egen adresse</button> `).join('')}<button class="small" data-act="flagOk" data-id="${c.id}">✓ Det er i orden</button></div>` : ''; })()}
@@ -290,7 +292,7 @@ function kundekort(c) {
     <div class="card"><h2>Besøg</h2><div style="max-height:380px;overflow:auto"><table><tr><th>Dato</th><th>Ydelse</th><th>Pris</th><th>Status</th></tr>
       ${vs.map((v) => `<tr style="${v.plannedDate === t ? 'font-weight:600' : ''}"><td>${fmt(v.plannedDate)} ${v.plannedDate.slice(0, 4)}${v.plannedDate !== v.rhythmDate ? ' <span class="small mute" title="Grundrytme">(' + fmt(v.rhythmDate) + ')</span>' : ''}</td><td class="small">${esc(v.service)}<br><span class="mute">${esc(addr(v.addressId)?.street)}</span>${v.completion?.note ? `<br>💬 ${esc(v.completion.note)}` : ''}</td><td>${kr(D.visitTotal(v))}</td><td>${pill(v.status)} ${v.status === 'planlagt' || v.status === 'udsat' ? `<button class="small" data-act="visit" data-id="${v.id}">…</button>` : ''}</td></tr>`).join('')}
     </table></div>
-    ${invs.length ? `<h3>Fakturaer</h3>${invs.map((l) => `<div class="small">${l.invoiceNumber ? 'Faktura ' + l.invoiceNumber : 'Kladde ' + (l.draftNumber ?? '–')} · ${l.gross ? `${kr(l.gross)} inkl. moms` : `${kr(l.total)} ekskl. moms`} · <span class="pill ${INV[l.status]}">${INVT[l.status] || l.status}</span> ${l.payment && l.status === 'bogført' ? `<span class="pill ${l.payment === 'betalt' ? 'ok' : 'warn'}">${l.payment}</span>` : ''}</div>`).join('')}` : ''}</div>
+    ${invs.length ? `<h3>Fakturaer</h3>${invs.map((l) => `<div class="small">${l.invoiceNumber ? 'Faktura ' + l.invoiceNumber : 'Kladde ' + (l.draftNumber ?? '–')} · ${l.gross ? `${kr(l.gross)} inkl. moms` : `${kr(l.total)} ekskl. moms`} · <span class="pill ${INV[l.status]}">${INVT[l.status] || l.status}</span> ${invPay(l)}${l.status === 'bogført' && l.payment !== 'betalt' && l.dueDate ? ` <span class="mute">mangler ${kr(D.invoiceRemainder(l))}, forfald ${fmt(l.dueDate)}</span>` : ''}</div>`).join('')}` : ''}</div>
   </div>`;
   $view.querySelectorAll('[data-photo]').forEach((inp) => (inp.onchange = async () => { const a = addr(inp.dataset.photo); a.photos ||= [];
     for (const f of inp.files) { try { a.photos.push({ id: S.uid('ph'), src: await shrinkImage(f), at: new Date().toISOString() }); } catch (err) { toast('Kunne ikke læse billedet'); } }
@@ -764,6 +766,7 @@ function dataCheck() {
     ['Faktureres via anden konto – betaler ikke fundet', live.filter((c) => c.billingSkvizId && !c.billTo).map((c) => ({ c, txt: `SkvizBiz betaler-id ${c.billingSkvizId}` }))],
     ['Flere faste aftaler med samme opgave på samme adresse (dobbelt aftale?)', live.flatMap((c) => { const gs = agOf(c).filter((g) => g.intervalWeeks); const seen = new Map(); for (const g of gs) { const k = g.addressId + '|' + norm(g.service); seen.set(k, [...(seen.get(k) || []), g]); }
       return [...seen.values()].filter((x) => x.length > 1).map((x) => ({ c, txt: `${x[0].service}: ` + x.map((g) => `${kr(g.price)} · ${D.hm(g.durationMin ?? 15)} t · ${esc(route(g.routeId)?.name || 'ingen rute')}`).join('  /  ') })); })],
+    ['Adresser uden husnummer', live.flatMap((c) => db.addresses.filter((a) => a.customerId === c.id && !a.archived && !PL.hasHouseNo(a.street)).map((a) => ({ c, txt: a.street || '(tom)' })))],
     ['Kunder uden telefon og e-mail', live.filter((c) => !c.phone && !c.email).map((c) => ({ c, txt: '' }))],
     ['ℹ️ Flere kunder på samme adresse (kun til orientering)', dupes.map((cs) => ({ c: cs[0], txt: cs.map((x) => `${x.name}${x.customerNo ? ' #' + x.customerNo : ' (uden kundenr.)'}`).join('  ·  '), others: cs.slice(1) }))],
     ['ℹ️ Faste aftaler uden rute (planlægges på deres egen dato – kun til orientering)', live.flatMap((c) => agOf(c).filter((g) => g.intervalWeeks && !g.routeId).map((g) => ({ c, txt: `${g.service} · hver ${g.intervalWeeks}. uge · ${kr(g.price)}` })))],
@@ -822,7 +825,9 @@ function wireAddr(root) {
     const close = () => { list.hidden = true; items = []; hi = -1; };
     const show = () => { list.innerHTML = items.map((x, i) => `<button type="button" class="${i === hi ? 'hi' : ''}" data-i="${i}"><b>${esc(x.main)}</b> <span class="small mute">${esc(x.sub)}</span></button>`).join(''); list.hidden = !items.length; };
     const pick = async (i) => { const x = items[i]; if (!x) return; close(); inp.value = x.text; st.innerHTML = '<span class="mute">Henter …</span>';
-      try { const d = await PL.details(key, x.id, session); inp.value = d.street || x.text; lat.value = d.lat ?? ''; lng.value = d.lng ?? ''; st.innerHTML = d.lat != null ? '<span class="ok-t">✓ Adresse fundet hos Google</span>' : ''; }
+      try { const d = await PL.details(key, x.id, session);
+        if (!PL.hasHouseNo(d.street || x.text)) { inp.value = x.main + ' '; inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); st.innerHTML = '<span class="warn-t">Husnummer mangler – skriv det efter vejnavnet, og vælg fra listen</span>'; session = PL.newSession(); return; } // kun vejen: koordinaterne ville være midt på den
+        inp.value = d.street || x.text; lat.value = d.lat ?? ''; lng.value = d.lng ?? ''; st.innerHTML = d.lat != null ? '<span class="ok-t">✓ Adresse fundet hos Google</span>' : ''; }
       catch (e) { st.innerHTML = `<span class="warn-t">${esc(e.message)}</span>`; }
       session = PL.newSession(); };
     inp.addEventListener('input', () => { lat.value = ''; lng.value = ''; st.innerHTML = ''; clearTimeout(timer); const q = inp.value.trim(); if (q.length < 3) return close();
@@ -2295,6 +2300,8 @@ function openDlg(html, onSubmit, closeLabel = 'Annuller') {
   body.onsubmit = async (e) => {
     if (e.submitter?.value !== 'ok') return;
     e.preventDefault(); if (sending) return; sending = true;
+    const bare = [...body.querySelectorAll('input[data-addr]')].find((i) => i.offsetParent && i.value.trim() && i.value !== i.defaultValue && !PL.hasHouseNo(i.value));
+    if (bare && !confirm(`"${bare.value.trim()}" har intet husnummer. Gem alligevel?`)) { document.getElementById('dlgErr').textContent = 'Tilføj husnummeret til adressen'; bare.focus(); sending = false; return; }
     const f = Object.fromEntries(new FormData(body)); body.querySelectorAll('input[type=checkbox]').forEach((c) => (f[c.name] = c.checked));
     try { const r = await onSubmit(f); if (typeof r === 'string') { document.getElementById('dlgErr').textContent = r; return; } if (r === false) return; dlg.close(); render(); }
     catch (err) { document.getElementById('dlgErr').textContent = err.message; }
@@ -2431,6 +2438,9 @@ document.addEventListener('click', async (e) => {
         document.getElementById('dlg').close(); return customerForm(null, { street: np.street, lat: np.lat, lng: np.lng, routeId: x.r.id, afterAddressId: after?.id || null, afterName: after ? cust(after.customerId)?.name : null, durationMin: dur }); }
       case 'editCustomer': return customerForm(cust(id));
       case 'newTask': return taskDialog(id);
+      case 'invNote': { const p = S.payerOf(db, cust(id)); const n = p.invoiceNote || {}; return openDlg(`<h2>Besked på faktura – ${esc(p.name)}</h2>${p.id !== id ? `<p class="small">💳 ${esc(cust(id).name)} faktureres via ${esc(p.name)}, så beskeden kommer på deres fakturaer.</p>` : ''}<label style="display:block"><span>Besked (højst ${S.NOTE_MAX} tegn, tom = ingen)</span><textarea name="text" maxlength="${S.NOTE_MAX}" rows="3" style="width:100%;box-sizing:border-box">${esc(n.text || '')}</textarea></label>
+        <label><input type="radio" name="every" value="" ${n.every ? '' : 'checked'}> Kun på den næste faktura</label> <label><input type="radio" name="every" value="1" ${n.every ? 'checked' : ''}> På alle fakturaer</label><p class="small mute">Kommer på nye kladder. Kladder, der allerede er lavet, ændres ikke.</p>`,
+        (f) => { S.setInvoiceNote(db, ui.user, p.id, f.text, !!f.every); save(); toast(f.text.trim() ? 'Beskeden er gemt' : 'Ingen besked på fakturaen'); }); }
       case 'addAddress': return openDlg(`<h2>Ny adresse</h2>${addrField({})}<label><span>Adgangsforhold</span><input name="access"></label>`, async (f) => {
         const a = { id: S.uid('adr'), customerId: id, street: f.street.trim(), access: f.access, lat: num(f.lat), lng: num(f.lng) }; await geoIfMissing(a); db.addresses.push(a); S.audit(db, ui.user.id, 'address.add', a.id); });
       case 'editAddress': return addressDialog(b.dataset.a);
