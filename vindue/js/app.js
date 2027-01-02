@@ -1874,6 +1874,7 @@ function payCard() {
   const hrs = (eId) => mins(db.visits.filter((v) => lines.some((l) => l.e === eId && l.kind === 'ny' && l.visitId === v.id)));
   const empRows = (T, L) => Object.entries(T).map(([e, x]) => `<tr><td>${esc(emp(e)?.name || e)}</td><td style="text-align:right">${x.n}</td><td style="text-align:right">${L ? D.hm(L(e)) : ''}</td><td style="text-align:right">${kr(Math.round(x.base))}</td><td style="text-align:right">${x.fix ? kr(x.fix) : '–'}</td><td style="text-align:right"><b>${kr(x.com)}</b></td></tr>`).join('');
   return `<div class="card"><h2>💵 Løn – provision siden sidste afregning</h2>
+    ${D.lostPayRuns(db).map((r) => `<div class="warnbox">⚠️ Lønafregning nr. ${r.seq} mangler. En ældre version af appen har slettet den. Åbn appen på den enhed, der afregnede, og synkronisér, så kommer den tilbage. Der kan ikke afregnes imens. <button class="small" data-act="payLost" data-id="${r.id}">Den kan ikke findes …</button></div>`).join('')}
     ${first ? `<p>Vælg hvilke besøg den første afregning skal tage med (udført fra og med):</p><div class="row"><input type="date" id="payFrom" value="${t.slice(0, 8)}01"><button class="pri" data-act="payFromSet">Gem startdato</button></div><p class="small mute">Besøg udført før datoen regnes som allerede afregnet (fx i SkvizBiz).</p>`
     : `<div class="row"><label>Til og med <input type="date" id="payTo" value="${ui.payTo}"></label><span class="sp small mute">${runs.length ? `Sidst afregnet ${fmtTs(runs[0].at)} (til og med ${fmt(runs[0].to)})` : `Første afregning – besøg fra ${fmt(db.settings.payrollFrom)}`}</span></div>
     <table class="stack"><tr><th>Medarbejder</th><th style="text-align:right">Nye besøg</th><th style="text-align:right">Timer</th><th style="text-align:right">Grundlag</th><th style="text-align:right">Rettelser</th><th style="text-align:right">Provision</th></tr>${empRows(tot, hrs) || '<tr><td colspan="6" class="mute">Intet at afregne 👍</td></tr>'}</table>
@@ -2443,6 +2444,7 @@ document.addEventListener('click', async (e) => {
         try { r = syncer ? await S.settleShared(db, ui.user, to, { seen, sync: freshSync, claim: (run) => syncer.claim('payrun', run, (x) => x?.run === run.run) }) : S.settlePayroll(db, ui.user, to); await save(); }
         catch (er) { alert(er.message); return render(); } finally { ui._paying = false; }
         doSync(); runCsv(r); toast('Afregnet – løngrundlag hentet'); render(); return danlonDialog(r); }
+      case 'payLost': if (!confirm('Opgiv at finde afregningen?\n\nBesøg fra den kan komme med i næste afregning igen. Sammenlign derfor næste løngrundlag med det, der allerede er udbetalt, før du bruger det.')) return; S.dropLostRun(db, ui.user, id); break;
       case 'payCsv': { const r = S.payrollRuns(db).find((x) => x.id === id); if (r) runCsv(r); return; }
       case 'odAll': ui.odSel = new Set(overdueLinks().map((l) => l.id)); break;
       case 'remindSel': return remindDialog();
