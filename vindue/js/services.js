@@ -157,9 +157,13 @@ export function addTask(db, user, { customerId, addressId, text, price, date, du
   if (done) registerVisit(db, user, v.id, { result: 'udfoert', opId: uid('op'), at, split: [{ employeeId: employeeId || user.employeeId || user.id, pct: employeeId ? pct : 0 }] });
   return db.visits.find((x) => x.id === v.id);
 }
+/** Lønkørslerne findes kun som stempler på besøgene: fjernes et besøg, der har været med i en lønkørsel, forsvinder både historikken og modregningen. */
+export const onPayroll = (v) => !!(v?.payroll || v?.payrollHist?.length);
+/** Hvorfor besøget ikke kan fjernes fra fakturakøen (null = det kan det). Faste besøg bliver kun planlagt igen og beholder deres stempler. */
+export const dropBlock = (v) => (v?.oneOff && onPayroll(v) ? 'Lønnen for opgaven er afregnet, så den kan ikke slettes. Åbn besøget i kalenderen, fortryd registreringen, og aflys det – så trækkes lønnen fra næste gang' : null);
 /** Slet en enkelt opgave helt (addTask). Er den registreret, skal registreringen være fortrudt først, så fakturalåsen kender til det. → true, når den er fjernet */
 export function dropTask(db, user, visitId) {
-  require_(user, 'agreement.edit'); const v = db.visits.find((x) => x.id === visitId); if (!v?.oneOff) return false;
+  require_(user, 'agreement.edit'); const v = db.visits.find((x) => x.id === visitId); if (!v?.oneOff) return false; const why = dropBlock(v); if (why) throw new Error(why);
   if (!isOpen(v)) throw new Error('Opgaven er registreret – fortryd registreringen først'); if (liveLinkOf(db, v.id)) throw new Error('Opgaven er på en faktura');
   db.visits = db.visits.filter((x) => x !== v); if (db.vdraft) delete db.vdraft[v.id]; if (!db.visits.some((x) => x.agreementId === v.agreementId)) db.agreements = db.agreements.filter((a) => a.id !== v.agreementId);
   audit(db, user.id, 'task.delete', v.id, { price: v.price, date: v.plannedDate }); return true;
@@ -216,9 +220,9 @@ export function undoRegistration(db, user, visitId, { reason = '', hold = null }
  * Fortryd, når rigtig fakturering er slået til: besøget reserveres først i databasens fakturalås (samme lås, som serverfunktionen tager, før en
  * kladde oprettes). Så kan ingen anden enhed fakturere det – heller ikke en, der ikke har hentet fortrydelsen endnu. Er besøget allerede
  * reserveret af en faktura, afvises fortrydelsen. Reservationen består, til besøget er registreret igen og skal faktureres (se dropHold).
- * send() skriver fortrydelsen til den fælles database → true, når den står der.
+ * send() skriver fortrydelsen til den fælles database → true, når den står der. guard(besøg) → grund til at afvise; spørges lige før besøget ændres.
  */
-export async function undoReserved(db, user, visitId, { reason = '', economic, send } = {}) {
+export async function undoReserved(db, user, visitId, { reason = '', economic, send, guard = () => null } = {}) {
   require_(user, 'visit.correct');
   return serial(db, async () => {
     const find = () => db.visits.find((x) => x.id === visitId); const v = find(); const why = D.undoBlock(v, db.invoiceLinks); if (why) throw new Error(why);
@@ -230,7 +234,7 @@ export async function undoReserved(db, user, visitId, { reason = '', economic, s
     if (res.state === 'conflict') throw new Error('Besøget er på en faktura, eller en faktura er ved at blive oprettet på en anden enhed. Synkronisér, og se under Fakturering.');
     if (res.state !== 'ok') throw new Error('Et tidligere forsøg er ikke afsluttet – prøv igen om 10 minutter');
     const done = () => economic.lock.call('invoice_done', { a, r: hold, l: res.lease });
-    try { if (find()?.completion?.at !== at) throw new Error('Besøget er ændret imens. Luk, og se det igen.'); undoRegistration(db, user, visitId, { reason, hold }); }
+    try { if (find()?.completion?.at !== at) throw new Error('Besøget er ændret imens. Luk, og se det igen.'); const no = guard(find()); if (no) throw new Error(no); undoRegistration(db, user, visitId, { reason, hold }); }
     catch (e) { await done().catch(() => null); await dropHold(db, economic, hold, v, true).catch(() => null); throw e; }
     // låsen slippes først, når fortrydelsen kan ses på serveren; indtil da (højst 10 min.) kan ingen anden enhed tro, at forsøget blev opgivet
     if (await send()) await done().catch(() => null);

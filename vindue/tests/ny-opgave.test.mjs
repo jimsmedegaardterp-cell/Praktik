@@ -103,3 +103,20 @@ test('slet en opgave fra køen: registreringen fortrydes gennem låsen, og opgav
 test('et fast besøg slettes aldrig af dropTask', () => {
   const t = setup(); const n = t.db.visits.length; assert.equal(S.dropTask(t.db, admin, t.v.id), false); assert.equal(t.db.visits.length, n);
 });
+
+/** Opgave med 35 % provision (350 kr), afregnet i en lønkørsel. */
+function paid() { const t = setup(); const v = t.task({ price: 1000, employeeId: 'e2', pct: 35 }); const run = S.settlePayroll(t.db, admin, '2026-11-30'); assert.equal(run.totals.e2.com, 350);
+  t.eco = new EconomicApi(t.call, t.db.settings.economic, { call: async (fn, a) => t.rest.lock[fn](a), visit: async () => null }); return Object.assign(t, { id: v.id }); }
+test('lønafregnet opgave kan ikke slettes: afvises før noget ændres, og låsen slippes', async () => {
+  const t = paid(); const v = () => t.db.visits.find((x) => x.id === t.id); const snap = JSON.stringify(t.db); assert.match(S.dropBlock(v()), /afregnet/);
+  await assert.rejects(S.undoReserved(t.db, admin, t.id, { economic: t.eco, send: async () => true, guard: S.dropBlock }), /afregnet/); assert.equal(JSON.stringify(t.db), snap); assert.throws(() => S.dropTask(t.db, admin, t.id), /afregnet/); assert.equal(JSON.stringify(t.db), snap);
+  const [l] = await S.approveAndBook(t.db, admin, [t.id], t.eco); assert.equal(l.status, 'kladde', 'den kan stadig faktureres');
+});
+test('lønafregnes opgaven på en anden enhed, mens fortrydelsen venter på låsen, afvises den stadig', async () => {
+  const t = setup(); const v = t.task({ price: 1000, employeeId: 'e2', pct: 35 }); const eco = new EconomicApi(t.call, t.db.settings.economic, { call: async (fn, a) => { const r = t.rest.lock[fn](a); if (fn === 'invoice_reserve') S.settlePayroll(t.db, admin, '2026-11-30'); return r; }, visit: async () => null });
+  await assert.rejects(S.undoReserved(t.db, admin, v.id, { economic: eco, send: async () => true, guard: S.dropBlock }), /afregnet/); assert.equal(t.db.visits.find((x) => x.id === v.id).status, 'udfoert'); assert.equal(S.payrollRuns(t.db)[0].totals.e2.com, 350);
+});
+test('den anviste vej – fortryd og aflys – bevarer lønkørslen og giver præcis én modpost', async () => {
+  const t = paid(); await S.undoReserved(t.db, admin, t.id, { economic: t.eco, send: async () => true }); assert.throws(() => S.dropTask(t.db, admin, t.id), /afregnet/, 'heller ikke efter fortrydelsen'); S.registerVisit(t.db, admin, t.id, { result: 'aflyst', opId: 'a', note: 'x', at: '2026-11-04T10:00:00Z' });
+  const p = S.payrollPending(t.db, '2026-12-31'); assert.equal(p.length, 1); const r = S.settlePayroll(t.db, admin, '2026-12-31'); assert.equal(r.totals.e2.com, -350); assert.equal(S.payrollPending(t.db, '2026-12-31').length, 0); assert.deepEqual(S.payrollRuns(t.db).map((x) => x.totals.e2.com).sort((a, b) => a - b), [-350, 350]);
+});

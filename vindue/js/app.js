@@ -1296,24 +1296,25 @@ function undoDialog(id) {
   }); document.querySelector('#dlgBody button[value=ok]').textContent = 'Fortryd registrering';
 }
 /** Fortryd registreringen `at`. → fejltekst, eller undefined når det er gjort */
-async function undoNow(id, at, reason, neverSent) {
+async function undoNow(id, at, reason, neverSent, guard = () => null) {
   const fresh = await freshSync(); if (!fresh && !(neverSent && syncInfo.at)) return 'Kræver net: appen skal først tjekke, om besøget er faktureret på en anden enhed.';
   const now = db.visits.find((x) => x.id === id); if (now?.completion?.at !== at) return 'Besøget er ændret på en anden enhed imens. Luk, og se det igen.';
+  const no = guard(now); if (no) return no; // efter synk, og før noget ændres
   const api = fresh && ecoReal() ? ecoApi() : null;
   // rigtig fakturering: reservér besøget på serveren, så ingen anden enhed kan fakturere det. Uden net: registreringen er aldrig sendt, så ingen anden kender den
-  if (api?.lock) await S.undoReserved(db, ui.user, id, { reason, economic: api, send: async () => { await save(); return freshSync(); } });
+  if (api?.lock) await S.undoReserved(db, ui.user, id, { reason, economic: api, guard, send: async () => { await save(); return freshSync(); } });
   else { S.undoRegistration(db, ui.user, id, { reason }); save(); doSync(); }
 }
 /** "Fjern valgte" i fakturakøen: enkelte opgaver slettes helt; faste besøg bliver planlagt igen. */
 function queueDropDialog(ids) {
-  const vs = ids.map((id) => db.visits.find((v) => v.id === id)).filter((v) => v?.completion); if (!vs.length) return toast('Vælg først det, der skal fjernes');
+  const all = ids.map((id) => db.visits.find((v) => v.id === id)).filter((v) => v?.completion); const vs = all.filter((v) => !S.dropBlock(v)), stuck = all.filter((v) => S.dropBlock(v)); if (!all.length) return toast('Vælg først det, der skal fjernes');
   const sent = new Map(vs.map((v) => [v.id, { at: v.completion.at, never: !syncInfo.at || Date.parse(v.completion.at) > syncInfo.at }])); const one = vs.filter((v) => v.oneOff), fixed = vs.filter((v) => !v.oneOff);
-  const li = (xs) => `<ul class="small">${xs.map((v) => `<li><b>${esc(cust(v.customerId)?.name)}</b> · ${fmt(v.completion.at.slice(0, 10))} · ${esc(v.service)} · ${kr(D.visitTotal(v))}${v.payroll ? ' · lønnen er afregnet og trækkes fra næste gang' : ''}${v.completion.cashPaid ? ' · <b>den registrerede kontantbetaling slettes</b>' : ''}</li>`).join('')}</ul>`;
-  openDlg(`<h2>Fjern ${vs.length} fra fakturakøen</h2>${one.length ? `<p><b>Slettes helt</b> (enkelte opgaver):</p>${li(one)}` : ''}${fixed.length ? `<p><b>Færdigmeldingen fortrydes</b> – besøget bliver planlagt igen og skal registreres på ny eller aflyses:</p>${li(fixed)}` : ''}`, async () => {
+  const li = (xs) => `<ul class="small">${xs.map((v) => `<li><b>${esc(cust(v.customerId)?.name)}</b> · ${fmt(v.completion.at.slice(0, 10))} · ${esc(v.service)} · ${kr(D.visitTotal(v))}${v.payroll && !v.oneOff ? ' · lønnen er afregnet og trækkes fra næste gang' : ''}${v.completion.cashPaid ? ' · <b>den registrerede kontantbetaling slettes</b>' : ''}</li>`).join('')}</ul>`;
+  openDlg(`<h2>${vs.length ? `Fjern ${vs.length} fra fakturakøen` : 'Kan ikke fjernes'}</h2>${one.length ? `<p><b>Slettes helt</b> (enkelte opgaver):</p>${li(one)}` : ''}${fixed.length ? `<p><b>Færdigmeldingen fortrydes</b> – besøget bliver planlagt igen og skal registreres på ny eller aflyses:</p>${li(fixed)}` : ''}${stuck.length ? `<p class="warn-t"><b>Fjernes ikke:</b> ${esc(S.dropBlock(stuck[0]))}.</p>${li(stuck)}` : ''}`, !vs.length ? null : async () => {
     const bad = []; let n = 0;
-    for (const v of vs) { const s = sent.get(v.id); try { const why = await undoNow(v.id, s.at, 'Fjernet fra fakturakøen', s.never); if (why) { bad.push(`${cust(v.customerId)?.name}: ${why}`); continue; } S.dropTask(db, ui.user, v.id); n++; } catch (e) { bad.push(`${cust(v.customerId)?.name}: ${e.message}`); } }
+    for (const v of vs) { const s = sent.get(v.id); try { const why = await undoNow(v.id, s.at, 'Fjernet fra fakturakøen', s.never, S.dropBlock); if (why) { bad.push(`${cust(v.customerId)?.name}: ${why}`); continue; } S.dropTask(db, ui.user, v.id); n++; } catch (e) { bad.push(`${cust(v.customerId)?.name}: ${e.message}`); } }
     await save(); doSync(); toast(`${n} fjernet fra køen`); if (bad.length) alert(`${bad.length} blev ikke fjernet:\n\n${bad.join('\n')}`);
-  }); const ok = document.querySelector('#dlgBody button[value=ok]'); ok.textContent = `${fixed.length ? 'Fjern' : 'Slet'} ${vs.length}`; ok.className = 'bad';
+  }, vs.length ? 'Annuller' : 'Luk'); const ok = document.querySelector('#dlgBody button[value=ok]'); if (!ok) return; ok.textContent = `${fixed.length ? 'Fjern' : 'Slet'} ${vs.length}`; ok.className = 'bad';
 }
 /** Slet en kunde: først det, der står i vejen (ufaktureret arbejde, åbne fakturaer), ellers en samlet bekræftelse. */
 function deleteCustomerDialog(id) {
