@@ -157,6 +157,13 @@ export function addTask(db, user, { customerId, addressId, text, price, date, du
   if (done) registerVisit(db, user, v.id, { result: 'udfoert', opId: uid('op'), at, split: [{ employeeId: employeeId || user.employeeId || user.id, pct: employeeId ? pct : 0 }] });
   return db.visits.find((x) => x.id === v.id);
 }
+/** Slet en enkelt opgave helt (addTask). Er den registreret, skal registreringen være fortrudt først, så fakturalåsen kender til det. → true, når den er fjernet */
+export function dropTask(db, user, visitId) {
+  require_(user, 'agreement.edit'); const v = db.visits.find((x) => x.id === visitId); if (!v?.oneOff) return false;
+  if (!isOpen(v)) throw new Error('Opgaven er registreret – fortryd registreringen først'); if (liveLinkOf(db, v.id)) throw new Error('Opgaven er på en faktura');
+  db.visits = db.visits.filter((x) => x !== v); if (db.vdraft) delete db.vdraft[v.id]; if (!db.visits.some((x) => x.agreementId === v.agreementId)) db.agreements = db.agreements.filter((a) => a.id !== v.agreementId);
+  audit(db, user.id, 'task.delete', v.id, { price: v.price, date: v.plannedDate }); return true;
+}
 /** Det, brugeren får at vide i dialogen: øve eller rigtig, kladde eller bogføring, hvem der betaler, og hvilket regnskab. Ændrer det sig (synk), gælder svaret ikke længere. */
 export function taskIntent(db, customerId, economic) {
   const c = db.customers.find((x) => x.id === customerId); const e = db.settings.economic || {}; const real = !!economic?.real;
