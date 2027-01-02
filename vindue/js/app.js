@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-02 #170';
+export const VERSION = '2027-01-02 #176';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -2458,7 +2458,7 @@ document.addEventListener('click', async (e) => {
         const staleMsg = 'Kalenderen eller indstillingerne er ændret, siden forslaget blev beregnet (fx synk fra en anden enhed, et udført besøg, en ny fridag eller en anden maks.-dag).\n\nBeregn forslaget igen, før det gennemføres.';
         if (stale()) return alert(staleMsg);
         const fm = O.finalMoves(o.P, sel); const nR = o.routeMoves.filter((m) => !o.routeOff.has(m.key)).length;
-        if (!confirm(`${o.free ? `Flyt ${fm.moves.length} kunder til nye dage permanent fra ${fmt(o.start)}? Bagefter bygges nye ruter ud fra kalenderen.` : `Flyt ${nR} hele ruter og ${sel.length} enkeltkunder permanent (${fm.moves.length} kunder i alt) fra ${fmt(o.start)}?`}${o.gr && (o.gr.over || (o.gInfo && o.gr.missing)) ? `\n\n⚠️ ${[o.gr.over ? `${o.gr.over} ${o.gr.over === 1 ? 'dag' : 'dage'} over ${o.maxH} t med Googles køretider` : '', o.gr.missing ? `${o.gr.missing} ${o.gr.missing === 1 ? 'dag' : 'dage'} er ikke kontrolleret med Google` : ''].filter(Boolean).join(', og ')}.` : ''}\n\nDet kan fortrydes bagefter med "Fortryd optimering", og backup-filen kan altid gendannes.`)) return;
+        const nFix = fm.moves.filter((m) => m.realign && !m.shift).length; if (!confirm(`${o.free ? `Flyt ${fm.moves.length - nFix} kunder til nye dage permanent fra ${fmt(o.start)}?${nFix ? ` ${nFix} kunder bliver på deres næste dag, og deres senere besøg følger rytmen derfra.` : ''} Bagefter bygges nye ruter ud fra kalenderen.` : `Flyt ${nR} hele ruter og ${sel.length} enkeltkunder permanent (${fm.moves.length} kunder i alt) fra ${fmt(o.start)}?`}${o.gr && (o.gr.over || (o.gInfo && o.gr.missing)) ? `\n\n⚠️ ${[o.gr.over ? `${o.gr.over} ${o.gr.over === 1 ? 'dag' : 'dage'} over ${o.maxH} t med Googles køretider` : '', o.gr.missing ? `${o.gr.missing} ${o.gr.missing === 1 ? 'dag' : 'dage'} er ikke kontrolleret med Google` : ''].filter(Boolean).join(', og ')}.` : ''}\n\nDet kan fortrydes bagefter med "Fortryd optimering", og backup-filen kan altid gendannes.`)) return;
         // beskeden skal nå at blive vist, før kontrollen optager siden. Imens er Gennemfør låst, og det, der blev bekræftet, skal stadig være det valgte
         const resNow = o.res; const chosen = () => JSON.stringify([[...(o.off || [])].sort(), [...o.routeOff].sort()]); const chosenNow = chosen();
         toast('Kontrollerer hele kalenderen – det kan tage lidt tid …'); o.applying = true; try { await new Promise((r) => setTimeout(r, 60)); } finally { o.applying = false; }
@@ -2484,7 +2484,7 @@ document.addEventListener('click', async (e) => {
         const delta = S.planDelta(before, db); // synkront lige efter ændringen – før enhver await (synk kan ikke nå at blande sig)
         o.res = null; o.backupOk = false; await optSaveOp('optimering', delta); // nulstilles før ventetiden, så et tryk mere ikke gør noget
         ui._google = {}; KV.set('vindue-gcache', {}).catch(() => {});
-        toast(`${r.moved} kunder flyttet (${r.visits} besøg planlagt)`); render();
+        toast(`${r.moved} kunder lagt på plads (${r.visits} besøg planlagt)`); render();
         // kunderne har stadig deres gamle rutenavn på de nye dage → byg ruter, så hver dag bliver én rute
         return rebuildDialog(true); }
       case 'optUndo': case 'optOrig': { const all = (await KV.get('vindue-optops')) || []; const ops = act === 'optUndo' ? all.slice(-1) : all; if (!ops.length) return toast('Intet at fortryde');
