@@ -1904,3 +1904,19 @@ export function switchEconomicAgreement(db, user, agreementNumber) {
   audit(db, user.id, 'economic.switchAgreement', String(agreementNumber), { from: old, links, customers: custs });
   return { links, customers: custs };
 }
+/** Søgning under Kunder: navn, kundenr., telefon, adresse eller (fra 3 tegn) opgaven i en aktiv aftale. → Map kunde-id → { own, tasks }.
+ *  own = kunden er fundet på sine egne oplysninger; kun tasks = fundet på opgaven alene, så listen kan vise dem sidst ("vind" rammer både navne og al vinduesvask). */
+export function searchCustomers(db, text) {
+  const q = String(text || '').toLowerCase(), task = q.trim(), tel = q.replace(/\s/g, ''), out = new Map();
+  const street = new Set(), tasks = new Map();
+  if (q) for (const a of db.addresses) if (String(a.street || '').toLowerCase().includes(q)) street.add(a.customerId);
+  if (task.length > 2) {
+    const hits = db.agreements.filter((a) => a.active && String(a.service || '').toLowerCase().includes(task));
+    const open = hits.some((a) => a.oneOff) ? new Set(db.visits.filter((v) => v.status === 'planlagt' || v.status === 'udsat').map((v) => v.agreementId)) : null;
+    for (const a of hits) if (!a.oneOff || open.has(a.id)) { const l = tasks.get(a.customerId); l ? l.push(a) : tasks.set(a.customerId, [a]); } // en udført enkeltopgave står kun under Besøg
+  }
+  for (const c of db.customers) { if (c.deleted) continue;
+    const own = !q || c.name.toLowerCase().includes(q) || String(c.customerNo || c.skvizbizId || '').includes(q) || (c.phone || '').replace(/\s/g, '').includes(tel) || street.has(c.id);
+    if (own || tasks.has(c.id)) out.set(c.id, { own, tasks: tasks.get(c.id) || [] }); }
+  return out;
+}
