@@ -1637,8 +1637,11 @@ export function replanHolidays(db, todayIso, level = null) {
   let n = 0; const closed = db.closedDays || []; const from = levelFrom(todayIso, closed);
   const free = new Set(db.routes.filter(freeRoute).map((r) => r.id)); const L = landing(db);
   /** Næste åbne dag efter en fastholdt dag, der er lukket: på kundens dage, hvis der er valgt nogen, og aldrig oven i en anden gang på samme aftale. */
-  const reopen = (v, days) => { const taken = new Set(db.visits.filter((x) => x !== v && x.agreementId === v.agreementId && (x.status === 'planlagt' || x.status === 'udsat')).flatMap((x) => (movableVisit(x) && !x.held ? [L.base(x), x.plannedDate] : [x.plannedDate])));
-    for (let d = nextOpen(v.plannedDate, closed), first = d, k = 0; ; d = nextOpen(d, closed), k++) { if (k > 30) return first; if (!taken.has(d) && (k > 15 || !days || days.includes(D.weekday(d)))) return d; } };
+  const reopen = (v, days, after = v.plannedDate) => { const taken = new Set(db.visits.filter((x) => x !== v && x.agreementId === v.agreementId && (x.status === 'planlagt' || x.status === 'udsat')).flatMap((x) => (movableVisit(x) && !x.held ? [L.base(x), x.plannedDate] : [x.plannedDate])));
+    for (let d = nextOpen(after, closed), first = d, k = 0; ; d = nextOpen(d, closed), k++) { if (k > 30) return first; if (!taken.has(d) && (k > 15 || !days || days.includes(D.weekday(d)))) return d; } };
+  /** Ligger gangen før på samme aftale allerede den dag (også hvis den er udført)? */
+  let byAg = null; const before = (v, d) => { if (!byAg) { byAg = new Map(); for (const x of db.visits) { const l = byAg.get(x.agreementId); l ? l.push(x) : byAg.set(x.agreementId, [x]); } }
+    return !!v.agreementId && byAg.get(v.agreementId).some((x) => x !== v && x.plannedDate === d && x.rhythmDate < v.rhythmDate && x.status !== 'aflyst' && x.status !== 'forgaeves'); };
   for (const v of db.visits) {
     if (!movableVisit(v) || v.plannedDate < todayIso || free.has(v.routeId)) continue; // fri rute: datoerne sættes frit
     if (D.heldVisit(v, closed)) continue; const days = L.days(v);
@@ -1649,6 +1652,7 @@ export function replanHolidays(db, todayIso, level = null) {
     if (level?.fromIso && v.lvl && b < level.fromIso && b >= from) delete v.lvl; // skulle have været kørt før startdatoen: som planlagt
     let p = addOpen(b, v.lvl || 0, closed); if (days && p < from) p = L.base(v, from);
     if (p < todayIso) p = D.nextWorkday(v.plannedDate, closed); // et kommende besøg lægges aldrig tilbage i fortiden
+    if (p < from && before(v, p)) p = reopen(v, days, p); // en lukkedag, der er gået, er fjernet: ikke tilbage oven i gangen før, som ligger fast i dag eller næste arbejdsdag
     if (p !== v.plannedDate) { v.plannedDate = p; n++; }
   }
   if (level) n += levelDays(db, todayIso, level);
@@ -1922,3 +1926,10 @@ export function searchCustomers(db, text) {
 }
 /** Kunder, "Vælg alle viste" må tage med: aldrig dem, der kun er fundet på opgaven, for massehandlinger (rute, pris) gælder alle kundens aftaler. */
 export const bulkIds = (found) => [...found].filter(([, x]) => x.own).map(([id]) => id);
+/** Aktive faste aftaler med tagrender, som optimeringen regner med som eget arbejde, fordi de ligger på en rute, der ikke er sat til "udføres af en anden". Den længste først.
+ *  Tom, når ingen rute er tagrenderute: så udfører firmaet dem selv, og der er intet at advare om. */
+export function guttersOutside(db, ignoreRouteIds = []) {
+  const ign = new Set(ignoreRouteIds); if (!ign.size && !db.routes.some((r) => /tagrende/i.test(r.name || ''))) return [];
+  const gone = new Set(db.customers.filter((c) => c.deleted).map((c) => c.id));
+  return db.agreements.filter((a) => a.active && !a.oneOff && /tagrende/i.test(a.service || '') && !gone.has(a.customerId) && !ign.has(a.routeId)).sort((a, b) => (b.durationMin ?? 15) - (a.durationMin ?? 15));
+}
