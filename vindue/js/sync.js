@@ -132,12 +132,18 @@ function mergeInvoice(L, Sv) {
   const note = (rl === rs ? `begge "${L.status}" – enhedens ændring vinder` : `faktura: "${win.status}" vinder over "${other.status}"`) + (alt.length ? ` – FLERE FAKTURANUMRE: ${[d.invoiceNumber, ...alt].join(', ')}` : '');
   return canon(d) === canon(Sv) ? { take: 'server', note } : { take: canon(d) === canon(L) ? 'local' : 'merge', data: d, deleted: false, note };
 }
-/** Lønkørsler findes kun som stempler på besøgene: uanset hvilken version der vinder, beholdes stemplerne fra begge. Passer beløbet ikke længere, giver det en modpost. */
+/**
+ * Lønkørsler findes kun som stempler på besøgene, ældste først, og hvert stempel bygger på det forrige. Uanset hvilken version der vinder, beholdes den længste kæde, når den
+ * ene side blot er kommet længere end den anden. Passer beløbet ikke længere, giver det en modpost. Har to enheder afregnet hver for sig (en forgrening), må den ene kørsel
+ * ikke blive grundlag for den anden – det ville ændre beløbet i en kørsel, der allerede er eksporteret. Så gælder vinderens kæde, og den anden version står i konfliktloggen.
+ */
 function keepPay(m, local, server) {
   const L = local.deleted ? null : local.data, Sv = !server || server.deleted ? null : server.data; if (local.kind !== 'visit' || !L || !Sv) return m;
-  const win = m.take === 'server' ? Sv : m.data; const all = new Map([...payStamps(Sv), ...payStamps(L)].map((p) => [p.run, p])); if (all.size === payStamps(win).length) return m;
-  const xs = [...all.values()].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0)); const { payrollHist, ...rest } = win;
-  return { take: 'merge', data: { ...rest, payroll: xs.at(-1), ...(xs.length > 1 ? { payrollHist: xs.slice(0, -1) } : {}) }, deleted: false, note: m.note + ' (lønafregning beholdt)' };
+  const win = m.take === 'server' ? Sv : m.data, a = payStamps(win);
+  const [x, y] = [payStamps(L), payStamps(Sv)].sort((p, q) => q.length - p.length); // længste først
+  if (y.some((p, i) => p.run !== x[i].run)) return { ...m, note: m.note + ' – LØN AFREGNET PÅ TO ENHEDER SAMTIDIG: kun den ene kørsel står på besøget' };
+  if (a.length === x.length) return m; const { payrollHist, ...rest } = win;
+  return { take: 'merge', data: { ...rest, payroll: x.at(-1), ...(x.length > 1 ? { payrollHist: x.slice(0, -1) } : {}) }, deleted: false, note: m.note + ' (lønafregning beholdt)' };
 }
 export const resolveConflict = (local, server) => keepPay(resolve(local, server), local, server);
 function resolve(local, server) {
