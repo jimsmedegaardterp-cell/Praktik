@@ -42,7 +42,7 @@ test('godkend → kunde, kladde, bogført og sendt pr. mail; ingen dobbeltfaktur
   const [l] = await S.approveAndBook(db, admin, ids, api);
   assert.equal(l.status, 'bogført'); assert.equal(l.sentBy, 'Email'); assert.equal(c.economicNumber, 1234);
   const cust = st.customers[1234]; assert.equal(cust.zip, '9870'); assert.equal(cust.city, 'Sindal');
-  const draft = st.calls.find(([op]) => op === 'createInvoiceDraft')[1]; assert.equal(draft.reference, 'SV-' + l.id); assert.equal(draft.lines[0].productNumber, '1'); assert.match(draft.lines[0].description, /Sindal|vej|gade/i);
+  const draft = st.calls.find(([op]) => op === 'createInvoiceDraft')[1]; assert.equal(draft.reference, 'SV-' + l.id); assert.equal(draft.lines[0].productNumber, '1'); assert.doesNotMatch(draft.lines[0].description, /9\d{3} |20\d\d/, 'kun opgaven: adresse og dato står andre steder på fakturaen');
   assert.equal(st.booked[l.invoiceNumber].sendBy, 'Email');
   // samme besøg igen → intet nyt
   const again = await S.approveAndBook(db, admin, ids, api); assert.equal(again.length, 0);
@@ -144,7 +144,7 @@ test('fakturatekst: aftalens tekst bruges på fakturalinjen, ellers opgaven', as
   ag.invoiceText = 'Vinduespolering udvendig';
   assert.equal(S.invoiceTextFor(db, v), 'Vinduespolering udvendig');
   await S.approveAndBook(db, admin, ids, api);
-  assert.match(st.calls.find(([op]) => op === 'createInvoiceDraft')[1].lines[0].description, /^Vinduespolering udvendig – /);
+  assert.match(st.calls.find(([op]) => op === 'createInvoiceDraft')[1].lines[0].description, /^Vinduespolering udvendig($| – )/);
   ag.invoiceText = ''; assert.equal(S.invoiceTextFor(db, v), ag.service);
 });
 
