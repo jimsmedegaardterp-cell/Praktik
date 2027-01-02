@@ -543,16 +543,23 @@ export function paperInvoice(db, v) {
 }
 
 /** Besked på fakturaen (c.invoiceNote = { text, every }). Står på betalerens kort, fordi det er betaleren, der får fakturaen. 250 tegn er serverfunktionens grænse. */
-export const NOTE_MAX = 250; const noteOf = (c) => (c?.invoiceNote?.text ? c.invoiceNote : null);
+export const NOTE_MAX = 250;
+/** Beskeden, som den næste faktura får. "Kun næste" tilhører den første faktura, der tager den (claim) – også hvis svaret fra e-conomic går tabt, eller fakturaen
+ *  fejler og prøves igen. Bliver den faktura afløst, slettet eller krediteret, så besøgene kan faktureres igen, er beskeden ledig igen. */
+export function activeNote(db, c) {
+  const n = c?.invoiceNote; if (!n?.text) return null; if (n.every || !n.claim) return n;
+  const l = db.invoiceLinks.find((x) => x.id === n.claim); return !l || l.status === 'erstattet' || D.isReleased(l) ? n : null;
+}
 export function setInvoiceNote(db, user, customerId, text, every) {
   require_(user, 'customer.edit'); const c = db.customers.find((x) => x.id === customerId && !x.deleted); if (!c) throw new Error('Kunden findes ikke længere');
   const t = String(text || '').replace(/\s+/g, ' ').trim(); if (t.length > NOTE_MAX) throw new Error(`Beskeden må højst være ${NOTE_MAX} tegn (den er ${t.length})`);
   if (t) c.invoiceNote = { text: t, every: !!every }; else delete c.invoiceNote; audit(db, user.id, 'customer.invoiceNote', c.id, { set: !!t, every: !!every });
 }
-/** Det, kunden skylder på bogførte fakturaer fra appen, og hvor meget der er forfaldet. Fakturaer i SkvizBiz er ikke med. */
+/** Ikke betalt på bogførte fakturaer fra appen, efter e-conomics seneste svar. unknown = fakturaer, hvis betaling aldrig er oplyst; asOf = den ældste dag, status er hentet. SkvizBiz er ikke med. */
 export function balanceOf(db, customerId, todayIso) {
-  const open = db.invoiceLinks.filter((l) => !l.archived && l.customerId === customerId && l.status === 'bogført' && l.payment !== 'betalt'); const sum = (xs) => D.round2(xs.reduce((s, l) => s + D.invoiceRemainder(l), 0));
-  return { open: sum(open), overdue: sum(open.filter((l) => l.dueDate && l.dueDate < todayIso)), n: open.length };
+  const all = db.invoiceLinks.filter((l) => !l.archived && l.customerId === customerId && l.status === 'bogført' && l.payment !== 'betalt'); const sum = (xs) => D.round2(xs.reduce((s, l) => s + D.invoiceRemainder(l), 0));
+  const open = all.filter((l) => l.payment && l.statusAt), rest = all.filter((l) => !(l.payment && l.statusAt));
+  return { open: sum(open), overdue: sum(open.filter((l) => l.dueDate && l.dueDate < todayIso)), n: open.length, asOf: open.map((l) => l.statusAt).sort()[0] || null, unknown: sum(rest), nUnknown: rest.length };
 }
 async function pushDraft(db, user, link, economic) {
   const c = db.customers.find((x) => x.id === link.customerId);
@@ -570,7 +577,7 @@ async function pushDraft(db, user, link, economic) {
     // linjerne skal svare præcis til de opgaver, der er reserveret: er besøget ændret siden første forsøg (synk), sendes intet
     const have = link.visitIds.flatMap((id) => (db.visits.find((v) => v.id === id)?.extras || []).map((x) => x?.rid).filter(Boolean)); if ([...new Set(have)].sort().join() !== [...link.rids].sort().join()) throw new Error('Ekstraopgaverne på besøget er ændret, siden fakturaen blev forsøgt oprettet – synkronisér, og prøv igen');
     Object.assign(link, { vatFree: D.isVatFree(c), vatZone: economic.zoneFor?.(c) ?? null }); // efter opslaget: en kladde, der allerede findes, beholder sin egen moms og zone
-    link.heading ??= noteOf(c)?.text || ''; // ligger fast på fakturaen: et genforsøg skal sende præcis det samme
+    if (link.heading == null) { const n = activeNote(db, c); link.heading = n?.text || ''; if (n && !n.every) n.claim = link.id; } // ligger fast på fakturaen: et genforsøg skal sende præcis det samme
     await ensureCustomer(db, user, c, economic, addr);
     const dates = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at?.slice(0, 10)).filter(Boolean).sort();
     const create = () => economic.createDraftInvoice({ idempotencyKey: link.id, visitIds: [...link.visitIds, ...link.rids.map((x) => 'ekstra:' + x)], customerExternalId: c.economicNumber, lines,
@@ -593,8 +600,6 @@ async function pushDraft(db, user, link, economic) {
     Object.assign(link, { status: 'kladde', draftNumber, error: null, total, ...(gross ? { gross } : {}) });
     // en anden enhed nåede det lige før: kladden kan gælde en ældre registrering. Kun et udtrykkeligt found: false fra serveren OG det ventede beløb beviser, at den er ny
     const mismatch = net != null && Math.abs(net - total) > 0.005 * lines.length + 0.005; if (mismatch || (economic.real ? res.found !== false : res.found)) adopt(db, link, res);
-    const nu = db.customers.find((x) => x.id === link.customerId); // synk kan have udskiftet posten imens
-    if (!res.found && link.heading && nu?.invoiceNote && !nu.invoiceNote.every && nu.invoiceNote.text === link.heading) delete nu.invoiceNote; // kun næste faktura: brugt
     audit(db, user.id, res.found ? 'invoice.draftFound' : 'invoice.draft', link.id, { draftNumber });
   } catch (e) {
     if (e instanceof CouplingNeeded) { Object.assign(link, { status: 'kobling', error: e.message }); audit(db, user.id, 'invoice.coupling', link.id, {}); return link; }
@@ -811,11 +816,11 @@ export async function syncPayments(db, economic, user) {
   if (economic.getStatuses && open.length) {
     for (let i = 0; i < open.length; i += 100) { const part = open.slice(i, i + 100); const st = await economic.getStatuses(part.map((l) => l.invoiceNumber));
       for (const l of part) { const s = st[l.invoiceNumber]; if (!s || s.error) { l.error = s?.error || 'Ukendt faktura'; continue; }
-        Object.assign(l, { error: null, remainder: s.remainder, gross: s.gross, dueDate: s.dueDate || l.dueDate, payment: s.remainder <= 0 ? 'betalt' : s.remainder < s.gross ? 'delvis' : 'åben' }); } }
+        Object.assign(l, { statusAt: D.dkDate(Date.now()), error: null, remainder: s.remainder, gross: s.gross, dueDate: s.dueDate || l.dueDate, payment: s.remainder <= 0 ? 'betalt' : s.remainder < s.gross ? 'delvis' : 'åben' }); } }
     return;
   }
   for (const l of open) {
-    try { const s = await economic.getInvoiceStatus(l.invoiceNumber); l.payment = s.status; l.remainder = s.remainder; l.gross = s.gross; } catch (e) { l.error = e.message; }
+    try { const s = await economic.getInvoiceStatus(l.invoiceNumber); l.statusAt = D.dkDate(Date.now()); l.payment = s.status; l.remainder = s.remainder; l.gross = s.gross; } catch (e) { l.error = e.message; }
   }
 }
 

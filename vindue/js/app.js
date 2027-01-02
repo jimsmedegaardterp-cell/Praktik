@@ -268,8 +268,9 @@ function kundekort(c) {
       ${S.billingText(c.billing) && !c.billTo ? `<div class="small" style="margin-top:4px">🧾 Faktura sendes til: ${c.billing.name ? esc(c.billing.name) + ', ' : ''}${esc(S.billingText(c.billing))}</div>` : ''}
       ${c.billTo && cust(c.billTo) ? `<div class="small" style="margin-top:4px">💳 Faktureres via: <a href="#" data-cust="${c.billTo}">${esc(cust(c.billTo).name)}</a></div>` : ''}
       ${(() => { const kids = db.customers.filter((x) => x.billTo === c.id && !x.deleted); return kids.length ? `<div class="small" style="margin-top:4px">💳 Betaler for ${kids.length}: ${kids.slice(0, 12).map((k) => `<a href="#" data-cust="${k.id}">${esc(k.name)}</a>`).join(', ')}${kids.length > 12 ? ' …' : ''}</div>` : ''; })()}
-      ${c.invoiceNote?.text ? `<div class="small" style="margin-top:4px">🧾 Besked på ${c.invoiceNote.every ? 'alle fakturaer' : 'næste faktura'}: <i>${esc(c.invoiceNote.text)}</i></div>` : ''}
-      ${isAdmin() ? (() => { const b = S.balanceOf(db, c.id, t); return b.n ? `<div style="margin-top:4px">💰 Skylder <b>${kr(b.open)}</b>${b.overdue ? ` · <b style="color:var(--bad)">forfaldent ${kr(b.overdue)}</b>` : ''} <span class="small mute">(${b.n} faktura${b.n > 1 ? 'er' : ''} fra appen)</span></div>` : ''; })() : ''}
+      ${(() => { const n = S.activeNote(db, c); return n ? `<div class="small" style="margin-top:4px">🧾 Besked på ${n.every ? 'alle fakturaer' : 'næste faktura'}: <i>${esc(n.text)}</i></div>` : ''; })()}
+      ${isAdmin() ? (() => { const b = S.balanceOf(db, c.id, t); return (b.n ? `<div style="margin-top:4px">💰 Ikke betalt: <b>${kr(b.open)}</b>${b.overdue ? ` · <b style="color:var(--bad)">forfaldent ${kr(b.overdue)}</b>` : ''} <span class="small mute">(${b.n} faktura${b.n > 1 ? 'er' : ''} fra appen · e-conomic pr. ${fmt(b.asOf)})</span></div>` : '')
+        + (b.nUnknown ? `<div class="small mute">❔ ${b.nUnknown} faktura${b.nUnknown > 1 ? 'er' : ''} (${kr(b.unknown)}) uden hentet betalingsstatus – tryk "Hent betalingsstatus" under Fakturering</div>` : ''); })() : ''}
       ${c.rememberNext ? `<div class="warnbox">Husk næste gang: ${esc(c.rememberNext)}</div>` : ''}
       ${S.missedExtras(db).filter((m) => m.customerId === c.id).map((m) => `<div class="warnbox">⏰ Ekstraopgave: ${missedTxt(m)}${missedForget(m)}</div>`).join('')}
       ${(() => { const f = flagsOf(c); return f.length ? `<div class="warnbox">⚑ Tjek: ${esc(f.join(' · '))} ${adrFix(c).map(({ g }) => `<button class="small" data-act="agrAddr" data-id="${g.id}">📍 Flyt "${esc(g.service)}" til egen adresse</button> `).join('')}<button class="small" data-act="flagOk" data-id="${c.id}">✓ Det er i orden</button></div>` : ''; })()}
@@ -807,7 +808,7 @@ function adrFix(c) {
     return !(a?.street || '').toLowerCase().includes(name); }); }
 const num = (x) => (x === '' || x == null || !Number.isFinite(+x) ? null : +x);
 async function geoIfMissing(a) {
-  if (a.lat != null || !db.settings.googleKey || !a.street) return;
+  if (a.lat != null || !db.settings.googleKey || !PL.hasHouseNo(a.street)) return; // uden husnummer ville Google svare med midten af vejen
   try { const [p] = await DP.googleGeocode(db.settings.googleKey, [a.street], fetch, () => {}); if (p) { a.lat = p.lat; a.lng = p.lng; } } catch { /* hentes senere under Admin */ }
 }
 /** Adressefelt med forslag fra Google mens man skriver. Valgt forslag udfylder også koordinater (skjulte felter lat/lng). */
@@ -826,7 +827,7 @@ function wireAddr(root) {
     const show = () => { list.innerHTML = items.map((x, i) => `<button type="button" class="${i === hi ? 'hi' : ''}" data-i="${i}"><b>${esc(x.main)}</b> <span class="small mute">${esc(x.sub)}</span></button>`).join(''); list.hidden = !items.length; };
     const pick = async (i) => { const x = items[i]; if (!x) return; close(); inp.value = x.text; st.innerHTML = '<span class="mute">Henter …</span>';
       try { const d = await PL.details(key, x.id, session);
-        if (!PL.hasHouseNo(d.street || x.text)) { inp.value = x.main + ' '; inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); st.innerHTML = '<span class="warn-t">Husnummer mangler – skriv det efter vejnavnet, og vælg fra listen</span>'; session = PL.newSession(); return; } // kun vejen: koordinaterne ville være midt på den
+        if (!(d.houseNo ?? PL.hasHouseNo(d.street || x.text))) { inp.value = x.main + ' '; inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); st.innerHTML = '<span class="warn-t">Husnummer mangler – skriv det efter vejnavnet, og vælg fra listen</span>'; session = PL.newSession(); return; } // kun vejen: koordinaterne ville være midt på den
         inp.value = d.street || x.text; lat.value = d.lat ?? ''; lng.value = d.lng ?? ''; st.innerHTML = d.lat != null ? '<span class="ok-t">✓ Adresse fundet hos Google</span>' : ''; }
       catch (e) { st.innerHTML = `<span class="warn-t">${esc(e.message)}</span>`; }
       session = PL.newSession(); };
@@ -853,7 +854,7 @@ function addressDialog(id) {
     if (!moved) return; a.street = street; a.lat = num(f.lat); a.lng = num(f.lng); await geoIfMissing(a);
     for (const [day, dp] of Object.entries(db.dayPlans || {})) if (db.visits.some((v) => v.addressId === a.id && v.plannedDate === day)) { delete dp.legs; delete dp.legsFor; }
     S.audit(db, ui.user.id, 'address.edit', a.id, { from, to: street });
-    toast(a.lat == null ? 'Adressen er rettet – men Google kunne ikke finde den (mangler koordinater)' : 'Adressen er rettet'); });
+    toast(a.lat == null ? `Adressen er rettet – men mangler koordinater (${PL.hasHouseNo(a.street) ? 'Google kunne ikke finde den' : 'intet husnummer'})` : 'Adressen er rettet'); });
 }
 function addrDelDialog(id) {
   const a = addr(id); if (!a) return; const others = db.addresses.filter((x) => x.customerId === a.customerId && x.id !== a.id && !x.archived);
@@ -2438,7 +2439,7 @@ document.addEventListener('click', async (e) => {
         document.getElementById('dlg').close(); return customerForm(null, { street: np.street, lat: np.lat, lng: np.lng, routeId: x.r.id, afterAddressId: after?.id || null, afterName: after ? cust(after.customerId)?.name : null, durationMin: dur }); }
       case 'editCustomer': return customerForm(cust(id));
       case 'newTask': return taskDialog(id);
-      case 'invNote': { const p = S.payerOf(db, cust(id)); const n = p.invoiceNote || {}; return openDlg(`<h2>Besked på faktura – ${esc(p.name)}</h2>${p.id !== id ? `<p class="small">💳 ${esc(cust(id).name)} faktureres via ${esc(p.name)}, så beskeden kommer på deres fakturaer.</p>` : ''}<label style="display:block"><span>Besked (højst ${S.NOTE_MAX} tegn, tom = ingen)</span><textarea name="text" maxlength="${S.NOTE_MAX}" rows="3" style="width:100%;box-sizing:border-box">${esc(n.text || '')}</textarea></label>
+      case 'invNote': { const p = S.payerOf(db, cust(id)); const n = S.activeNote(db, p) || {}; return openDlg(`<h2>Besked på faktura – ${esc(p.name)}</h2>${p.id !== id ? `<p class="small">💳 ${esc(cust(id).name)} faktureres via ${esc(p.name)}, så beskeden kommer på deres fakturaer.</p>` : ''}<label style="display:block"><span>Besked (højst ${S.NOTE_MAX} tegn, tom = ingen)</span><textarea name="text" maxlength="${S.NOTE_MAX}" rows="3" style="width:100%;box-sizing:border-box">${esc(n.text || '')}</textarea></label>
         <label><input type="radio" name="every" value="" ${n.every ? '' : 'checked'}> Kun på den næste faktura</label> <label><input type="radio" name="every" value="1" ${n.every ? 'checked' : ''}> På alle fakturaer</label><p class="small mute">Kommer på nye kladder. Kladder, der allerede er lavet, ændres ikke.</p>`,
         (f) => { S.setInvoiceNote(db, ui.user, p.id, f.text, !!f.every); save(); toast(f.text.trim() ? 'Beskeden er gemt' : 'Ingen besked på fakturaen'); }); }
       case 'addAddress': return openDlg(`<h2>Ny adresse</h2>${addrField({})}<label><span>Adgangsforhold</span><input name="access"></label>`, async (f) => {
