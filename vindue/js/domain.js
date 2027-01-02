@@ -87,6 +87,12 @@ export function rhythmStart(iso, extraClosed = []) { return !SHIFT_FROM || iso <
  */
 /** Kundens ugedage, eller null, når alle hverdage er i orden. */
 export const wishDays = (c) => { const d = [...new Set(c?.wish?.days || [])].filter((x) => Number.isInteger(x) && x >= 0 && x < 5).sort(); return d.length && d.length < 5 ? d : null; };
+/** Klokkeslæt "8:00" ↔ minutter efter midnat (null = ikke et klokkeslæt). */
+export const clockMin = (s) => { const m = /^(\d{1,2}):(\d{2})$/.exec(String(s ?? '').trim()); return m && +m[1] < 24 && +m[2] < 60 ? +m[1] * 60 + +m[2] : null; };
+export const clockText = (min) => { const m = Math.round(min); return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}`; };
+/** Tidsrummet, kunden vil have besøg i (ankomst): { from, to } i minutter, hvor den ene kan være null. null = hele dagen. */
+export const wishTime = (c) => { const from = clockMin(c?.wish?.from), to = clockMin(c?.wish?.to); return (from == null && to == null) || (from != null && to != null && to < from) ? null : { from, to }; };
+export const wishTimeText = (w) => (!w ? '' : w.from != null && w.to != null ? `kl. ${clockText(w.from)}-${clockText(w.to)}` : w.from != null ? `efter kl. ${clockText(w.from)}` : `før kl. ${clockText(w.to)}`);
 /** Nærmeste åbne dag til p på en af ugedagene, tidligst `min`. */
 export function nearestDay(p, days, extraClosed = [], min = '') {
   for (let n = 0; n < 90; n++) for (const d of n ? [addDays(p, n), addDays(p, -n)] : [p]) if (d >= min && days.includes(weekday(d)) && !isClosedDay(d, extraClosed)) return d;
