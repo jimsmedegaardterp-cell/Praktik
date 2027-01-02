@@ -90,3 +90,16 @@ test('lav nu: melder synk "ok", men opgaven ikke står på serveren (eller i en 
   const w = now_({ economic: () => new EconomicApi(w.call, w.db.settings.economic) }); assert.match((await w.run()).queued, /serveren/); assert.equal(w.posts(), 0, 'uden adgang til serverens kopi');
   assert.equal((await t.run()).link.status, 'kladde', 'næste forsøg, når opgaven er på serveren');
 });
+
+test('slet en opgave fra køen: registreringen fortrydes gennem låsen, og opgave og aftale forsvinder – også efter en slettet kladde', async () => {
+  for (const drafted of [false, true]) { const t = setup(); const nv = t.db.visits.length, na = t.db.agreements.length; const v = t.task(); const rows = new Map();
+    const eco = new EconomicApi(t.call, t.db.settings.economic, { call: async (fn, a) => t.rest.lock[fn](a), visit: async (id) => rows.get(id) || null }); const undo = () => S.undoReserved(t.db, admin, v.id, { economic: eco, send: async () => true });
+    assert.throws(() => S.dropTask(t.db, admin, v.id), /fortryd registreringen/);
+    if (drafted) { const [l] = await S.approveAndBook(t.db, admin, [v.id], eco); await assert.rejects(undo(), /på en faktura/); delete t.rest.st.drafts[l.draftNumber]; await S.releaseDraft(t.db, admin, l.id, eco); }
+    await undo(); assert.throws(() => S.dropTask(t.db, { id: 'm', role: 'employee' }, v.id), /Ingen adgang/); assert.equal(S.dropTask(t.db, admin, v.id), true); assert.deepEqual([t.db.visits.length, t.db.agreements.length, S.billableQueue(t.db).length], [nv, na, 0]);
+    await assert.rejects(t.call('createInvoiceDraft', { reference: 'SV-gammel', visitIds: [v.id], customerNumber: 1, lines: [{ description: 'x', quantity: 1, unitNetPrice: 1 }], settings: t.db.settings.economic, idem: 'g', knowsFound: true }).then((r) => { if (r.state) throw new Error(r.state); }), /conflict/, 'en enhed, der ikke har hørt det, kan ikke fakturere den');
+    await S.syncPayments(t.db, eco, admin); assert.equal(Object.keys(t.rest.st.drafts).length, 0); }
+});
+test('et fast besøg slettes aldrig af dropTask', () => {
+  const t = setup(); const n = t.db.visits.length; assert.equal(S.dropTask(t.db, admin, t.v.id), false); assert.equal(t.db.visits.length, n);
+});
