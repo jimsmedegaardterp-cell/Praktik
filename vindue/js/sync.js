@@ -55,7 +55,7 @@ export function scoper(db, todayIso = new Date().toISOString().slice(0, 10)) {
 export function toRecords(db, todayIso) {
   const out = []; const sc = scoper(db, todayIso);
   const push = (kind, id, data) => out.push({ kind, id, data, emps: sc(kind, data, id) });
-  for (const [col, kind] of Object.entries(LISTS)) for (const x of db[col] || []) if (x?.id != null && !(kind === 'payrun' && x.lost && !x.void)) push(kind, String(x.id), x);
+  for (const [col, kind] of Object.entries(LISTS)) for (const x of db[col] || []) if (x?.id != null && !(kind === 'payrun' && x.lost)) push(kind, String(x.id), x);
   for (const [col, kind] of Object.entries(MAPS)) for (const [k, v] of Object.entries(db[col] || {})) if (v != null) push(kind, k, v);
   for (const b of db.imports || []) push(IMPORT_KIND, String(b.batchId), b);
   push('settings', 'main', { settings: db.settings || {}, templates: db.templates || {}, closedDays: db.closedDays || [], closedInfo: db.closedInfo || {} });
@@ -159,8 +159,7 @@ function resolve(local, server) {
   const L = local.deleted ? null : local.data; const Sv = !server || server.deleted ? null : server.data;
   if (!Sv && !L) return { take: 'server', note: 'slettet begge steder' };
   // en lønkørsel er eksporteret og ændres aldrig: serverens gælder (kun "ryd kundedata" tømmer den)
-  // er en mistet kørsel opgivet (void + lost), vinder en rigtig kopi alligevel, hvis den dukker op
-  if (local.kind === 'payrun') return Sv && !(Sv.lost && !L?.lost) && (!L?.void || L.lost) ? { take: 'server', note: 'lønkørslen findes allerede' } : { take: 'local', data: L, deleted: false, note: 'lønkørslen er beholdt' };
+  if (local.kind === 'payrun') return Sv && !L?.void ? { take: 'server', note: 'lønkørslen findes allerede' } : { take: 'local', data: L, deleted: false, note: 'lønkørslen er beholdt' };
   if (local.kind === 'visit') {
     if (undoes(L, Sv)) return { take: 'local', data: { ...L, history: mergeHistory(Sv.history, L.history) }, deleted: false, note: `registreringen "${Sv.status}" er fortrudt af admin` };
     if (undoes(Sv, L)) return { take: 'server', note: `registreringen "${L.status}" er fortrudt af admin` };
@@ -369,9 +368,8 @@ export class SyncEngine {
     const local = new Map(toRecords(db).map((r) => [key(r), hash(r.data)]));
     const settingsAfter = (d) => { const t = applyRecords({ settings: db.settings, templates: db.templates, closedDays: db.closedDays, closedInfo: db.closedInfo }, [{ kind: 'settings', id: 'main', data: d }]);
       return hash({ settings: t.settings || {}, templates: t.templates || {}, closedDays: t.closedDays || [], closedInfo: t.closedInfo || {} }); };
-    const haveRun = new Set((db.payRuns || []).filter((x) => !x.lost).map((x) => x.id)); // en rigtig kopi overskrives ikke af en opgivet kørsel
     // indstillinger flettes med lokale felter → kun "ny" hvis fletningen faktisk ændrer noget
-    const incoming = rows.filter((r) => (r.deleted ? local.has(key(r)) && r.kind !== 'payrun' : r.kind === 'payrun' && r.data?.lost && haveRun.has(r.id) ? false : r.kind === 'settings' ? settingsAfter(r.data) !== local.get(key(r)) : local.get(key(r)) !== hash(r.data)));
+    const incoming = rows.filter((r) => (r.deleted ? local.has(key(r)) && r.kind !== 'payrun' : r.kind === 'settings' ? settingsAfter(r.data) !== local.get(key(r)) : local.get(key(r)) !== hash(r.data)));
     if (full && this.role !== 'admin') {
       // afstemning: alt lokalt som serveren ikke (længere) viser denne medarbejder, fjernes – men usynkede ændringer og nye poster
       // (pending) bliver: de skrives bagefter; ses en post reelt ikke længere, gemmes ændringen i loggen ved skrivningen (pushCas)
@@ -395,7 +393,7 @@ export class SyncEngine {
     if (this.role === 'admin') for (const r of rows) { if (r.kind !== 'payrun' || local.has(key(r)) || !r.deleted || !/^loen-\d{6}$/.test(r.id)) continue;
       if (!(db.payRuns ||= []).some((x) => x.id === r.id)) db.payRuns.push({ id: r.id, seq: Number(r.id.slice(5)), lost: true }); } // ingen kopi her: nummeret er brugt, og der må ikke afregnes uden videre
     // en ældre version af appen kender ikke lønkørsler og skriver dem som slettet: den kopi, enheden har, lægges tilbage
-    if (this.role === 'admin' && rows.some((r) => r.kind === 'payrun' && ((r.deleted && local.has(key(r))) || (r.data?.lost && haveRun.has(r.id))))) this._dropped = true;
+    if (this.role === 'admin' && rows.some((r) => r.kind === 'payrun' && r.deleted && local.has(key(r)))) this._dropped = true;
     for (const r of rows0) if (!this.s.lastPull || r.updated_at > this.s.lastPull) this.s.lastPull = r.updated_at;
     if (!this.s.lastPull) this.s.lastPull = new Date(0).toISOString();
     return incoming.length;
