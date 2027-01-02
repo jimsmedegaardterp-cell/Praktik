@@ -83,6 +83,32 @@ test('fare 11: samme nummer og navn → kobles uden PUT; ændringer sendes kun e
   for (const k of ['customerGroup', 'vatZone', 'layout', 'paymentTerms']) assert.deepEqual(x[k], before[k], k);
 });
 
+const linked = (c, ean) => Object.assign(c, { economicNumber: 1234, economicSynced: true, economicAgreement: '1', ean });
+test('fare 11: EAN vises før afsendelse – ændret, ny, ens og tomt i appen', async () => {
+  const { db, rest, api, c } = setup(); const ean = async () => (await S.customerDiff(db, c, api)).filter((d) => d.label === 'EAN');
+  linked(c, '5790000000002'); rest.st.customers[1234] = other({ name: c.name, ean: '5790000000001' });
+  assert.deepEqual(await ean(), [{ label: 'EAN', from: '5790000000001', to: '5790000000002' }]);
+  delete rest.st.customers[1234].ean; assert.deepEqual(await ean(), [{ label: 'EAN', from: '', to: '5790000000002' }], 'e-conomic har intet EAN');
+  await S.pushCustomer(db, admin, c.id, api); assert.equal(rest.st.customers[1234].ean, '5790000000002'); assert.deepEqual(await ean(), []);
+  c.ean = ''; assert.deepEqual(await ean(), [], 'tomt felt i appen sletter intet');
+  await S.pushCustomer(db, admin, c.id, api); assert.equal(rest.st.customers[1234].ean, '5790000000002');
+});
+
+test('fare 11: alt, der ændres i e-conomic, er vist i forskellen først', async () => {
+  const { db, rest, api, c } = setup(); linked(c, '5790000000002');
+  Object.assign(c, { phone: '+4511111111', landline: '98000000', cvr: '12345678', billing: { address: 'Testvej 1', zipCity: '9800 Hjørring' } });
+  const before = other({ name: 'Gammelt Navn', address: 'Gammel 1', zip: '1000', city: 'Gammelby', mobilePhone: '1', telephoneAndFaxNumber: '2', corporateIdentificationNumber: '3', ean: '5790000000001' }); rest.st.customers[1234] = before;
+  const diff = await S.customerDiff(db, c, api); await S.pushCustomer(db, admin, c.id, api); const after = rest.st.customers[1234];
+  const changed = Object.keys(after).filter((k) => JSON.stringify(after[k]) !== JSON.stringify(before[k])); assert.equal(changed.length, 9);
+  assert.deepEqual(diff.map((d) => [d.from, d.to]).sort(), changed.map((k) => [before[k], after[k]]).sort());
+});
+
+test('fare 11: ældre serverfunktion oplyser ikke EAN → vises som ukendt, ikke som tomt', async () => {
+  const { db, rest, call, c } = setup(); linked(c, '5790000000002'); rest.st.customers[1234] = other({ name: c.name, ean: '5790000000002' });
+  const old = new EconomicApi(async (op, p) => { const r = await call(op, p); if (op === 'findCustomer') delete r.byNumber?.ean; return r; }, db.settings.economic);
+  const d = (await S.customerDiff(db, c, old)).find((x) => x.label === 'EAN'); assert.match(d.from, /ukendt/); assert.equal(d.to, '5790000000002');
+});
+
 test('kunde ændret i en ældre app-version (economicSynced = false) → kobles igen via det gamle nummer, uden PUT', async () => {
   const { db, rest, api, v, c } = setup(); Object.assign(c, { customerNo: '', economicNumber: 42, economicSynced: false }); rest.st.customers[42] = other({ customerNumber: 42, name: c.name }); done(db, v);
   const [l] = await S.approveInvoices(db, admin, [v.id], api); assert.equal(l.status, 'kladde'); assert.equal(c.economicSynced, true); assert.equal(rest.st.drafts[1].customer.customerNumber, 42); assert.equal(rest.to('PUT', '/customers').length + rest.to('POST', '/customers').length, 0);

@@ -56,7 +56,8 @@ const sameName = (a: unknown, b: unknown) => normName(a) === normName(b);
 const MIN_APP = 165;
 /** Filtersyntaks: specialtegn escapes med $ (restdocs → "Escaping special characters"). */
 const filterText = (v: string) => encodeURIComponent(v.replace(/[$()*,[\]]/g, (ch) => '$' + ch));
-const pickCustomer = (c: any) => ({ customerNumber: c.customerNumber, name: c.name, address: c.address, zip: c.zip, city: c.city, email: c.email, mobilePhone: c.mobilePhone, phone: c.telephoneAndFaxNumber, cvr: c.corporateIdentificationNumber });
+const pickCustomer = (c: any) => ({ customerNumber: c.customerNumber, name: c.name, address: c.address, zip: c.zip, city: c.city, email: c.email, mobilePhone: c.mobilePhone, phone: c.telephoneAndFaxNumber, cvr: c.corporateIdentificationNumber,
+  ean: c.ean ?? '' }); // altid med: mangler feltet i svaret, ved appen, at serverfunktionen er ældre
 async function lookupCustomer(number: unknown, name: unknown) {
   let byNumber = null;
   if (number) { try { byNumber = pickCustomer(await eco(`/customers/${num(number, 'kundenummer')}`)); } catch (e) { if (!(e instanceof EcoError) || !/^e-conomic 404:/.test(e.message)) throw e; } }

@@ -526,7 +526,8 @@ export async function linkCustomer(db, user, customerId, { number, create } = {}
 export async function customerDiff(db, c, economic) {
   const { byNumber: e } = await economic.findCustomer({ number: Number(c.economicNumber), name: c.name }); if (!e) throw new Error(`Kundenr. ${c.economicNumber} findes ikke i e-conomic`);
   const { name, ...a } = billingAddress(db, c);
-  return [['Navn', e.name, c.name], ['Adresse', e.address, a.address], ['Postnr.', e.zip, a.zip], ['By', e.city, a.city], ['E-mail', e.email, c.email], ['Mobil', e.mobilePhone, c.phone], ['Telefon', e.phone, c.landline], ['CVR', e.cvr, c.cvr]]
+  return [['Navn', e.name, c.name], ['Adresse', e.address, a.address], ['Postnr.', e.zip, a.zip], ['By', e.city, a.city], ['E-mail', e.email, c.email], ['Mobil', e.mobilePhone, c.phone], ['Telefon', e.phone, c.landline], ['CVR', e.cvr, c.cvr],
+    ['EAN', e.ean ?? 'ukendt (ældre serverfunktion)', c.ean]] // alt, serverfunktionen sender (contactBody), skal stå her
     .filter(([, from, to]) => to && String(from ?? '').trim() !== String(to).trim()).map(([label, from, to]) => ({ label, from: from || '', to }));
 }
 /** Send appens kontaktoplysninger til e-conomic – kun når Jim udtrykkeligt vælger det. */
