@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import * as S from '../js/services.js';
 import * as D from '../js/domain.js';
 import { EconomicApi } from '../js/adapters.js';
+import { SyncEngine, MemoryBackend, resolveConflict } from '../js/sync.js';
+import { freshDb } from '../js/seed.js';
 import { setup as server, admin } from './helpers/economic-server.mjs';
 
 const nowIso = '2026-11-03T12:00:00.000Z';
@@ -91,32 +93,63 @@ test('lav nu: melder synk "ok", men opgaven ikke står på serveren (eller i en 
   assert.equal((await t.run()).link.status, 'kladde', 'næste forsøg, når opgaven er på serveren');
 });
 
-test('slet en opgave fra køen: registreringen fortrydes gennem låsen, og opgave og aftale forsvinder – også efter en slettet kladde', async () => {
-  for (const drafted of [false, true]) { const t = setup(); const nv = t.db.visits.length, na = t.db.agreements.length; const v = t.task(); const rows = new Map();
-    const eco = new EconomicApi(t.call, t.db.settings.economic, { call: async (fn, a) => t.rest.lock[fn](a), visit: async (id) => rows.get(id) || null }); const undo = () => S.undoReserved(t.db, admin, v.id, { economic: eco, send: async () => true });
-    assert.throws(() => S.dropTask(t.db, admin, v.id), /fortryd registreringen/);
-    if (drafted) { const [l] = await S.approveAndBook(t.db, admin, [v.id], eco); await assert.rejects(undo(), /på en faktura/); delete t.rest.st.drafts[l.draftNumber]; await S.releaseDraft(t.db, admin, l.id, eco); }
-    await undo(); assert.throws(() => S.dropTask(t.db, { id: 'm', role: 'employee' }, v.id), /Ingen adgang/); assert.equal(S.dropTask(t.db, admin, v.id), true); assert.deepEqual([t.db.visits.length, t.db.agreements.length, S.billableQueue(t.db).length], [nv, na, 0]);
-    await assert.rejects(t.call('createInvoiceDraft', { reference: 'SV-gammel', visitIds: [v.id], customerNumber: 1, lines: [{ description: 'x', quantity: 1, unitNetPrice: 1 }], settings: t.db.settings.economic, idem: 'g', knowsFound: true }).then((r) => { if (r.state) throw new Error(r.state); }), /conflict/, 'en enhed, der ikke har hørt det, kan ikke fakturere den');
-    await S.syncPayments(t.db, eco, admin); assert.equal(Object.keys(t.rest.st.drafts).length, 0); }
+/* ---- "Fjern valgte" i fakturakøen: to enheder med hver sin database, rigtig synk (sync.js), rigtig serverkode og efterlignet lås ---- */
+const clone = (x) => structuredClone(x); const TODAY = '2026-11-30', NEXT = '2026-12-31';
+async function two(over = {}) {
+  const t = setup(); const v = t.task({ price: 1000, employeeId: 'e2', pct: 35, ...over }); const srv = new MemoryBackend(); const dev = (db) => { const d = { db, net: true, lose: false }; const b = srv.as('admin');
+    const backend = { pull: async (...a) => { if (!d.net) throw new Error('intet net'); return b.pull(...a); }, pushCas: async (...a) => { if (!d.net) throw new Error('intet net'); const r = await b.pushCas(...a); if (d.lose) { d.net = false; throw new Error('svaret gik tabt'); } return r; } };
+    d.e = new SyncEngine({ backend, state: { orgId: 'o' }, role: 'admin' }); d.sync = () => d.e.sync(d.db).then(() => true, () => false); d.v = () => d.db.visits.find((x) => x.id === v.id); d.runs = () => S.payrollRuns(d.db).map((r) => r.totals.e2?.com);
+    d.lock = { call: async (fn, a) => t.rest.lock[fn](a), visit: async (id) => clone(srv.store.rows['o|visit/' + id]?.data || null) }; Object.defineProperty(d, 'eco', { get: () => new EconomicApi(t.call, db.settings.economic, d.lock) }); // som i appen: læses ved hvert kald (synk skifter indstillingerne ud)
+    d.drop = (send = d.sync) => S.undoReserved(d.db, admin, v.id, { economic: d.eco, send, reason: 'Fjernet fra fakturakøen', cancelTask: true }); d.bill = () => S.approveAndBook(d.db, admin, [v.id], d.eco); return d; };
+  const A = dev(t.db); assert.ok(await A.sync()); const B = dev(freshDb()); assert.ok(await B.sync()); const fresh = async () => { const d = dev(freshDb()); assert.ok(await d.sync()); return d; };
+  assert.equal(B.eco.agreement, '1', 'B er bekræftet til regnskabet og kan reelt fakturere'); return { t, v, A, B, fresh, warn: (d) => D.undoneInvoiced(d.db.visits, d.db.invoiceLinks).map((x) => x.id), drafts: () => Object.keys(t.rest.st.drafts).length };
+}
+test('fjern en opgave fra køen: fortrudt og aflyst i ét trin på alle enheder, også efter en slettet kladde, og en gammel enhed kan ikke fakturere den', async () => {
+  for (const drafted of [false, true]) { const s = await two({ employeeId: null }); s.t.db.vdraft = {};
+    if (drafted) { const [l] = await s.A.bill(); await assert.rejects(s.A.drop(), /på en faktura/); assert.equal(s.A.v().status, 'udfoert'); delete s.t.rest.st.drafts[l.draftNumber]; await S.releaseDraft(s.A.db, admin, l.id, s.A.eco); }
+    await s.A.drop(); assert.equal(s.A.v().status, 'aflyst'); assert.equal(S.billableQueue(s.A.db).length, 0); assert.equal(s.B.v().status, 'udfoert', 'B har ikke hørt det'); await s.B.bill(); assert.equal(s.drafts(), 0); await s.B.sync(); await s.A.sync();
+    for (const d of [s.A, s.B, await s.fresh()]) { assert.equal(d.v().status, 'aflyst'); assert.deepEqual(s.warn(d), []); } }
 });
-test('et fast besøg slettes aldrig af dropTask', () => {
-  const t = setup(); const n = t.db.visits.length; assert.equal(S.dropTask(t.db, admin, t.v.id), false); assert.equal(t.db.visits.length, n);
+test('fjern en opgave med ekstraarbejde: ingen påmindelse bagefter; et fast besøg bliver kun planlagt igen', () => {
+  const t = setup(); const p = t.task({ done: false }); const X = { text: 'Kvist', price: 50 }; S.registerVisit(t.db, admin, p.id, { result: 'udfoert', opId: 'p', extras: [X] }); S.undoRegistration(t.db, admin, p.id, { cancelTask: true }); assert.equal(t.db.visits.find((x) => x.id === p.id).status, 'aflyst'); assert.equal(S.missedExtras(t.db).length, 0); assert.equal(t.db.vdraft?.[p.id], undefined);
+  S.registerVisit(t.db, admin, t.v.id, { result: 'udfoert', opId: 'f' }); S.undoRegistration(t.db, admin, t.v.id, { cancelTask: true }); assert.equal(t.db.visits.find((x) => x.id === t.v.id).status, 'planlagt');
 });
-
-/** Opgave med 35 % provision (350 kr), afregnet i en lønkørsel. */
-function paid() { const t = setup(); const v = t.task({ price: 1000, employeeId: 'e2', pct: 35 }); const run = S.settlePayroll(t.db, admin, '2026-11-30'); assert.equal(run.totals.e2.com, 350);
-  t.eco = new EconomicApi(t.call, t.db.settings.economic, { call: async (fn, a) => t.rest.lock[fn](a), visit: async () => null }); return Object.assign(t, { id: v.id }); }
-test('lønafregnet opgave kan ikke slettes: afvises før noget ændres, og låsen slippes', async () => {
-  const t = paid(); const v = () => t.db.visits.find((x) => x.id === t.id); const snap = JSON.stringify(t.db); assert.match(S.dropBlock(v()), /afregnet/);
-  await assert.rejects(S.undoReserved(t.db, admin, t.id, { economic: t.eco, send: async () => true, guard: S.dropBlock }), /afregnet/); assert.equal(JSON.stringify(t.db), snap); assert.throws(() => S.dropTask(t.db, admin, t.id), /afregnet/); assert.equal(JSON.stringify(t.db), snap);
-  const [l] = await S.approveAndBook(t.db, admin, [t.id], t.eco); assert.equal(l.status, 'kladde', 'den kan stadig faktureres');
+test('B afregner lønnen, mens A venter på låsen: A afvises ud fra serverens kopi, intet er ændret, og låsen er sluppet', async () => {
+  const s = await two(); const call = s.A.lock.call; s.A.lock.call = async (fn, a) => { const r = await call(fn, a); if (fn === 'invoice_reserve') { S.settlePayroll(s.B.db, admin, TODAY); assert.ok(await s.B.sync()); } return r; };
+  const before = JSON.stringify(s.A.db); await assert.rejects(s.A.drop(), /lønnen er ændret/); assert.equal(JSON.stringify(s.A.db), before); s.A.lock.call = call; await s.A.sync();
+  for (const d of [s.A, s.B, await s.fresh()]) { assert.equal(d.v().status, 'udfoert'); assert.deepEqual(d.runs(), [350]); assert.equal(S.payrollPending(d.db, NEXT).length, 0); }
+  const [l] = await s.A.bill(); assert.equal(l.status, 'kladde', 'den kan stadig faktureres');
 });
-test('lønafregnes opgaven på en anden enhed, mens fortrydelsen venter på låsen, afvises den stadig', async () => {
-  const t = setup(); const v = t.task({ price: 1000, employeeId: 'e2', pct: 35 }); const eco = new EconomicApi(t.call, t.db.settings.economic, { call: async (fn, a) => { const r = t.rest.lock[fn](a); if (fn === 'invoice_reserve') S.settlePayroll(t.db, admin, '2026-11-30'); return r; }, visit: async () => null });
-  await assert.rejects(S.undoReserved(t.db, admin, v.id, { economic: eco, send: async () => true, guard: S.dropBlock }), /afregnet/); assert.equal(t.db.visits.find((x) => x.id === v.id).status, 'udfoert'); assert.equal(S.payrollRuns(t.db)[0].totals.e2.com, 350);
+test('lønnen afregnes på enheden selv (eller hentes ved synk), mens fortrydelsen venter på låsen: afvises, også når serverens kopi ikke viser det endnu', async () => {
+  const s = await two(); const call = s.A.lock.call; s.A.lock.call = async (fn, a) => { const r = await call(fn, a); if (fn === 'invoice_reserve') S.settlePayroll(s.A.db, admin, TODAY); return r; };
+  await assert.rejects(s.A.drop(), /lønnen er ændret/); assert.equal(s.A.v().status, 'udfoert'); assert.deepEqual(s.A.runs(), [350]);
 });
-test('den anviste vej – fortryd og aflys – bevarer lønkørslen og giver præcis én modpost', async () => {
-  const t = paid(); await S.undoReserved(t.db, admin, t.id, { economic: t.eco, send: async () => true }); assert.throws(() => S.dropTask(t.db, admin, t.id), /afregnet/, 'heller ikke efter fortrydelsen'); S.registerVisit(t.db, admin, t.id, { result: 'aflyst', opId: 'a', note: 'x', at: '2026-11-04T10:00:00Z' });
-  const p = S.payrollPending(t.db, '2026-12-31'); assert.equal(p.length, 1); const r = S.settlePayroll(t.db, admin, '2026-12-31'); assert.equal(r.totals.e2.com, -350); assert.equal(S.payrollPending(t.db, '2026-12-31').length, 0); assert.deepEqual(S.payrollRuns(t.db).map((x) => x.totals.e2.com).sort((a, b) => a - b), [-350, 350]);
+test('B afregner lønnen i det sidste øjeblik (efter kontrollen, før A skriver): kørslen består, og der kommer præcis én modpost', async () => {
+  const s = await two(); await s.A.drop(async () => { S.settlePayroll(s.B.db, admin, TODAY); assert.ok(await s.B.sync()); return s.A.sync(); }); await s.B.sync();
+  for (const d of [s.A, s.B, await s.fresh()]) { assert.equal(d.v().status, 'aflyst'); assert.deepEqual(d.runs(), [350]); const p = S.payrollPending(d.db, NEXT); assert.deepEqual(p.map((x) => x.com), [-350]); }
+  S.settlePayroll(s.A.db, admin, NEXT); await s.A.sync(); const f = await s.fresh(); assert.deepEqual(f.runs().sort((a, b) => a - b), [-350, 350]); assert.equal(S.payrollPending(f.db, '2027-12-31').length, 0);
+});
+test('B har afregnet, men synker først efter at A har fjernet opgaven: samme resultat', async () => {
+  const s = await two(); S.settlePayroll(s.B.db, admin, TODAY); await s.A.drop(); await s.B.sync(); await s.A.sync();
+  for (const d of [s.A, s.B, await s.fresh()]) { assert.equal(d.v().status, 'aflyst'); assert.deepEqual(d.runs(), [350]); assert.deepEqual(S.payrollPending(d.db, NEXT).map((x) => x.com), [-350]); }
+});
+test('afregnet opgave fjernes fra køen: kørslen består, og beløbet trækkes fra én gang', async () => {
+  const s = await two(); S.settlePayroll(s.A.db, admin, TODAY); await s.A.sync(); await s.A.drop(); const f = await s.fresh(); assert.equal(f.v().status, 'aflyst'); assert.deepEqual(f.runs(), [350]); assert.deepEqual(S.payrollPending(f.db, NEXT).map((x) => x.com), [-350]);
+});
+test('nettet ryger efter reservationen, og B fakturerer efter 601 sekunder: opgaven findes stadig, og fakturaen vises som forkert, når nettet er tilbage', async () => {
+  const s = await two(); let sent; await s.A.drop(async () => { s.A.net = false; return (sent = await s.A.sync()); }); assert.equal(sent, false); assert.equal(s.A.v().status, 'aflyst');
+  await s.B.bill(); assert.equal(s.drafts(), 0, 'låsen gælder stadig'); s.t.rest.st.now += 601e3; const l = await S.retryInvoice(s.B.db, admin, s.B.db.invoiceLinks[0].id, s.B.eco); assert.equal(l.status, 'kladde', l.error); assert.equal(s.drafts(), 1);
+  await s.B.sync(); s.A.net = true; await s.A.sync(); await s.B.sync(); for (const d of [s.A, s.B, await s.fresh()]) { assert.equal(d.v().status, 'aflyst'); assert.deepEqual(s.warn(d), [s.v.id]); }
+  s.B.db.settings.economic.autoBook = true; await S.bookInvoice(s.B.db, admin, l.id, s.B.eco); assert.equal(Object.keys(s.t.rest.st.booked).length, 0, 'bogføres ikke uafklaret');
+  s.t.rest.st.drafts = {}; await S.releaseDraft(s.A.db, admin, l.id, s.A.eco); assert.deepEqual(s.warn(s.A), [], 'afklaret, når kladden er slettet');
+});
+test('serveren fik fortrydelsen, men svaret gik tabt: B kan ikke fakturere, heller ikke efter 601 sekunder, og næste synk er uden konflikt', async () => {
+  const s = await two(); s.A.lose = true; let sent; await s.A.drop(async () => (sent = await s.A.sync())); assert.equal(sent, false); s.t.rest.st.now += 601e3; await s.B.bill(); assert.equal(s.drafts(), 0);
+  Object.assign(s.A, { net: true, lose: false }); assert.ok(await s.A.sync()); await s.B.sync(); for (const d of [s.A, s.B, await s.fresh()]) { assert.equal(d.v().status, 'aflyst'); assert.deepEqual(s.warn(d), []); } assert.equal(s.A.e.s.conflicts.length, 0);
+});
+test('synk: lønstempler fra begge sider beholdes, uanset hvem der vinder', () => {
+  const pay = (run, at) => ({ run, at, to: at, amounts: { e2: { base: 1, com: 1, pct: 1 } } }); const P = pay('p1', '2026-11-30'), Q = pay('p2', '2026-12-31'); const base = { id: 'v', status: 'udfoert', price: 1, completion: { opId: 'o', at: '1' }, history: [] }; const r = (l, s) => resolveConflict({ kind: 'visit', id: 'v', data: l }, { data: s }); const runs = (m, s) => D.payStamps(m.take === 'server' ? s : m.data).map((x) => x.run);
+  const other = { ...base, completion: { opId: 'x', at: '2' } }, plan = { ...base, status: 'planlagt', completion: null };
+  for (const [l, s] of [[base, base], [base, other], [plan, base], [base, plan], [plan, plan]]) for (const [pl, ps, want] of [[{}, { payroll: P }, ['p1']], [{ payroll: P }, {}, ['p1']], [{ payroll: P }, { payroll: P }, ['p1']], [{ payroll: P }, { payrollHist: [P], payroll: Q }, ['p1', 'p2']], [{ payroll: Q }, { payroll: P }, ['p1', 'p2']], [{}, {}, []]]) {
+    const a = { ...l, ...pl }, b = { ...s, ...ps }; const m = r(a, b); assert.deepEqual(runs(m, b), want, JSON.stringify([a, b])); assert.equal((m.take === 'server' ? b : m.data).status, (() => { const q = r(l, s); return (q.take === 'server' ? s : q.data).status; })(), 'samme vinder som uden løn'); }
 });

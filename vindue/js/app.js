@@ -1287,36 +1287,38 @@ async function freshSync() {
 }
 function undoDialog(id) {
   const v = db.visits.find((x) => x.id === id); const why = D.undoBlock(v, db.invoiceLinks); if (why) return alert(why);
-  const at = v.completion.at; const c = cust(v.customerId);
+  const key = S.regKey(v); const c = cust(v.customerId);
   openDlg(`<h2>↩ Fortryd "${esc(doneLabel(v))}" – ${esc(c.name)}</h2><p>${fmt(v.plannedDate)} · ${esc(v.service)} · ${kr(D.visitTotal(v))}</p>
     <p class="small">Besøget bliver planlagt igen og kan registreres på ny.${(v.extras || []).length ? ' Ekstraopgaverne beholdes på besøget.' : ''}${v.payroll ? ' Lønnen er afregnet, så beløbet trækkes fra ved næste afregning.' : ''}${v.completion.cashPaid ? ' <b>Den registrerede kontantbetaling slettes.</b>' : ''}</p>
     <label><span>Hvorfor? (valgfrit)</span><input name="reason" placeholder="Fx forkert tryk"></label>`, async (f) => {
-    const why = await undoNow(id, at, f.reason.trim() || 'Forkert tryk', { offline: true }); if (why) return why;
-    toast(`${c.name}: registreringen er fortrudt`);
+    const r = await undoNow(id, key, f.reason.trim() || 'Forkert tryk', { offline: true }); if (r.why) return r.why;
+    toast(`${c.name}: registreringen er fortrudt`); if (r.unsure) alert(r.unsure);
   }); document.querySelector('#dlgBody button[value=ok]').textContent = 'Fortryd registrering';
 }
-/** Fortryd registreringen `at`. → fejltekst, eller undefined når det er gjort */
-async function undoNow(id, at, reason, { offline = false, guard = () => null } = {}) {
-  const local = offline && S.neverLeft({ at, online: navigator.onLine, syncedAt: syncInfo.at, triedAt: syncInfo.tried }); // før forsøget på synk
-  const fresh = !local && await freshSync(); if (!fresh && !local) return 'Kræver net: appen skal først tjekke, om besøget er faktureret på en anden enhed.';
-  const now = db.visits.find((x) => x.id === id); if (now?.completion?.at !== at) return 'Besøget er ændret på en anden enhed imens. Luk, og se det igen.';
-  const no = guard(now); if (no) return no; // efter synk, og før noget ændres
-  const api = fresh && ecoReal() ? ecoApi() : null;
+const UNSURE = 'Det er gjort på denne enhed, men ikke bekræftet af serveren endnu. Det sendes, når der er net. Når en anden enhed at fakturere det inden da, vises det under Fakturering.';
+/** Fortryd den registrering, der blev vist (key = S.regKey, da dialogen blev åbnet). → { why } = intet er ændret, { unsure } = gjort her, men ikke bekræftet af serveren, {} = gjort */
+async function undoNow(id, key, reason, { offline = false, cancelTask = false } = {}) {
+  const at = db.visits.find((x) => x.id === id)?.completion?.at; const local = offline && !!at && S.neverLeft({ at, online: navigator.onLine, syncedAt: syncInfo.at, triedAt: syncInfo.tried }); // før forsøget på synk
+  const fresh = !local && await freshSync(); if (!fresh && !local) return { why: 'Kræver net: appen skal først tjekke, om besøget er faktureret på en anden enhed.' };
+  if (S.regKey(db.visits.find((x) => x.id === id)) !== key) return { why: 'Besøget eller lønnen er ændret på en anden enhed imens. Luk, og se det igen.' };
+  const api = fresh && ecoReal() ? ecoApi() : null; let sent = true;
   // rigtig fakturering: reservér besøget på serveren, så ingen anden enhed kan fakturere det. Uden net: registreringen er aldrig sendt, så ingen anden kender den
-  if (api?.lock) await S.undoReserved(db, ui.user, id, { reason, economic: api, guard, send: async () => { await save(); return freshSync(); } });
-  else { S.undoRegistration(db, ui.user, id, { reason }); save(); doSync(); }
+  if (api?.lock) await S.undoReserved(db, ui.user, id, { reason, economic: api, cancelTask, send: async () => { await save(); return (sent = await freshSync()); } });
+  else { S.undoRegistration(db, ui.user, id, { reason, cancelTask }); save(); doSync(); }
+  return sent ? {} : { unsure: UNSURE };
 }
-/** "Fjern valgte" i fakturakøen: enkelte opgaver slettes helt; faste besøg bliver planlagt igen. */
+/** "Fjern valgte" i fakturakøen: registreringen fortrydes. Enkelte opgaver aflyses i samme trin; faste besøg bliver planlagt igen. */
 function queueDropDialog(ids) {
-  const all = ids.map((id) => db.visits.find((v) => v.id === id)).filter((v) => v?.completion); const vs = all.filter((v) => !S.dropBlock(v)), stuck = all.filter((v) => S.dropBlock(v)); if (!all.length) return toast('Vælg først det, der skal fjernes');
-  const at = new Map(vs.map((v) => [v.id, v.completion.at])); const one = vs.filter((v) => v.oneOff), fixed = vs.filter((v) => !v.oneOff);
-  const li = (xs) => `<ul class="small">${xs.map((v) => `<li><b>${esc(cust(v.customerId)?.name)}</b> · ${fmt(v.completion.at.slice(0, 10))} · ${esc(v.service)} · ${kr(D.visitTotal(v))}${v.payroll && !v.oneOff ? ' · lønnen er afregnet og trækkes fra næste gang' : ''}${v.completion.cashPaid ? ' · <b>den registrerede kontantbetaling slettes</b>' : ''}</li>`).join('')}</ul>`;
-  openDlg(`<h2>${vs.length ? `Fjern ${vs.length} fra fakturakøen` : 'Kan ikke fjernes'}</h2>${one.length ? `<p><b>Slettes helt</b> (enkelte opgaver):</p>${li(one)}` : ''}${fixed.length ? `<p><b>Færdigmeldingen fortrydes</b> – besøget bliver planlagt igen og skal registreres på ny eller aflyses:</p>${li(fixed)}` : ''}${stuck.length ? `<p class="warn-t"><b>Fjernes ikke:</b> ${esc(S.dropBlock(stuck[0]))}.</p>${li(stuck)}` : ''}`, !vs.length ? null : async () => {
-    const bad = []; let n = 0;
-    for (const v of vs) { try { const why = await undoNow(v.id, at.get(v.id), 'Fjernet fra fakturakøen', { guard: S.dropBlock }); // frisk synk og lås pr. linje: nettet kan forsvinde undervejs
-        if (why) { bad.push(`${cust(v.customerId)?.name}: ${why}`); continue; } S.dropTask(db, ui.user, v.id); n++; } catch (e) { bad.push(`${cust(v.customerId)?.name}: ${e.message}`); } }
-    await save(); doSync(); toast(`${n} fjernet fra køen`); if (bad.length) alert(`${bad.length} blev ikke fjernet:\n\n${bad.join('\n')}`);
-  }, vs.length ? 'Annuller' : 'Luk'); const ok = document.querySelector('#dlgBody button[value=ok]'); if (!ok) return; ok.textContent = `${fixed.length ? 'Fjern' : 'Slet'} ${vs.length}`; ok.className = 'bad';
+  const vs = ids.map((id) => db.visits.find((v) => v.id === id)).filter((v) => v?.completion); if (!vs.length) return toast('Vælg først det, der skal fjernes');
+  const keys = new Map(vs.map((v) => [v.id, S.regKey(v)])); const one = vs.filter((v) => v.oneOff), fixed = vs.filter((v) => !v.oneOff); const name = (v) => cust(v.customerId)?.name || 'Ukendt kunde';
+  const li = (xs) => `<ul class="small">${xs.map((v) => `<li><b>${esc(name(v))}</b> · ${fmt(v.completion.at.slice(0, 10))} · ${esc(v.service)} · ${kr(D.visitTotal(v))}${v.payroll ? ' · lønnen er afregnet og trækkes fra næste gang' : ''}${v.completion.cashPaid ? ' · <b>den registrerede kontantbetaling slettes</b>' : ''}</li>`).join('')}</ul>`;
+  openDlg(`<h2>Fjern ${vs.length} fra fakturakøen</h2>${one.length ? `<p><b>Aflyses</b> (enkelte opgaver) – faktureres ikke, og står som aflyst på kunden:</p>${li(one)}` : ''}${fixed.length ? `<p><b>Færdigmeldingen fortrydes</b> – besøget bliver planlagt igen og skal registreres på ny eller aflyses:</p>${li(fixed)}` : ''}`, async () => {
+    const bad = [], unsure = []; let n = 0;
+    for (const v of vs) { try { const r = await undoNow(v.id, keys.get(v.id), 'Fjernet fra fakturakøen', { cancelTask: true }); // frisk synk og lås pr. linje: nettet kan forsvinde undervejs
+        if (r.why) bad.push(`${name(v)}: ${r.why}`); else if (r.unsure) unsure.push(name(v)); else n++; } catch (e) { bad.push(`${name(v)}: ${e.message}`); } }
+    await save(); doSync(); toast(`${n} fjernet fra køen`);
+    const msg = [bad.length && `${bad.length} blev ikke fjernet:\n\n${bad.join('\n')}`, unsure.length && `${unsure.length} er ikke bekræftet endnu: ${unsure.join(', ')}.\n${UNSURE}`].filter(Boolean); if (msg.length) alert(msg.join('\n\n'));
+  }); const ok = document.querySelector('#dlgBody button[value=ok]'); ok.textContent = `Fjern ${vs.length}`; ok.className = 'bad';
 }
 /** Slet en kunde: først det, der står i vejen (ufaktureret arbejde, åbne fakturaer), ellers en samlet bekræftelse. */
 function deleteCustomerDialog(id) {

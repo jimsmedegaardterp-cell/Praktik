@@ -162,17 +162,8 @@ export function addTask(db, user, { customerId, addressId, text, price, date, du
  * gennemført synk eller et synkforsøg siden (et forsøg kan være nået frem, selv om svaret gik tabt). Spørges ved trykket, ikke da dialogen blev åbnet.
  */
 export const neverLeft = ({ at, online, syncedAt, triedAt }) => !online && !!syncedAt && Date.parse(at) > Math.max(+syncedAt, +triedAt || 0);
-/** Lønkørslerne findes kun som stempler på besøgene: fjernes et besøg, der har været med i en lønkørsel, forsvinder både historikken og modregningen. */
-export const onPayroll = (v) => !!(v?.payroll || v?.payrollHist?.length);
-/** Hvorfor besøget ikke kan fjernes fra fakturakøen (null = det kan det). Faste besøg bliver kun planlagt igen og beholder deres stempler. */
-export const dropBlock = (v) => (v?.oneOff && onPayroll(v) ? 'Lønnen for opgaven er afregnet, så den kan ikke slettes. Åbn besøget i kalenderen, fortryd registreringen, og aflys det – så trækkes lønnen fra næste gang' : null);
-/** Slet en enkelt opgave helt (addTask). Er den registreret, skal registreringen være fortrudt først, så fakturalåsen kender til det. → true, når den er fjernet */
-export function dropTask(db, user, visitId) {
-  require_(user, 'agreement.edit'); const v = db.visits.find((x) => x.id === visitId); if (!v?.oneOff) return false; const why = dropBlock(v); if (why) throw new Error(why);
-  if (!isOpen(v)) throw new Error('Opgaven er registreret – fortryd registreringen først'); if (liveLinkOf(db, v.id)) throw new Error('Opgaven er på en faktura');
-  db.visits = db.visits.filter((x) => x !== v); if (db.vdraft) delete db.vdraft[v.id]; if (!db.visits.some((x) => x.agreementId === v.agreementId)) db.agreements = db.agreements.filter((a) => a.id !== v.agreementId);
-  audit(db, user.id, 'task.delete', v.id, { price: v.price, date: v.plannedDate }); return true;
-}
+/** Det, brugeren har set, da fortrydelsen blev valgt: registreringen og dens lønkørsler. Er en af dem ændret imens (synk, anden enhed), gælder valget ikke længere. */
+export const regKey = (v) => JSON.stringify([v?.completion?.at ?? null, D.payStamps(v).map((p) => p.run)]);
 /** Det, brugeren får at vide i dialogen: øve eller rigtig, kladde eller bogføring, hvem der betaler, og hvilket regnskab. Ændrer det sig (synk), gælder svaret ikke længere. */
 export function taskIntent(db, customerId, economic) {
   const c = db.customers.find((x) => x.id === customerId); const e = db.settings.economic || {}; const real = !!economic?.real;
@@ -206,8 +197,9 @@ async function invoiceTaskNow(db, user, task, { shown, economic, persist, sync }
 /** Som registerVisit, men en fejl (fx besøget er fjernet på en anden enhed) bliver til en konflikt, så resten af en samlet handling fortsætter. */
 export function tryRegister(db, user, visitId, payload) { try { return registerVisit(db, user, visitId, payload); } catch (e) { return { changed: false, conflict: e.message }; } }
 
-/** Fortryd en registrering (kun admin). Ekstraopgaver og provision lægges tilbage i kladden, og "Husk næste gang" kommer tilbage. Er lønnen afregnet, giver det en modpost (payrollPending). */
-export function undoRegistration(db, user, visitId, { reason = '', hold = null } = {}) {
+/** Fortryd en registrering (kun admin). Ekstraopgaver og provision lægges tilbage i kladden, og "Husk næste gang" kommer tilbage. Er lønnen afregnet, giver det en modpost (payrollPending).
+ * cancelTask: en enkelt opgave (addTask) aflyses i samme trin. Den slettes ikke: lønkørsler, modpost og advarslen om en gammel faktura hænger på besøget. */
+export function undoRegistration(db, user, visitId, { reason = '', hold = null, cancelTask = false } = {}) {
   require_(user, 'visit.correct');
   const i = db.visits.findIndex((v) => v.id === visitId); if (i < 0) throw new Error('Besøg findes ikke');
   const v = db.visits[i]; const why = D.undoBlock(v, db.invoiceLinks); if (why) throw new Error(why);
@@ -218,20 +210,22 @@ export function undoRegistration(db, user, visitId, { reason = '', hold = null }
   db.visits[i] = visit; db.vdraft ||= {}; if (Object.keys(draft).length) db.vdraft[visitId] = draft; else delete db.vdraft[visitId];
   audit(db, user.id, 'visit.undo', visitId, { from: v.status, total: D.visitTotal(v), completedBy: v.completion.by, completedAt: v.completion.at, reason });
   eraseDeleted(db); // arbejde for en slettet kunde (kom ind senere fra en offline enhed) forsvinder helt, når det fortrydes
-  return visit;
+  if (!cancelTask || !visit.oneOff || !db.visits.includes(visit)) return visit;
+  return registerVisit(db, user, visitId, { result: 'aflyst', opId: uid('op'), note: reason, extras: [] }).visit; // extras: [] = ingen påmindelse om opgavens ekstraarbejde
 }
 
 /**
  * Fortryd, når rigtig fakturering er slået til: besøget reserveres først i databasens fakturalås (samme lås, som serverfunktionen tager, før en
  * kladde oprettes). Så kan ingen anden enhed fakturere det – heller ikke en, der ikke har hentet fortrydelsen endnu. Er besøget allerede
  * reserveret af en faktura, afvises fortrydelsen. Reservationen består, til besøget er registreret igen og skal faktureres (se dropHold).
- * send() skriver fortrydelsen til den fælles database → true, når den står der. guard(besøg) → grund til at afvise; spørges lige før besøget ændres.
+ * send() skriver fortrydelsen til den fælles database → true, når den står der. Lige før besøget ændres, sammenlignes både enhedens og serverens
+ * kopi med det, der blev valgt (regKey). Når lønnen at blive afregnet derefter, beholder synk stemplet, og der kommer en modpost (sync.js, keepPay).
  */
-export async function undoReserved(db, user, visitId, { reason = '', economic, send, guard = () => null } = {}) {
+export async function undoReserved(db, user, visitId, { reason = '', economic, send, cancelTask = false } = {}) {
   require_(user, 'visit.correct');
   return serial(db, async () => {
     const find = () => db.visits.find((x) => x.id === visitId); const v = find(); const why = D.undoBlock(v, db.invoiceLinks); if (why) throw new Error(why);
-    const at = v.completion.at; const a = await lockAgreement(economic); let hold, res;
+    const at = v.completion.at, key = regKey(v); const a = await lockAgreement(economic); let hold, res;
     for (let n = 1; n < 20; n++) { hold = HOLD + visitId + '|' + at + (n > 1 ? '#' + n : ''); res = await economic.lock.call('invoice_reserve', { a, r: hold, visits: [visitId] });
       if (res.state === 'conflict' && res.refs.every((r) => (v.history || []).some((h) => h.hold === r))) { // reserveret af en tidligere fortrydelse
         for (const r of res.refs) if (await dropHold(db, economic, r, v) !== 'ok') throw new Error(HOLDING); n--; continue; }
@@ -239,7 +233,8 @@ export async function undoReserved(db, user, visitId, { reason = '', economic, s
     if (res.state === 'conflict') throw new Error('Besøget er på en faktura, eller en faktura er ved at blive oprettet på en anden enhed. Synkronisér, og se under Fakturering.');
     if (res.state !== 'ok') throw new Error('Et tidligere forsøg er ikke afsluttet – prøv igen om 10 minutter');
     const done = () => economic.lock.call('invoice_done', { a, r: hold, l: res.lease });
-    try { if (find()?.completion?.at !== at) throw new Error('Besøget er ændret imens. Luk, og se det igen.'); const no = guard(find()); if (no) throw new Error(no); undoRegistration(db, user, visitId, { reason, hold }); }
+    try { const row = await economic.lock.visit?.(visitId); if (regKey(find()) !== key || (row && regKey(row) !== key)) throw new Error('Besøget eller lønnen er ændret imens, måske på en anden enhed. Intet er fortrudt. Synkronisér, og se det igen.');
+      undoRegistration(db, user, visitId, { reason, hold, cancelTask }); }
     catch (e) { await done().catch(() => null); await dropHold(db, economic, hold, v, true).catch(() => null); throw e; }
     // låsen slippes først, når fortrydelsen kan ses på serveren; indtil da (højst 10 min.) kan ingen anden enhed tro, at forsøget blev opgivet
     if (await send()) await done().catch(() => null);
