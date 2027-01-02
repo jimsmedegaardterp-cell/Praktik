@@ -145,6 +145,8 @@ export const isBillable = (v) => BILLABLE.has(v.status);
 /** Besøgets samlede beløb ekskl. moms: pris + ekstra opgaver. */
 /** Tid på et besøg: aftalens tid + minutter på ekstraopgaver. */
 export const visitMin = (v) => (v.durationMin ?? 15) + (v.extras || []).reduce((s, x) => s + (Number(x?.min) || 0), 0);
+/** En enkelt opgave uden rute ("+ Ny opgave"), der er registreret: den skal kun faktureres og står hverken i kalenderen eller i dagens tid, kørsel og optimering. Skal den laves en bestemt dag, er den åben og står der. */
+export const offPlan = (v) => !!v.oneOff && !v.routeId && v.status !== 'planlagt' && v.status !== 'udsat';
 export const visitTotal = (v) => (v.price || 0) + (v.extras || []).reduce((s, x) => s + (Number(x.price) || 0), 0);
 
 /** Hvad afviger en ny registrering på fra den, besøget allerede har? Felter, der ikke er angivet, sammenlignes ikke. */
@@ -184,7 +186,7 @@ export function undoBlock(visit, invoiceLinks = []) {
 }
 /** Fortryd en registrering: besøget bliver planlagt igen. Historikken gemmer præcis hvilken registrering, så synk kan skelne den fra en ny. → { visit, draft } */
 export function undoVisit(visit, { by, at, reason = '', hold = null }) {
-  const { completion: c, split, extras: billed, ...rest } = visit; const extras = [...(billed || []), ...(c.missed || [])];
+  const { completion: c, split, extras: billed, invoiceText, ...rest } = visit; const extras = [...(billed || []), ...(c.missed || [])];
   const draft = { ...(extras.length ? { extras } : {}), ...(split?.length ? { split } : {}) };
   return { draft, visit: { ...rest, status: 'planlagt', price: c.originalPrice ?? visit.price, completion: null,
     history: [...visit.history, { at, by, action: 'fortrudt', undone: visit.status, op: c.opId ?? null, opAt: c.at, price: visitTotal(visit), note: reason, ...(hold ? { hold } : {}) }] } };
@@ -195,8 +197,10 @@ export const payStamps = (v) => [...(v?.payrollHist || []), ...(v?.payroll ? [v.
 export const undoes = (a, b) => !!a && !!b?.completion && (a.history || []).some((h) => h.action === 'fortrudt' && h.opAt === b.completion.at && h.op === (b.completion.opId ?? null));
 /** Det, en registrering faktureres som: [beløb ekskl. moms, dato]. Gemmes på fakturalinket, så man kan se, hvilken registrering fakturaen gælder. */
 export const billedAs = (v) => [round2(visitTotal(v)), v.completion?.at?.slice(0, 10) ?? null];
-/** Gælder fakturaen en anden registrering end den, besøget har nu? (fortrudt, eller fortrudt og registreret igen med andet beløb eller anden dato) */
-export const staleOnInvoice = (v, l) => { if (!(v.history || []).some((h) => h.action === 'fortrudt')) return false; if (!isBillable(v)) return true;
+/** Hvornår registreringen sidst er rettet på faktureringslisten ('' = aldrig). Kun rettelser af netop den registrering, besøget har nu. */
+export const editedAt = (v) => (v?.history || []).filter((h) => h.action === 'rettet' && h.opAt === v.completion?.at).map((h) => h.at).sort().pop() || '';
+/** Gælder fakturaen en anden registrering end den, besøget har nu? (fortrudt, rettet, eller fortrudt og registreret igen med andet beløb eller anden dato) */
+export const staleOnInvoice = (v, l) => { if (!(v.history || []).some((h) => h.action === 'fortrudt') && !editedAt(v)) return false; if (!isBillable(v)) return true;
   const b = l.billed?.[v.id], n = billedAs(v); return b === null || (!!b && (b[0] !== n[0] || b[1] !== n[1])); }; // null = uafklaret, undefined = link fra før #147
 /** Fortrudte besøg, hvis gamle registrering alligevel er på en faktura. Vises, til kladden er slettet eller fakturaen krediteret – også efter en ny registrering. */
 export const undoneInvoiced = (visits, invoiceLinks) => { const held = new Map(); for (const l of invoiceLinks) if (linkHoldsVisits(l)) for (const id of l.visitIds) held.set(id, [...(held.get(id) || []), l]);
