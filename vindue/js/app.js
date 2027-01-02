@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-02 #182';
+export const VERSION = '2027-01-02 #186';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -1879,23 +1879,23 @@ function payrollCsv(mon) {
 /** Løn: provision siden sidste afregning (sent registrerede besøg og rettelser kommer med næste gang – intet to gange). */
 document.addEventListener('change', (e) => { if (e.target.id === 'payTo') { ui.payTo = e.target.value || todayIso(); render(); } });
 function payCard() {
-  const t = todayIso(); ui.payTo ||= t; const runs = S.payrollRuns(db); const first = !db.settings.payrollFrom && !runs.length;
+  const t = todayIso(); ui.payTo ||= t; const runs = S.payrollRuns(db, { partial: true }), lost = D.lostPayRuns(db); const first = !db.settings.payrollFrom && !runs.length && !lost.length;
   const lines = first ? [] : S.payrollPending(db, ui.payTo); const tot = S.payrollTotals(lines);
   const hrs = (eId) => mins(db.visits.filter((v) => lines.some((l) => l.e === eId && l.kind === 'ny' && l.visitId === v.id)));
   const empRows = (T, L) => Object.entries(T).map(([e, x]) => `<tr><td>${esc(emp(e)?.name || e)}</td><td style="text-align:right">${x.n}</td><td style="text-align:right">${L ? D.hm(L(e)) : ''}</td><td style="text-align:right">${kr(Math.round(x.base))}</td><td style="text-align:right">${x.fix ? kr(x.fix) : '–'}</td><td style="text-align:right"><b>${kr(x.com)}</b></td></tr>`).join('');
   return `<div class="card"><h2>💵 Løn – provision siden sidste afregning</h2>
-    ${D.lostPayRuns(db).map((r) => `<div class="warnbox">⚠️ Lønafregning nr. ${r.seq} mangler. En ældre version af appen har slettet den. Åbn appen på den enhed, der afregnede, og synkronisér, så kommer den tilbage. Ligger den i en backup, kan den også hentes derfra. Der kan ikke afregnes, før den er tilbage.</div>`).join('')}
+    ${lost.map((r) => `<div class="warnbox">⚠️ Lønafregning nr. ${r.seq} mangler. En ældre version af appen har slettet den. Åbn appen på den enhed, der afregnede, og synkronisér, så kommer den tilbage. Ligger den i en backup, kan den også hentes derfra. Der kan ikke afregnes, før den er tilbage.</div>`).join('')}
     ${first ? `<p>Vælg hvilke besøg den første afregning skal tage med (udført fra og med):</p><div class="row"><input type="date" id="payFrom" value="${t.slice(0, 8)}01"><button class="pri" data-act="payFromSet">Gem startdato</button></div><p class="small mute">Besøg udført før datoen regnes som allerede afregnet (fx i SkvizBiz).</p>`
     : `<div class="row"><label>Til og med <input type="date" id="payTo" value="${ui.payTo}"></label><span class="sp small mute">${runs.length ? `Sidst afregnet ${fmtTs(runs[0].at)} (til og med ${fmt(runs[0].to)})` : `Første afregning – besøg fra ${fmt(db.settings.payrollFrom)}`}</span></div>
     <table class="stack"><tr><th>Medarbejder</th><th style="text-align:right">Nye besøg</th><th style="text-align:right">Timer</th><th style="text-align:right">Grundlag</th><th style="text-align:right">Rettelser</th><th style="text-align:right">Provision</th></tr>${empRows(tot, hrs) || '<tr><td colspan="6" class="mute">Intet at afregne 👍</td></tr>'}</table>
-    <div class="row" style="margin-top:8px"><span class="sp small mute">Alle udførte besøg, der ikke er afregnet endnu – også dem, der er registreret for sent. Er et afregnet besøg rettet bagefter (pris, ekstra opgave, aflyst), kommer forskellen med som rettelse.</span><button class="pri" data-act="paySettle" ${lines.length ? '' : 'disabled'}>✅ Afregn og hent løngrundlag</button></div>`}
+    <div class="row" style="margin-top:8px"><span class="sp small mute">Alle udførte besøg, der ikke er afregnet endnu – også dem, der er registreret for sent. Er et afregnet besøg rettet bagefter (pris, ekstra opgave, aflyst), kommer forskellen med som rettelse.</span><button class="pri" data-act="paySettle" ${lines.length && !lost.length ? '' : 'disabled'}>✅ Afregn og hent løngrundlag</button></div>`}
     ${runs.length ? `<details style="margin-top:8px"><summary>Tidligere afregninger (${runs.length})</summary><table><tr><th>Afregnet</th><th>Til og med</th><th>Medarbejdere</th><th style="text-align:right">Provision</th><th></th></tr>
-      ${runs.map((r) => `<tr><td>${fmtTs(r.at)}</td><td>${fmt(r.to)}</td><td class="small">${Object.entries(r.totals).map(([e, x]) => `${esc(emp(e)?.name || e)} ${kr(x.com)}`).join(' · ')}</td><td style="text-align:right">${kr(Math.round(Object.values(r.totals).reduce((a, x) => a + x.com, 0) * 100) / 100)}</td><td><button class="small" data-act="payDanlon" data-id="${r.id}">Til Danløn</button> <button class="small" data-act="payCsv" data-id="${r.id}">⬇ CSV</button></td></tr>`).join('')}</table></details>` : ''}
+      ${runs.map((r) => r.incomplete ? `<tr><td>${fmtTs(r.at)}</td><td>${fmt(r.to)}</td><td class="small warn-t" colspan="3">Ufuldstændig: kan først hentes, når afregningen er tilbage</td></tr>` : `<tr><td>${fmtTs(r.at)}</td><td>${fmt(r.to)}</td><td class="small">${Object.entries(r.totals).map(([e, x]) => `${esc(emp(e)?.name || e)} ${kr(x.com)}`).join(' · ')}</td><td style="text-align:right">${kr(Math.round(Object.values(r.totals).reduce((a, x) => a + x.com, 0) * 100) / 100)}</td><td><button class="small" data-act="payDanlon" data-id="${r.id}">Til Danløn</button> <button class="small" data-act="payCsv" data-id="${r.id}">⬇ CSV</button></td></tr>`).join('')}</table></details>` : ''}
     <p class="small mute">Grundlag${db.settings.commissionInclVat ? ' inkl.' : ' ekskl.'} moms, satser under Admin. Timer = arbejdstid + ekstra tid pr. adresse (uden kørsel). Feriepenge mv. beregnes i lønsystemet.</p></div>`;
 }
 /** Til Danløn: beløbene der tastes ind (én linje pr. medarbejder med provision). */
 function danlonDialog(r) {
-  const all = S.payrollRuns(db); const i = all.findIndex((x) => x.id === r.id); const prev = i >= 0 ? all[i + 1] : all[0];
+  const all = S.payrollRuns(db, { partial: true }); const i = all.findIndex((x) => x.id === r.id); const prev = i >= 0 ? all[i + 1] : all[0];
   const from = prev && prev.id !== r.id ? D.addDays(prev.to, 1) : db.settings.payrollFrom || '';
   const n2 = (x) => (Math.round(x * 100) / 100).toFixed(2).replace('.', ',');
   const rows = Object.entries(r.totals).filter(([, x]) => Math.abs(x.com) >= 0.01).map(([e, x]) => ({ e: emp(e), id: e, x, h: mins(db.visits.filter((v) => r.lines.some((l) => l.e === e && l.kind === 'ny' && l.visitId === v.id))) / 60 }));
@@ -2451,7 +2451,7 @@ document.addEventListener('click', async (e) => {
       case 'paySettle': { const to = ui.payTo || todayIso(); S.settleExtras(db); const seen = S.payKey(db, to); const n = S.payrollPending(db, to).length;
         if (!confirm(`Afregn provision til og med ${fmt(to)} (${n} linjer)?\n\nBesøgene markeres som afregnet og kommer ikke med igen. Løngrundlaget hentes som CSV.`)) return;
         if (ui._paying) return; ui._paying = true; let r;
-        try { r = syncer ? await S.settleShared(db, ui.user, to, { seen, sync: freshSync, claim: (run) => syncer.claim('payrun', run, (x) => x?.run === run.run) }) : S.settlePayroll(db, ui.user, to); await save(); }
+        try { if (!syncer && (dbKey !== KEY || (cloudConf() && db.settings.realData))) throw new Error('Lønnen afregnes i den fælles database. Log ind, og prøv igen. Intet er afregnet.'); r = syncer ? await S.settleShared(db, ui.user, to, { seen, sync: freshSync, claim: (run) => syncer.claim('payrun', run, (x) => x?.run === run.run) }) : S.settlePayroll(db, ui.user, to); await save(); }
         catch (er) { alert(er.message); return render(); } finally { ui._paying = false; }
         doSync(); runCsv(r); toast('Afregnet – løngrundlag hentet'); render(); return danlonDialog(r); }
       case 'payCsv': { const r = S.payrollRuns(db).find((x) => x.id === id); if (r) runCsv(r); return; }
