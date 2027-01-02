@@ -1295,7 +1295,7 @@ export function clearCustomerData(db, user) {
   // hvem de gamle kunde-id'er var (kundenr., ellers navn): kommer der senere arbejde ind fra en enhed, der var offline, kan det genkendes
   const cleared = [...(db.imports || []).filter((b) => b.kind === 'ryddet'), { batchId: uid('ryd'), at: now(), kind: 'ryddet', done: [], old: Object.fromEntries(db.customers.map((c) => [c.id, no(c) ? [no(c)] : [null, c.name]])) }];
   for (const k of ['customers', 'addresses', 'agreements', 'routes', 'visits', 'invoiceLinks', 'smsMessages', 'imports']) db[k] = [];
-  db.imports = cleared; if (db.payRuns) db.payRuns = db.payRuns.map(D.voidPayRun); // numrene er brugt og må ikke genbruges
+  db.imports = cleared; if (db.payRuns) db.payRuns = db.payRuns.map((r) => D.voidPayRun(r)); // numrene er brugt og må ikke genbruges
   db.customerNotes = notes; db.dayPlans = {}; db.vdraft = {};
   db.settings.dblOk = (db.settings.dblOk || []).filter((k) => String(k).startsWith('s:')); db.settings.realData = true; // "Det er i orden" (kunde+opgaver) huskes
   audit(db, user.id, 'data.clearCustomers', '-', n);
@@ -1557,6 +1557,7 @@ export const payKey = (db, toIso) => JSON.stringify(payrollPending(db, toIso).ma
  */
 export async function settleShared(db, user, toIso, { seen, sync, claim }) {
   require_(user, 'economy.view'); if (!(await sync())) throw new Error('Kræver net: appen skal først tjekke, om lønnen er afregnet på en anden enhed. Intet er afregnet.');
+  const lost = D.lostPayRuns(db); if (lost.length) throw new Error(`Lønafregning nr. ${lost.map((r) => r.seq).join(', ')} mangler: en ældre version af appen har slettet den. Åbn appen på den enhed, der afregnede, så lægges den tilbage. Intet er afregnet.`);
   settleExtras(db); const lines = payrollPending(db, toIso); if (!lines.length) throw new Error('Intet at afregne'); if (payKey(db, toIso) !== seen) throw new Error('Beløbene er ændret på en anden enhed. Intet er afregnet. Se dem igen.');
   const amounts = {}; for (const id of new Set(lines.map((l) => l.visitId))) amounts[id] = visitCommission(db, db.visits.find((v) => v.id === id));
   const run = { ...D.nextPayRun(db), run: uid('pay'), at: now(), to: toIso, by: user.id, lines, amounts }; let mine;
@@ -1565,6 +1566,11 @@ export async function settleShared(db, user, toIso, { seen, sync, claim }) {
   if (!(db.payRuns ||= []).some((r) => r.id === run.id)) db.payRuns.push(run); D.stampPayRuns(db);
   audit(db, user.id, 'payroll.settle', run.run, { to: toIso, lines: lines.length, no: run.seq });
   return { id: run.run, at: run.at, to: toIso, lines, totals: payrollTotals(lines) };
+}
+/** Jim har opgivet at finde en mistet afregning. Nummeret forbliver brugt; besøg uden stempel kommer med igen og skal kontrolleres mod lønnen. */
+export function dropLostRun(db, user, id) {
+  require_(user, 'economy.view'); const r = D.lostPayRuns(db).find((x) => x.id === id); if (!r) return false;
+  db.payRuns = db.payRuns.map((x) => (x === r ? { ...r, void: true } : x)); audit(db, user.id, 'payroll.lost', id, { no: r.seq }); return true;
 }
 /** Tidligere afregninger (nyeste først): kørslernes egne linjer, og for afregninger uden post genskabt fra stemplerne på besøgene. */
 export function payrollRuns(db) {

@@ -3,7 +3,7 @@
 // Konflikt: hver skrivning er betinget af den version (updated_at), enheden sidst så (compare-and-swap). Er posten ændret på
 // serveren imens, flettes den efter faste regler (fx: en faktisk udførelse overskrives aldrig af planlægning eller udsættelse),
 // og konflikten logges med begge versioner (state.conflicts på enheden; appen skriver dem også i auditloggen på serveren).
-import { undoes, payStamps, payStub, stampPayRuns, editedAt } from './domain.js';
+import { undoes, payStamps, payTrace, payStub, stampPayRuns, rebuildPayRuns, editedAt } from './domain.js';
 import { eraseDeleted, eraseConflicts, watchDeleted, isErasedText, mergeLoose, sharper, ERASED_NAME } from './erase.js';
 
 // Samlinger der er lister med id
@@ -55,7 +55,7 @@ export function scoper(db, todayIso = new Date().toISOString().slice(0, 10)) {
 export function toRecords(db, todayIso) {
   const out = []; const sc = scoper(db, todayIso);
   const push = (kind, id, data) => out.push({ kind, id, data, emps: sc(kind, data, id) });
-  for (const [col, kind] of Object.entries(LISTS)) for (const x of db[col] || []) if (x?.id != null) push(kind, String(x.id), x);
+  for (const [col, kind] of Object.entries(LISTS)) for (const x of db[col] || []) if (x?.id != null && !(kind === 'payrun' && x.lost && !x.void)) push(kind, String(x.id), x);
   for (const [col, kind] of Object.entries(MAPS)) for (const [k, v] of Object.entries(db[col] || {})) if (v != null) push(kind, k, v);
   for (const b of db.imports || []) push(IMPORT_KIND, String(b.batchId), b);
   push('settings', 'main', { settings: db.settings || {}, templates: db.templates || {}, closedDays: db.closedDays || [], closedInfo: db.closedInfo || {} });
@@ -159,7 +159,8 @@ function resolve(local, server) {
   const L = local.deleted ? null : local.data; const Sv = !server || server.deleted ? null : server.data;
   if (!Sv && !L) return { take: 'server', note: 'slettet begge steder' };
   // en lønkørsel er eksporteret og ændres aldrig: serverens gælder (kun "ryd kundedata" tømmer den)
-  if (local.kind === 'payrun') return Sv && !L?.void ? { take: 'server', note: 'lønkørslen findes allerede' } : { take: 'local', data: L, deleted: false, note: 'lønkørslen er beholdt' };
+  // er en mistet kørsel opgivet (void + lost), vinder en rigtig kopi alligevel, hvis den dukker op
+  if (local.kind === 'payrun') return Sv && !(Sv.lost && !L?.lost) && (!L?.void || L.lost) ? { take: 'server', note: 'lønkørslen findes allerede' } : { take: 'local', data: L, deleted: false, note: 'lønkørslen er beholdt' };
   if (local.kind === 'visit') {
     if (undoes(L, Sv)) return { take: 'local', data: { ...L, history: mergeHistory(Sv.history, L.history) }, deleted: false, note: `registreringen "${Sv.status}" er fortrudt af admin` };
     if (undoes(Sv, L)) return { take: 'server', note: `registreringen "${L.status}" er fortrudt af admin` };
@@ -221,10 +222,10 @@ export function dropReplacedOccurrence(db, v) {
   if (v.status === 'udsat') {
     const moved = (v.history || []).filter((h) => h.action === 'udsat').map((h) => ({ ...h, from: v.id, fromDate: v.plannedDate, note: `${h.note ? h.note + ' – ' : ''}overført fra udsat gang ${v.plannedDate}` }));
     db.visits = db.visits.map((w) => (w === twin ? { ...w, history: mergeHistory(w.history, moved.length ? moved : [{ at: new Date().toISOString(), action: 'udsat', from: v.id, fromDate: v.plannedDate, note: `overført fra udsat gang ${v.plannedDate}` }]) } : w))
-      .flatMap((w) => (w.id !== v.id ? [w] : payStamps(w).length ? [payStub(w, { at: new Date().toISOString() })] : []));
+      .flatMap((w) => (w.id !== v.id ? [w] : payTrace(w) ? [payStub(w, { at: new Date().toISOString() })] : []));
     return { removed: v.id, twin: twin.id, note: `udsat gang ${v.id} (${v.plannedDate}) fra en ældre rytme er overført til den planlagte gang ${twin.id} (${twin.plannedDate}), som er beholdt` };
   }
-  db.visits = db.visits.flatMap((w) => (w !== twin ? [w] : payStamps(w).length ? [payStub(w, { at: new Date().toISOString() })] : []));
+  db.visits = db.visits.flatMap((w) => (w !== twin ? [w] : payTrace(w) ? [payStub(w, { at: new Date().toISOString() })] : []));
   return { removed: twin.id, note: `planlagt gang ${twin.id} (${twin.plannedDate}) fjernet – afløst af "${v.status}" besøg ${v.id}` };
 }
 const STATE_V = 3; // v2: adgangsliste (emps); v3: hash uafhængig af nøglerækkefølge
@@ -368,8 +369,9 @@ export class SyncEngine {
     const local = new Map(toRecords(db).map((r) => [key(r), hash(r.data)]));
     const settingsAfter = (d) => { const t = applyRecords({ settings: db.settings, templates: db.templates, closedDays: db.closedDays, closedInfo: db.closedInfo }, [{ kind: 'settings', id: 'main', data: d }]);
       return hash({ settings: t.settings || {}, templates: t.templates || {}, closedDays: t.closedDays || [], closedInfo: t.closedInfo || {} }); };
+    const haveRun = new Set((db.payRuns || []).filter((x) => !x.lost).map((x) => x.id)); // en rigtig kopi overskrives ikke af en opgivet kørsel
     // indstillinger flettes med lokale felter → kun "ny" hvis fletningen faktisk ændrer noget
-    const incoming = rows.filter((r) => (r.deleted ? local.has(key(r)) && r.kind !== 'payrun' : r.kind === 'settings' ? settingsAfter(r.data) !== local.get(key(r)) : local.get(key(r)) !== hash(r.data)));
+    const incoming = rows.filter((r) => (r.deleted ? local.has(key(r)) && r.kind !== 'payrun' : r.kind === 'payrun' && r.data?.lost && haveRun.has(r.id) ? false : r.kind === 'settings' ? settingsAfter(r.data) !== local.get(key(r)) : local.get(key(r)) !== hash(r.data)));
     if (full && this.role !== 'admin') {
       // afstemning: alt lokalt som serveren ikke (længere) viser denne medarbejder, fjernes – men usynkede ændringer og nye poster
       // (pending) bliver: de skrives bagefter; ses en post reelt ikke længere, gemmes ændringen i loggen ved skrivningen (pushCas)
@@ -390,8 +392,10 @@ export class SyncEngine {
     // ikke regnede dem som "nye" (fx samme data som lokalt, bortset fra id)
     const badK = new Set([...bad, ...rows.filter((r) => !r.deleted && LIST_KINDS.has(r.kind) && String(r.data?.id) !== r.id)].map(key));
     for (const r of rows) { const k = key(r); if (badK.has(k)) continue; this.s.ver[k] = r.updated_at; if (r.deleted) delete this.s.hashes[k]; else this.s.hashes[k] = rhash(r.data, r.emps ?? null); }
+    if (this.role === 'admin') for (const r of rows) { if (r.kind !== 'payrun' || local.has(key(r)) || !r.deleted || !/^loen-\d{6}$/.test(r.id)) continue;
+      if (!(db.payRuns ||= []).some((x) => x.id === r.id)) db.payRuns.push({ id: r.id, seq: Number(r.id.slice(5)), lost: true }); } // ingen kopi her: nummeret er brugt, og der må ikke afregnes uden videre
     // en ældre version af appen kender ikke lønkørsler og skriver dem som slettet: den kopi, enheden har, lægges tilbage
-    if (this.role === 'admin' && rows.some((r) => r.kind === 'payrun' && r.deleted && local.has(key(r)))) this._dropped = true;
+    if (this.role === 'admin' && rows.some((r) => r.kind === 'payrun' && ((r.deleted && local.has(key(r))) || (r.data?.lost && haveRun.has(r.id))))) this._dropped = true;
     for (const r of rows0) if (!this.s.lastPull || r.updated_at > this.s.lastPull) this.s.lastPull = r.updated_at;
     if (!this.s.lastPull) this.s.lastPull = new Date(0).toISOString();
     return incoming.length;
@@ -411,7 +415,7 @@ export class SyncEngine {
     try { r = await this.syncOnce(db); } finally { gone = clean(); } // også når nettet ryger midtvejs: bagefter kendes kunden ikke længere
     // GDPR: kom der noget om en slettet kunde (fra en enhed, der var offline, eller i konfliktloggen), fjernes det igen – også på serveren
     if (this.role === 'admin' && (eraseDeleted(db) || gone)) r.pushed += await this.push(db);
-    if (this.role === 'admin' && stampPayRuns(db)) r.pushed += await this.push(db); // en anden enhed oprettede lønkørslen, men nåede ikke at stemple besøgene
+    if (this.role === 'admin' && rebuildPayRuns(db) + stampPayRuns(db)) r.pushed += await this.push(db); // en anden enhed oprettede lønkørslen, men nåede ikke at stemple besøgene
     eraseConflicts(this.s.conflicts, db); return r;
   }
   async syncOnce(db) {
