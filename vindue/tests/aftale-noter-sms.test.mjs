@@ -55,3 +55,21 @@ test('SMS-varsel: "i morgen" står kun, når besøget er i morgen', () => {
   assert.equal(txt('Vi kommer i morgen.', '2027-01-11'), 'Vi kommer man. 11/1.');
   assert.equal(txt('Vi kommer {dato}.', '2027-01-11'), 'Vi kommer man. 11/1.');
 });
+
+test('SMS-varsel gælder den dato, det er sendt for: flyttes besøget, mangler kunden varsel om den nye dato', () => {
+  const db = setup(); const v = db.visits.find((x) => x.status === 'planlagt' && x.plannedDate > T); const was = v.plannedDate; const cur = () => db.visits.find((x) => x.id === v.id);
+  assert.equal(D.warnedFor(db.smsMessages)(cur()), false);
+  db.smsMessages.push({ id: 'm1', clientRef: 'varsel:' + v.id, forDate: was, dir: 'ud' });
+  assert.equal(D.warnedFor(db.smsMessages)(cur()), true);
+  const to = D.nextWorkday(D.addDays(was, 1), []); S.moveVisit(db, admin, v.id, to, 'keep');
+  assert.equal(cur().plannedDate, to); assert.equal(D.warnedFor(db.smsMessages)(cur()), false);
+  db.smsMessages.push({ id: 'm2', clientRef: 'varsel:' + v.id, forDate: to, dir: 'ud' });
+  assert.equal(D.warnedFor(db.smsMessages)(cur()), true);
+  assert.equal(D.warnedFor([{ clientRef: 'varsel:' + v.id }])(cur()), true); // varsel fra før #207 har ingen dato
+});
+
+test('En besked fra den gamle testknap vises ikke som sendt', () => {
+  assert.equal(D.smsStatus({ dir: 'ud', providerId: 'mock-1', status: 'leveret' }), 'test, ikke sendt');
+  assert.equal(D.smsStatus({ dir: 'ud', status: 'sendt fra telefon' }), 'sendt fra telefon');
+  assert.equal(D.isMockSms({ dir: 'ind', providerId: 'mock-in-1' }), false);
+});
