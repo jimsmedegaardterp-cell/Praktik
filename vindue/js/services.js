@@ -1551,11 +1551,6 @@ export async function settleShared(db, user, toIso, { seen, sync, claim }) {
   audit(db, user.id, 'payroll.settle', run.run, { to: toIso, lines: lines.length, no: run.seq });
   return { id: run.run, at: run.at, to: toIso, lines, totals: payrollTotals(lines) };
 }
-/** Jim har opgivet at finde en mistet afregning. Nummeret forbliver brugt; besøg uden stempel kommer med igen og skal kontrolleres mod lønnen. */
-export function dropLostRun(db, user, id) {
-  require_(user, 'economy.view'); const r = D.lostPayRuns(db).find((x) => x.id === id); if (!r) return false;
-  db.payRuns = db.payRuns.map((x) => (x === r ? { ...r, void: true } : x)); audit(db, user.id, 'payroll.lost', id, { no: r.seq }); return true;
-}
 /** Tidligere afregninger (nyeste først): kørslernes egne linjer, og for afregninger uden post genskabt fra stemplerne på besøgene. */
 export function payrollRuns(db) {
   const runs = new Map(D.payRunList(db).map((r) => [r.run, { id: r.run, at: r.at, to: r.to, lines: r.lines }])); const fixed = new Set(runs.keys()); const chain = D.payChains(db);

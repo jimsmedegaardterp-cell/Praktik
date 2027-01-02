@@ -15,7 +15,7 @@ const byId = (xs) => new Map((xs || []).map((x) => [x.id, x]));
 export function restoreBackup(cur, backup) {
   const db = structuredClone(backup); const kept = { visits: 0, invoices: 0, deleted: 0 };
   // lønkørsler tages aldrig om igen: de nuværende gælder. Er de nuværende data testdata, er kun numrene brugt
-  const real = !!cur?.settings?.realData; const runs = new Map((db.payRuns || []).map((r) => [r.id, r])); for (const r of cur?.payRuns || []) if (real || !runs.has(r.id)) runs.set(r.id, real ? r : voidPayRun(r));
+  const real = !!cur?.settings?.realData; const runs = new Map((db.payRuns || []).map((r) => [r.id, r])); for (const r of cur?.payRuns || []) if ((real && !(r.lost && runs.has(r.id))) || !runs.has(r.id)) runs.set(r.id, real ? r : voidPayRun(r));
   if (runs.size) db.payRuns = structuredClone([...runs.values()]);
   if (!real) return { db, kept };
   cur = structuredClone(cur);

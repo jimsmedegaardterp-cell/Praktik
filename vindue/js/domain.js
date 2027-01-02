@@ -219,7 +219,7 @@ export function payChains(db) {
     out.splice(later < 0 ? out.length : later, 0, { run: r.run, at: r.at, to: r.to, by: r.by, no: r.seq, of: Object.keys(r.amounts).length, amounts: r.amounts[v.id] }); } return out; };
 }
 /** Kørsler, der er slettet på serveren (af en ældre version af appen), og som denne enhed ikke har en kopi af. Kun nummeret kendes. */
-export const lostPayRuns = (db) => (db.payRuns || []).filter((r) => r.lost && !r.void);
+export const lostPayRuns = (db) => (db.payRuns || []).filter((r) => r.lost);
 /** Genskab mistede kørsler ud fra stemplerne – kun når ALLE kørslens besøg har deres stempel (no = nummer, of = antal). → antal genskabt */
 export function rebuildPayRuns(db) {
   let n = 0;
