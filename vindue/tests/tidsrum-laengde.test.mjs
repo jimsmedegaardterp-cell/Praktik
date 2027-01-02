@@ -60,7 +60,13 @@ test('"saml dage" lægger ikke en kort dag ind, hvor ventetiden gør dagen for l
   const [p] = S.shortDayProposals(ok, { ...opts, measure: M }); assert.deepEqual([p.date, p.parts[0].to, p.parts[0].before, p.parts[0].after], ['2027-03-10', DAY, 300, 480]);
   const [q] = S.shortDayProposals(bad, { ...opts, measure: { ...M, dayStart: null } }); assert.ok(q, 'forudsætning: uden ventetid foreslås den'); assert.throws(() => S.collectShortDay(bad, admin, q, { ...opts, measure: M }), /ændret/); S.collectShortDay(ok, admin, p, { ...opts, measure: M }); assert.equal(day(ok).span, 480);
 });
-test('Gennemfør: ét besøg, hvis tidsrum alene gør dagen for lang, må flyttes til en tom dag; sammen med andre afvises det', () => {
-  const one = mk([[60, '17:00', '', W]]); const c = chk(one, [move(one, 0, DAY)]); assert.deepEqual(c.violations, []); assert.ok(c.diag.some((x) => x.d === DAY && x.total === 630));
-  const two = mk([[30, '16:00'], [60, '17:00', '', W]]); assert.deepEqual([on(chk(two, [move(two, 1, DAY)])).total, on(chk(two, [move(two, 1, DAY)])).window], [630, true]);
+test('Gennemfør: ventetid er ikke en undtagelse, heller ikke når dagen kun har ét besøg', () => {
+  const one = mk([[60, '17:00', '', W]]); const v = on(chk(one, [move(one, 0, DAY)])); assert.deepEqual([v.total, v.window, v.wait], [630, true, 570]); assert.deepEqual(chk(one, []).violations, [], 'uden flytningen er der intet nyt brud');
+  const long = mk([[600, '12:00', '', W]]); const c = chk(long, [move(long, 0, DAY)]); assert.deepEqual([on(c).total, c.solo], [870, []]);
+});
+test('Gennemfør: en opgave, der alene er for lang, meldes særskilt med kunde og længde, også når den har et tidsrum uden ventetid; 540 er i orden', () => {
+  const at = (min, from = '', km = 0) => { const db = mk([[min, from, '', W, km]]); return chk(db, [move(db, 0, DAY)]); };
+  assert.deepEqual(at(541).solo.find((x) => x.d === DAY), { d: DAY, total: 541, work: 541, customerId: 'c0' }); assert.deepEqual([at(540).solo, at(540).diag, at(541).violations], [[], [], []]); assert.ok(at(600, '07:30').solo.some((x) => x.d === DAY)); assert.deepEqual(at(600, '07:30').violations, []);
+  const far = at(530, '', 10).solo.find((x) => x.d === DAY); assert.ok(far.work === 530 && far.total > 540, 'kørslen kan være det, der gør den for lang');
+  const stay = mk([[600]]), s = chk(stay, []); assert.deepEqual(s.solo, [], 'den lå der i forvejen: kun diagnose'); assert.ok(s.diag.some((x) => x.d === DAY));
 });
