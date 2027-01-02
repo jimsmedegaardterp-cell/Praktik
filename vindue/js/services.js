@@ -604,7 +604,7 @@ async function pushDraft(db, user, link, economic, approved) {
     const have = link.visitIds.flatMap((id) => (db.visits.find((v) => v.id === id)?.extras || []).map((x) => x?.rid).filter(Boolean)); if ([...new Set(have)].sort().join() !== [...link.rids].sort().join()) throw new Error('Ekstraopgaverne på besøget er ændret, siden fakturaen blev forsøgt oprettet – synkronisér, og prøv igen');
     Object.assign(link, { vatFree: D.isVatFree(c), vatZone: economic.zoneFor?.(c) ?? null }); // efter opslaget: en kladde, der allerede findes, beholder sin egen moms og zone
     if (link.heading == null) { const n = activeNote(db, c); link.heading = n?.text || ''; if (n && !n.every) n.claim = link.id; } // ligger fast på fakturaen: et genforsøg skal sende præcis det samme
-    await ensureCustomer(db, user, c, economic, addr);
+    const known = isLinked(c, economic); await ensureCustomer(db, user, c, economic, addr); if (!known) approved?.to.set(c.id, coupling(c)); // koblet af dette tryk; en anden ændring stopper i check()
     const create = () => { check(); sent = true; return economic.createDraftInvoice({ idempotencyKey: link.id, visitIds: [...link.visitIds, ...link.rids.map((x) => 'ekstra:' + x)], customerExternalId: c.economicNumber, lines,
       reference: 'SV-' + link.id, recipient: { name: billName || c.name, ...addr }, date, customer: c, heading: link.heading || undefined }); };
     let res = await create(); if (!res) throw new Error('Intet svar fra serverfunktionen');
@@ -621,7 +621,7 @@ async function pushDraft(db, user, link, economic, approved) {
     if (res.state === 'released') { applyReleased(db, user, link, res.reason); return link; }
     if (res.state) throw new Error(res.state === 'busy' ? BUSY : res.state === 'conflict' ? `Besøgene er allerede reserveret af en anden faktura (${res.refs.join(', ')}) – synkronisér og prøv igen` : 'Referencen bruges af andre besøg – kontakt support');
     if (res.invoiceNumber) { link.total = total; bookedAs(link, res); adopt(db, link, res); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber: res.invoiceNumber }); return link; }
-    const { draftNumber, gross, net } = res;
+    const { draftNumber, gross, net } = res; if (!economic.real || res.found === false) approved?.made.add(link.id);
     Object.assign(link, { status: 'kladde', draftNumber, error: null, total, ...(gross ? { gross } : {}) });
     // en anden enhed nåede det lige før: kladden kan gælde en ældre registrering. Kun et udtrykkeligt found: false fra serveren OG det ventede beløb beviser, at den er ny
     const mismatch = net != null && Math.abs(net - total) > 0.005 * lines.length + 0.005; if (mismatch || (economic.real ? res.found !== false : res.found)) adopt(db, link, res);
@@ -696,7 +696,11 @@ export function billWait(db, nowMs = Date.now()) {
 }
 /** Alt, der afgør, hvad kunden får på fakturaen for besøget. Er det ændret, siden listen blev vist, må et tryk på "Fakturér" ikke gælde det nye. */
 export const billKey = (db, v) => { const c = v && db.customers.find((x) => x.id === v.customerId); return v && JSON.stringify([regKey(v), v.status, v.price, invoiceTextFor(db, v), (v.extras || []).map((x) => [x.text, Number(x.price) || 0]), recipient(db, payerOf(db, c))]); };
-const recipient = (db, p) => p && [p.id, p.name, sendByFor(p), p.email || '', D.isVatFree(p), billingAddress(db, p)];
+const recipient = (db, p) => p && [p.id, p.name, sendByFor(p), p.email || '', D.isVatFree(p), billingAddress(db, p), p.paymentDays ?? 8, p.invoiceNote?.text || '', !!p.invoiceNote?.every, p.cvr || '', p.ean || ''];
+/** Kundens kobling i e-conomic, og den opsætning, der afgør betalingsfrist, moms, vare og udseende. De vises ikke på listen, men må heller ikke skifte, efter der er trykket. */
+const coupling = (p) => JSON.stringify([p?.economicNumber ?? null, p?.economicAgreement ?? null]);
+const setupKey = (e) => JSON.stringify([...['layout', 'paymentTerms', 'vatZone', 'vatZoneFree', 'product', 'customerGroup'].map((k) => e[k] ?? null), Object.entries(e.termByDays || {})]);
+const payerOfVisit = (db, id) => payerOf(db, db.customers.find((c) => c.id === db.visits.find((v) => v.id === id)?.customerId));
 /** Ret det, der kommer på fakturaen, før den laves: pris, tekst og ekstraarbejde. Gælder kun dette besøg; aftalen ændres ikke. key = billKey, da det blev vist. */
 export function editBilling(db, user, visitId, { price, text, extras = [] }, key) {
   require_(user, 'visit.correct'); const i = db.visits.findIndex((x) => x.id === visitId); const v = db.visits[i];
@@ -713,13 +717,16 @@ export function editBilling(db, user, visitId, { price, text, extras = [] }, key
 /** Hvad et tryk på "Fakturér" siger ja til: indholdet, som det blev vist (keys: besøg → billKey), regnskabet, og om der bogføres og sendes mail. */
 export function approval(db, { ids, keys, real }) {
   const e = db.settings.economic || {}; const book = !!real && e.autoBook === true;
-  return { keys: new Map(ids.map((id) => [id, keys?.get(id)])), nets: new Map(ids.map((id) => [id, D.visitTotal(db.visits.find((v) => v.id === id) || {})])), book, mail: book && e.sendEmail !== false, agreement: real ? String(e.confirmedAgreement ?? '') : null };
+  return { keys: new Map(ids.map((id) => [id, keys?.get(id)])), nets: new Map(ids.map((id) => [id, D.visitTotal(db.visits.find((v) => v.id === id) || {})])), book, mail: book && e.sendEmail !== false, agreement: real ? String(e.confirmedAgreement ?? '') : null,
+    setup: setupKey(e), to: new Map(ids.map((id) => payerOfVisit(db, id)).filter(Boolean).map((p) => [p.id, coupling(p)])), made: new Set() }; // made: de kladder, netop dette tryk har oprettet
 }
 /** Er noget af det ændret (synk fra en anden enhed)? → grunden til at stoppe, ellers null. Spørges der til kladder, bogføres der aldrig, uanset hvad indstillingen skifter til. */
 export function stopReason(db, ok, ids) {
   if (!ok) return null; const e = db.settings.economic || {};
   if (ok.agreement != null && String(e.confirmedAgreement ?? '') !== ok.agreement) return 'Stoppet: forbindelsen til e-conomic er ændret imens';
   if (ok.book && (e.autoBook !== true || (e.sendEmail !== false) !== ok.mail)) return 'Stoppet: indstillingen for bogføring eller mail er ændret imens';
+  if (setupKey(e) !== ok.setup) return 'Stoppet: opsætningen af e-conomic er ændret imens';
+  if (ids.some((id) => { const p = payerOfVisit(db, id); return !p || ok.to.get(p.id) !== coupling(p); })) return 'Stoppet: modtageren eller kundens kobling til e-conomic er ændret imens';
   return ids.some((id) => !ok.keys.get(id) || billKey(db, db.visits.find((v) => v.id === id)) !== ok.keys.get(id)) ? 'Stoppet: pris, tekst eller modtager er ændret, efter du så listen' : null;
 }
 /** Fakturér det valgte. Kunder med "samlet pr. måned" får altid én faktura, også når der trykkes i hånden. */
@@ -874,7 +881,8 @@ export async function bookInvoice(db, user, linkId, economic, { auto = false, ap
       Object.assign(link, { total: d.net, gross: d.gross, vatZone: d.vatZone ?? null }); // oversigten og beviset for zonen følger den kladde, der faktisk bogføres
     }
     // der bogføres kun det, der blev trykket ja til: samme indhold, modtager, beløb og mailvalg
-    const stop = stopReason(db, approved, link.visitIds) || (approved && Math.abs((d ? d.net : link.total) - link.visitIds.reduce((s, id) => s + approved.nets.get(id), 0)) > 0.02 ? 'Beløbet på kladden er et andet end på listen – se den efter i e-conomic' : null); if (stop) { link.error = stop; return link; }
+    // en kladde, der fandtes i forvejen, kan have en anden modtager eller tekst: beløbet alene beviser ikke, at det er den, der blev trykket ja til
+    const stop = stopReason(db, approved, link.visitIds) || (approved && !approved.made.has(link.id) ? 'Kladden fandtes allerede i e-conomic. Se den efter dér, og tryk Bogfør, hvis den er rigtig' : null) || (approved && Math.abs((d ? d.net : link.total) - link.visitIds.reduce((s, id) => s + approved.nets.get(id), 0)) > 0.02 ? 'Beløbet på kladden er et andet end på listen – se den efter i e-conomic' : null); if (stop) { link.error = stop; return link; }
     link.vatFree = free;
     const { invoiceNumber, gross, recovered, ...doc } = await economic.bookInvoice(link.draftNumber, { sendBy, reference: 'SV-' + link.id });
     if (recovered) { bookedAs(link, { ...doc, invoiceNumber, gross }); audit(db, user.id, 'invoice.found', link.id, { invoiceNumber }); return link; } // en anden nåede at bogføre den
