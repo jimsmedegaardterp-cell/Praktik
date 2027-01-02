@@ -114,3 +114,22 @@ test('backup fra før registreringen, og fra testdata', () => {
   const { db, vs: [v] } = start(1); const backup = clone(db); Object.assign(backup.visits.find((x) => x.id === v.id), { status: 'planlagt', completion: null, history: [] }); S.settlePayroll(db, admin, TO); S.undoRegistration(db, admin, v.id); assert.deepEqual(pend(restoreBackup(db, backup).db), [-350]);
   const cur = clone(db); cur.settings.realData = false; cur.payRuns = [{ id: 'loen-000001', seq: 1, run: 'p', at: T, to: T, lines: [{ visitId: 'x', e: 'e2', com: 1, base: 1 }], amounts: {} }]; const r = restoreBackup(cur, backup).db; assert.deepEqual([S.payrollRuns(r).length, D.nextPayRun(r).seq], [0, 2]);
 });
+/* ---- fund fra ChatGPT på #153 (8307657746) ---- */
+test('A har oprettet kørslen, men ikke stemplet, da B fortryder og sletter aftalen: fortrydelsen gælder, og modposten kommer præcis én gang – i begge synkrækkefølger og ved tabt svar', async () => {
+  for (const order of ['AB', 'BA']) for (const lost of [false, true]) { const t = start(1); const id = t.vs[0].id, ag = t.vs[0].agreementId; const s = await devices(t.db); let go; const gate = new Promise((r) => (go = r)); let inserted; const ready = new Promise((r) => (inserted = r)); const claim = s.A.e.claim.bind(s.A.e); s.A.e.claim = async (...a) => { const r = await claim(...a); inserted(); await gate; if (lost) throw new Error('svaret gik tabt'); return r; };
+    const run = s.A.settle(); run.catch(() => {}); await ready; S.undoRegistration(s.B.db, admin, id); S.deleteAgreement(s.B.db, admin, ag, T); if (order === 'BA') assert.ok(await s.B.sync()); go(); if (lost) await assert.rejects(run, /Forbindelsen røg/); else await run;
+    for (const d of order === 'BA' ? [s.A, s.B, s.A] : [s.A, s.B, s.A, s.B]) assert.ok(await d.sync()); for (const [n, d] of [['A', s.A], ['B', s.B], ['ny', await s.fresh()]]) { const why = [order, lost, n].join(); assert.deepEqual(pend(d.db), [-350], why); assert.deepEqual(d.runs().map((r) => r.totals.e2.com), [350], why); assert.equal(d.v(id).status, 'aflyst', why); assert.ok(!d.db.agreements.some((a) => a.id === ag), why); }
+    await s.B.settle(); await s.B.sync(); await s.A.sync(); for (const d of [s.A, s.B]) assert.deepEqual(pend(d.db), []); }
+});
+const tombstone = async (s) => { const row = s.rows()[0]; await s.srv.pushCas('o', [{ kind: 'payrun', id: row.id, data: null, deleted: true, emps: [], ver: row.updated_at }]); };
+test('en gammel app har slettet kørslen, og ingen har en kopi: en frisk enhed genskaber den ud fra stemplerne, og der kan afregnes videre uden at betale igen', async () => {
+  const t = start(); const s = await devices(t.db); const one = await s.A.settle(); await s.A.sync(); await tombstone(s); const f = await s.fresh(); assert.deepEqual(f.runs().map((r) => [r.id, lines(r)]), [[one.id, lines(one)]]); assert.equal(s.rows()[0].deleted, false, 'lagt tilbage på serveren');
+  reg(f.db, f.db.visits.find((v) => v.status === 'planlagt'), 200, 50); const two = await f.settle(); assert.deepEqual(two.lines.map((l) => l.com), [100]); await s.A.sync(); assert.deepEqual(s.A.runs().map((r) => r.id).sort(), [one.id, two.id].sort());
+});
+test('kørslen er slettet, og stemplerne mangler: der afregnes ikke, før Jim har taget stilling, og nummeret genbruges aldrig', async () => {
+  const t = start(); const s = await devices(t.db); await s.A.settle(); await tombstone(s); const f = await s.fresh(); assert.deepEqual(D.lostPayRuns(f.db).map((r) => r.seq), [1]); await assert.rejects(f.settle(), /nr\. 1 mangler/); assert.equal(s.rows().length, 1);
+  const a = clone(f.db); assert.throws(() => S.dropLostRun(a, { id: 'm', role: 'medarbejder' }, D.lostPayRuns(a)[0].id)); S.dropLostRun(f.db, admin, D.lostPayRuns(f.db)[0].id); await f.sync(); const two = await f.settle(); assert.equal(two.totals.e2.com, 700); assert.deepEqual(s.rows().map((r) => r.id).sort(), ['loen-000001', 'loen-000002']);
+});
+test('enheden med kopien kommer tilbage, før der er taget stilling: den rigtige kørsel vinder, og spærren forsvinder', async () => {
+  const t = start(); const s = await devices(t.db); const one = await s.A.settle(); await tombstone(s); const f = await s.fresh(); await s.A.sync(); await f.sync(); assert.deepEqual(D.lostPayRuns(f.db), []); assert.deepEqual(f.runs().map(lines), [lines(one)]); assert.deepEqual(pend(f.db), []);
+});

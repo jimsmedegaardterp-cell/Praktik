@@ -98,11 +98,14 @@ export function nearestDay(p, days, extraClosed = [], min = '') {
   for (let n = 0; n < 90; n++) for (const d of n ? [addDays(p, n), addDays(p, -n)] : [p]) if (d >= min && days.includes(weekday(d)) && !isClosedDay(d, extraClosed)) return d;
   return p < min ? nextWorkday(min, extraClosed) : p;
 }
-/** Planlagt dato for en rytmedato hos en kunde med ugedage. Ville gangen lande samme dag som den næste i serien (ugekunde, hvis eneste dag er lukket), køres den på sin almindelige dag. */
+/**
+ * Planlagt dato for en rytmedato hos en kunde med ugedage, tidligst `min`. Ville gangen – også på grund af `min` – lande samme dag som den næste i serien
+ * (ugekunde, hvis eneste dag er lukket eller forbi), køres den på sin almindelige dag i stedet, så to gange aldrig lægges oven i hinanden.
+ */
 export function plannedOn(r, { days = null, weeks = 0, min = '' } = {}, extraClosed = []) {
-  const p = plannedFor(r, extraClosed); if (!days) return p; const d = nearestDay(p, days, extraClosed);
-  if (weeks && d >= nearestDay(plannedFor(addDays(r, weeks * 7), extraClosed), days, extraClosed)) return p < min ? nearestDay(p, days, extraClosed, min) : p;
-  return d < min ? nearestDay(p, days, extraClosed, min) : d;
+  const p = plannedFor(r, extraClosed); if (!days) return p; const at = (x) => nearestDay(x, days, extraClosed, min); const d = at(p); if (!weeks) return d;
+  const next = at(plannedFor(addDays(r, weeks * 7), extraClosed)); if (d < next) return d;
+  const own = p < min ? nextWorkday(min, extraClosed) : p; return own === next ? nextWorkday(addDays(own, 1), extraClosed) : own;
 }
 
 /* ---------------- Besøgsplan ----------------
@@ -220,24 +223,37 @@ export function undoVisit(visit, { by, at, reason = '', hold = null }) {
 export const payStamps = (v) => [...(v?.payrollHist || []), ...(v?.payroll ? [v.payroll] : [])];
 /**
  * Fjern besøg fra planen. Et åbent besøg kan have lønstempler (registreringen blev fortrudt efter afregningen), og så mangler modposten endnu: det slettes ikke,
- * men bliver stående som aflyst (payOnly: uden for kalender og optimering), så beløbet trækkes fra præcis én gang.
+ * men bliver stående som aflyst (payOnly: uden for kalender og optimering), så beløbet trækkes fra præcis én gang. Det gælder også en fortrudt registrering uden
+ * stempel: en anden enhed kan have afregnet den, uden at denne ved det endnu, og uden sporet ville synk hente den gamle registrering tilbage.
  */
+export const payTrace = (v) => payStamps(v).length > 0 || (v.history || []).some((h) => h.action === 'fortrudt');
 export const payStub = (v, { by = null, at }) => ({ ...completeVisit(v, { result: 'aflyst', opId: 'loen:' + v.id, by, at, note: 'Fjernet fra planen. Beholdt, fordi lønnen er afregnet' }).visit, payOnly: true });
-export const dropVisits = (visits, hit, who) => visits.flatMap((v) => (!hit(v) ? [v] : payStamps(v).length ? [v.payOnly ? v : payStub(v, who)] : []));
+export const dropVisits = (visits, hit, who) => visits.flatMap((v) => (!hit(v) ? [v] : payTrace(v) ? [v.payOnly ? v : payStub(v, who)] : []));
 
 /* ---------------- Lønkørsler (db.payRuns) ----------------
  * Hver afregning er én post med fortløbende nummer som id, og databasens nøgle er unik: to enheder kan ikke begge oprette nummer n (services.settleShared).
  * Posten har kørslens linjer, præcis som de blev eksporteret, og ændres aldrig. Stemplerne på besøgene er en kopi, som sættes igen, hvis den mangler.
  * Afregninger uden fælles database (og fra før posterne) findes kun som stempler. void = kundedata er ryddet; kun nummeret er tilbage.
  */
-export const payRunList = (db) => (db.payRuns || []).filter((r) => !r.void).sort((a, b) => a.seq - b.seq);
+export const payRunList = (db) => (db.payRuns || []).filter((r) => !r.void && !r.lost).sort((a, b) => a.seq - b.seq);
 export const nextPayRun = (db) => { const seq = 1 + Math.max(0, ...(db.payRuns || []).map((r) => r.seq)); return { id: 'loen-' + String(seq).padStart(6, '0'), seq }; };
 export const voidPayRun = ({ id, seq, run, at }) => ({ id, seq, run, at, void: true });
 /** Alle kørsler pr. besøg, ældste først: stemplerne plus de kørsler, hvis stempel mangler. → (besøg) => kæden */
 export function payChains(db) {
   const by = new Map(), seq = new Map(); for (const r of payRunList(db)) { seq.set(r.run, r.seq); for (const id in r.amounts) by.set(id, [...(by.get(id) || []), r]); }
   return (v) => { const out = payStamps(v); for (const r of by.get(v.id) || []) { if (out.some((p) => p.run === r.run)) continue; const later = out.findIndex((p) => seq.get(p.run) > r.seq);
-    out.splice(later < 0 ? out.length : later, 0, { run: r.run, at: r.at, to: r.to, by: r.by, amounts: r.amounts[v.id] }); } return out; };
+    out.splice(later < 0 ? out.length : later, 0, { run: r.run, at: r.at, to: r.to, by: r.by, no: r.seq, of: Object.keys(r.amounts).length, amounts: r.amounts[v.id] }); } return out; };
+}
+/** Kørsler, der er slettet på serveren (af en ældre version af appen), og som denne enhed ikke har en kopi af. Kun nummeret kendes. */
+export const lostPayRuns = (db) => (db.payRuns || []).filter((r) => r.lost && !r.void);
+/** Genskab mistede kørsler ud fra stemplerne – kun når ALLE kørslens besøg har deres stempel (no = nummer, of = antal). → antal genskabt */
+export function rebuildPayRuns(db) {
+  let n = 0;
+  for (const r of lostPayRuns(db)) { const hits = (db.visits || []).flatMap((v) => { const c = payStamps(v), i = c.findIndex((p) => p.no === r.seq); return i < 0 ? [] : [{ v, p: c[i], prev: c[i - 1]?.amounts || {} }]; });
+    if (!hits.length || hits.length !== hits[0].p.of || new Set(hits.map((h) => h.p.run)).size !== 1) continue; const { run, at, to, by } = hits[0].p; const lines = []; const amounts = {};
+    for (const { v, p, prev } of hits) { amounts[v.id] = p.amounts; for (const e of new Set([...Object.keys(p.amounts), ...Object.keys(prev)])) { const c = round2((p.amounts[e]?.com || 0) - (prev[e]?.com || 0)); if (Math.abs(c) >= 0.01) lines.push({ visitId: v.id, e, base: round2((p.amounts[e]?.base || 0) - (prev[e]?.base || 0)), com: c, pct: p.amounts[e]?.pct || 0, kind: Object.keys(prev).length ? 'rettelse' : 'ny', date: v.completion?.at?.slice(0, 10) || at.slice(0, 10) }); } }
+    db.payRuns = db.payRuns.map((x) => (x === r ? { id: r.id, seq: r.seq, run, at, to, by, lines, amounts, rebuilt: true } : x)); n++; }
+  return n;
 }
 /** Sæt manglende stempler. → antal ændrede besøg */
 export function stampPayRuns(db) {

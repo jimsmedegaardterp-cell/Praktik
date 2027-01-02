@@ -2,7 +2,7 @@
 // Princip: det, der skal bestå af hensyn til løn, omsætning og bogføring, er opregnet her (hvidliste); alt andet fjernes – så et nyt felt på
 // en kunde eller adresse ikke bliver glemt. Alle funktioner er gentagelige: kørt to gange giver det samme, og synk kan derfor køre dem igen,
 // hvis en enhed, der var offline, sender noget om en slettet kunde.
-import { invoiceQueue, releasedVisits, undoneInvoiced, payStamps, payStub } from './domain.js';
+import { invoiceQueue, releasedVisits, undoneInvoiced, payStamps, payTrace, payStub } from './domain.js';
 
 export const ERASED_NAME = 'Slettet kunde';
 const WORK = 'Udført arbejde', EXTRA = 'Ekstraopgave', GONE = '[slettet]';
@@ -131,7 +131,7 @@ export function eraseCustomer(db, id, ident = identityOf(db, id)) {
   const mine = (x) => x.customerId === id; const drop = () => null;
   // kladder først: de kendes kun på besøgets id
   for (const k of Object.keys(db.vdraft || {})) if (owns(k)) { delete db.vdraft[k]; n++; }
-  each('visits', mine, (v) => (!open(v) ? bareVisit(v) : payStamps(v).length ? bareVisit(payStub(v, { at: payStamps(v).at(-1).at })) : null)); // afregnet og fortrudt: modposten mangler endnu
+  each('visits', mine, (v) => (!open(v) ? bareVisit(v) : payTrace(v) ? bareVisit(payStub(v, { at: payStamps(v).at(-1)?.at || v.history.filter((h) => h.action === 'fortrudt').at(-1).at })) : null)); // fortrudt og måske afregnet: modposten mangler endnu
   const c = db.customers[i], bare = bareCustomer(c); if (!same(bare, c)) { for (const k of Object.keys(c)) delete c[k]; Object.assign(c, bare); n++; }
   each('addresses', mine, bareAddress); each('agreements', mine, bareAgreement);
   const loose = looseNotes(db, id, ident); const carried = (x) => loose.mine(x.no, x.name, x.unsure);

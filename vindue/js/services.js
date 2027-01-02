@@ -40,7 +40,7 @@ export const visitsOf = (db, a, from, to, existing = [], min = from) => D.genera
 /** Hvor lander et besøg ud fra rytmen? days = kundens ugedage, base = datoen (uden udjævning), ok = må det ligge den dag? */
 function landing(db) {
   const closed = db.closedDays || [], days = wishOf(db), weeks = new Map(db.agreements.map((a) => [a.id, a.intervalWeeks]));
-  const of = (v) => days(v.customerId); return { days: of, next: (v) => D.plannedOn(D.addDays(v.rhythmDate, (weeks.get(v.agreementId) || 52) * 7), { days: of(v) }, closed), ok: (v, d) => !of(v) || of(v).includes(D.weekday(d)), base: (v) => D.plannedOn(v.rhythmDate, { days: of(v), weeks: weeks.get(v.agreementId) }, closed) };
+  const of = (v) => days(v.customerId); return { days: of, next: (v, min) => D.plannedOn(D.addDays(v.rhythmDate, (weeks.get(v.agreementId) || 52) * 7), { days: of(v), weeks: weeks.get(v.agreementId), min }, closed), ok: (v, d) => !of(v) || of(v).includes(D.weekday(d)), base: (v, min = '') => D.plannedOn(v.rhythmDate, { days: of(v), weeks: weeks.get(v.agreementId), min }, closed) };
 }
 /** Kommende besøg, der ligger på en ugedag, kunden ikke kan (flyttet i hånden, eller ingen anden mulighed). dates = kun de datoer. */
 export function wishBreaks(db, { from = '', dates = null, customerId = null } = {}) {
@@ -1295,7 +1295,7 @@ export function clearCustomerData(db, user) {
   // hvem de gamle kunde-id'er var (kundenr., ellers navn): kommer der senere arbejde ind fra en enhed, der var offline, kan det genkendes
   const cleared = [...(db.imports || []).filter((b) => b.kind === 'ryddet'), { batchId: uid('ryd'), at: now(), kind: 'ryddet', done: [], old: Object.fromEntries(db.customers.map((c) => [c.id, no(c) ? [no(c)] : [null, c.name]])) }];
   for (const k of ['customers', 'addresses', 'agreements', 'routes', 'visits', 'invoiceLinks', 'smsMessages', 'imports']) db[k] = [];
-  db.imports = cleared; if (db.payRuns) db.payRuns = db.payRuns.map(D.voidPayRun); // numrene er brugt og må ikke genbruges
+  db.imports = cleared; if (db.payRuns) db.payRuns = db.payRuns.map((r) => D.voidPayRun(r)); // numrene er brugt og må ikke genbruges
   db.customerNotes = notes; db.dayPlans = {}; db.vdraft = {};
   db.settings.dblOk = (db.settings.dblOk || []).filter((k) => String(k).startsWith('s:')); db.settings.realData = true; // "Det er i orden" (kunde+opgaver) huskes
   audit(db, user.id, 'data.clearCustomers', '-', n);
@@ -1557,6 +1557,7 @@ export const payKey = (db, toIso) => JSON.stringify(payrollPending(db, toIso).ma
  */
 export async function settleShared(db, user, toIso, { seen, sync, claim }) {
   require_(user, 'economy.view'); if (!(await sync())) throw new Error('Kræver net: appen skal først tjekke, om lønnen er afregnet på en anden enhed. Intet er afregnet.');
+  const lost = D.lostPayRuns(db); if (lost.length) throw new Error(`Lønafregning nr. ${lost.map((r) => r.seq).join(', ')} mangler: en ældre version af appen har slettet den. Åbn appen på den enhed, der afregnede, så lægges den tilbage. Intet er afregnet.`);
   settleExtras(db); const lines = payrollPending(db, toIso); if (!lines.length) throw new Error('Intet at afregne'); if (payKey(db, toIso) !== seen) throw new Error('Beløbene er ændret på en anden enhed. Intet er afregnet. Se dem igen.');
   const amounts = {}; for (const id of new Set(lines.map((l) => l.visitId))) amounts[id] = visitCommission(db, db.visits.find((v) => v.id === id));
   const run = { ...D.nextPayRun(db), run: uid('pay'), at: now(), to: toIso, by: user.id, lines, amounts }; let mine;
@@ -1565,6 +1566,11 @@ export async function settleShared(db, user, toIso, { seen, sync, claim }) {
   if (!(db.payRuns ||= []).some((r) => r.id === run.id)) db.payRuns.push(run); D.stampPayRuns(db);
   audit(db, user.id, 'payroll.settle', run.run, { to: toIso, lines: lines.length, no: run.seq });
   return { id: run.run, at: run.at, to: toIso, lines, totals: payrollTotals(lines) };
+}
+/** Jim har opgivet at finde en mistet afregning. Nummeret forbliver brugt; besøg uden stempel kommer med igen og skal kontrolleres mod lønnen. */
+export function dropLostRun(db, user, id) {
+  require_(user, 'economy.view'); const r = D.lostPayRuns(db).find((x) => x.id === id); if (!r) return false;
+  db.payRuns = db.payRuns.map((x) => (x === r ? { ...r, void: true } : x)); audit(db, user.id, 'payroll.lost', id, { no: r.seq }); return true;
 }
 /** Tidligere afregninger (nyeste først): kørslernes egne linjer, og for afregninger uden post genskabt fra stemplerne på besøgene. */
 export function payrollRuns(db) {
@@ -1636,7 +1642,7 @@ export function replanHolidays(db, todayIso, level = null) {
     const b = L.base(v);
     if (!level && v.lvl && v.plannedDate >= from) delete v.lvl; // udjævning slået fra
     if (level?.fromIso && v.lvl && b < level.fromIso && b >= from) delete v.lvl; // skulle have været kørt før startdatoen: som planlagt
-    let p = addOpen(b, v.lvl || 0, closed); if (days && p < from) p = D.nearestDay(b, days, closed, from);
+    let p = addOpen(b, v.lvl || 0, closed); if (days && p < from) p = L.base(v, from);
     if (p !== v.plannedDate) { v.plannedDate = p; n++; }
   }
   if (level) n += levelDays(db, todayIso, level);
@@ -1660,9 +1666,9 @@ export function levelDays(db, todayIso, { capMin = 540, start = null, isOther = 
   if (levelSig.get(db) === sigOf()) return 0;
   const addr = new Map(db.addresses.map((a) => [a.id, a])); const A = (v) => addr.get(v.addressId) || {};
   const leg = (a, b) => { const k = km(a, b); return k == null ? 0 : (k * 1.3) / 50 * 60 * factor; };
-  const base = (v) => { const b = L.base(v); return b >= from ? b : L.days(v) ? D.nearestDay(b, L.days(v), closed, from) : from; };
+  const base = (v) => { const b = L.base(v); return b >= from ? b : L.days(v) ? L.base(v, from) : from; };
   // kan kunden køres på en senere dag inden for maxSlide? Ellers skal besøget med i dag og går forud for dem, der kan vente
-  const canWait = (v, d) => { if (!L.days(v)) return true; for (let x = nextOpen(d, closed), n = openBetween(base(v), x, closed); n <= maxSlide; x = nextOpen(x, closed), n++) if (L.ok(v, x)) return x < L.next(v); return false; }; // aldrig oven i kundens næste gang
+  const canWait = (v, d) => { if (!L.days(v)) return true; for (let x = nextOpen(d, closed), n = openBetween(base(v), x, closed); n <= maxSlide; x = nextOpen(x, closed), n++) if (L.ok(v, x)) return x < L.next(v, from); return false; }; // aldrig oven i kundens næste gang
   const byBase = new Map(); for (const v of mov) { const b = base(v); if (!byBase.has(b)) byBase.set(b, []); byBase.get(b).push(v); }
   const fixedBy = new Map(); for (const v of fixed) { if (!fixedBy.has(v.plannedDate)) fixedBy.set(v.plannedDate, []); fixedBy.get(v.plannedDate).push(v); }
   const last = [...byBase.keys()].sort().pop(); const out = new Map(); let backlog = [];

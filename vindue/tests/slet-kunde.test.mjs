@@ -72,11 +72,12 @@ test('Forbindelsen ryger under sletningen, og en anden enhed retter kunden imens
   assert.ok(a.customers.find((x) => x.id === id).deleted); clean(a); clean(b); clean(await be.pull('o', null), 'server');
 });
 
-test('Arbejde fra en offline enhed efter sletningen: tabes ikke, kan ikke faktureres til "Slettet kunde", og kan fortrydes helt væk', async () => {
+test('Arbejde fra en offline enhed efter sletningen: tabes ikke, kan ikke faktureres til "Slettet kunde", og kan fortrydes, så kun et spor uden persondata er tilbage', async () => {
   const { db, id, v } = setup(); bill(db, v); const late = clone(db.visits.find((x) => x.customerId === id && x.status === 'planlagt')); S.deleteCustomer(db, admin, id);
   db.visits.push(D.completeVisit(late, { result: 'udfoert', opId: 'sen', by: 'e1', at: T + 'T10:00:00Z', note: 'hemmelig' }).visit); assert.equal(E.eraseDeleted(db), true); clean(db); assert.ok(D.invoiceQueue(db.visits, db.invoiceLinks).some((x) => x.id === late.id));
   await assert.rejects(() => S.approveInvoices(db, admin, [late.id], { createDraft: () => assert.fail('må ikke kaldes') }), /Kunden er slettet/); assert.equal(db.invoiceLinks.length, 1);
-  S.undoRegistration(db, admin, late.id); assert.ok(!db.visits.some((x) => x.id === late.id));
+  S.undoRegistration(db, admin, late.id); const left = db.visits.find((x) => x.id === late.id); // kun et spor uden persondata: en anden enhed kan have afregnet lønnen for besøget (#153)
+  assert.deepEqual([left.status, left.payOnly, left.service], ['aflyst', true, 'Udført arbejde']); clean(db); assert.ok(!D.invoiceQueue(db.visits, db.invoiceLinks).some((x) => x.id === late.id)); assert.equal(E.eraseDeleted(db), false, 'gentagelig');
 });
 
 test('Gendannelse af en backup fra før sletningen henter intet tilbage – heller ikke i log, noter og importadvarsler', () => {
