@@ -92,11 +92,14 @@ export function nearestDay(p, days, extraClosed = [], min = '') {
   for (let n = 0; n < 90; n++) for (const d of n ? [addDays(p, n), addDays(p, -n)] : [p]) if (d >= min && days.includes(weekday(d)) && !isClosedDay(d, extraClosed)) return d;
   return p < min ? nextWorkday(min, extraClosed) : p;
 }
-/** Planlagt dato for en rytmedato hos en kunde med ugedage. Ville gangen lande samme dag som den næste i serien (ugekunde, hvis eneste dag er lukket), køres den på sin almindelige dag. */
+/**
+ * Planlagt dato for en rytmedato hos en kunde med ugedage, tidligst `min`. Ville gangen – også på grund af `min` – lande samme dag som den næste i serien
+ * (ugekunde, hvis eneste dag er lukket eller forbi), køres den på sin almindelige dag i stedet, så to gange aldrig lægges oven i hinanden.
+ */
 export function plannedOn(r, { days = null, weeks = 0, min = '' } = {}, extraClosed = []) {
-  const p = plannedFor(r, extraClosed); if (!days) return p; const d = nearestDay(p, days, extraClosed);
-  if (weeks && d >= nearestDay(plannedFor(addDays(r, weeks * 7), extraClosed), days, extraClosed)) return p < min ? nearestDay(p, days, extraClosed, min) : p;
-  return d < min ? nearestDay(p, days, extraClosed, min) : d;
+  const p = plannedFor(r, extraClosed); if (!days) return p; const at = (x) => nearestDay(x, days, extraClosed, min); const d = at(p); if (!weeks) return d;
+  const next = at(plannedFor(addDays(r, weeks * 7), extraClosed)); if (d < next) return d;
+  const own = p < min ? nextWorkday(min, extraClosed) : p; return own === next ? nextWorkday(addDays(own, 1), extraClosed) : own;
 }
 
 /* ---------------- Besøgsplan ----------------

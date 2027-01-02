@@ -40,7 +40,7 @@ export const visitsOf = (db, a, from, to, existing = [], min = from) => D.genera
 /** Hvor lander et besøg ud fra rytmen? days = kundens ugedage, base = datoen (uden udjævning), ok = må det ligge den dag? */
 function landing(db) {
   const closed = db.closedDays || [], days = wishOf(db), weeks = new Map(db.agreements.map((a) => [a.id, a.intervalWeeks]));
-  const of = (v) => days(v.customerId); return { days: of, next: (v) => D.plannedOn(D.addDays(v.rhythmDate, (weeks.get(v.agreementId) || 52) * 7), { days: of(v) }, closed), ok: (v, d) => !of(v) || of(v).includes(D.weekday(d)), base: (v) => D.plannedOn(v.rhythmDate, { days: of(v), weeks: weeks.get(v.agreementId) }, closed) };
+  const of = (v) => days(v.customerId); return { days: of, next: (v, min) => D.plannedOn(D.addDays(v.rhythmDate, (weeks.get(v.agreementId) || 52) * 7), { days: of(v), weeks: weeks.get(v.agreementId), min }, closed), ok: (v, d) => !of(v) || of(v).includes(D.weekday(d)), base: (v, min = '') => D.plannedOn(v.rhythmDate, { days: of(v), weeks: weeks.get(v.agreementId), min }, closed) };
 }
 /** Kommende besøg, der ligger på en ugedag, kunden ikke kan (flyttet i hånden, eller ingen anden mulighed). dates = kun de datoer. */
 export function wishBreaks(db, { from = '', dates = null, customerId = null } = {}) {
@@ -1642,7 +1642,7 @@ export function replanHolidays(db, todayIso, level = null) {
     const b = L.base(v);
     if (!level && v.lvl && v.plannedDate >= from) delete v.lvl; // udjævning slået fra
     if (level?.fromIso && v.lvl && b < level.fromIso && b >= from) delete v.lvl; // skulle have været kørt før startdatoen: som planlagt
-    let p = addOpen(b, v.lvl || 0, closed); if (days && p < from) p = D.nearestDay(b, days, closed, from);
+    let p = addOpen(b, v.lvl || 0, closed); if (days && p < from) p = L.base(v, from);
     if (p !== v.plannedDate) { v.plannedDate = p; n++; }
   }
   if (level) n += levelDays(db, todayIso, level);
@@ -1666,9 +1666,9 @@ export function levelDays(db, todayIso, { capMin = 540, start = null, isOther = 
   if (levelSig.get(db) === sigOf()) return 0;
   const addr = new Map(db.addresses.map((a) => [a.id, a])); const A = (v) => addr.get(v.addressId) || {};
   const leg = (a, b) => { const k = km(a, b); return k == null ? 0 : (k * 1.3) / 50 * 60 * factor; };
-  const base = (v) => { const b = L.base(v); return b >= from ? b : L.days(v) ? D.nearestDay(b, L.days(v), closed, from) : from; };
+  const base = (v) => { const b = L.base(v); return b >= from ? b : L.days(v) ? L.base(v, from) : from; };
   // kan kunden køres på en senere dag inden for maxSlide? Ellers skal besøget med i dag og går forud for dem, der kan vente
-  const canWait = (v, d) => { if (!L.days(v)) return true; for (let x = nextOpen(d, closed), n = openBetween(base(v), x, closed); n <= maxSlide; x = nextOpen(x, closed), n++) if (L.ok(v, x)) return x < L.next(v); return false; }; // aldrig oven i kundens næste gang
+  const canWait = (v, d) => { if (!L.days(v)) return true; for (let x = nextOpen(d, closed), n = openBetween(base(v), x, closed); n <= maxSlide; x = nextOpen(x, closed), n++) if (L.ok(v, x)) return x < L.next(v, from); return false; }; // aldrig oven i kundens næste gang
   const byBase = new Map(); for (const v of mov) { const b = base(v); if (!byBase.has(b)) byBase.set(b, []); byBase.get(b).push(v); }
   const fixedBy = new Map(); for (const v of fixed) { if (!fixedBy.has(v.plannedDate)) fixedBy.set(v.plannedDate, []); fixedBy.get(v.plannedDate).push(v); }
   const last = [...byBase.keys()].sort().pop(); const out = new Map(); let backlog = [];
