@@ -108,10 +108,10 @@ export function orderByWindow(order, info, { start = null, at, stopMin = 0, fact
   let built = base.filter((i) => due(i) == null); for (const i of timed) { let b = null; for (let j = 0; j <= built.length; j++) { const x = [...built.slice(0, j), i, ...built.slice(j)]; const c = cost(x); if (!b || c < b.c - 1e-6) b = { x, c }; } built = b.x; }
   const best = [base, [...base].reverse(), built, [...timed, ...base.filter((i) => due(i) == null)]].map(improve).reduce((a, b) => (b.c < a.c - 1e-6 ? b : a)); return best.t.flatMap((i) => S[i].ids);
 }
-/** En dag med tidsrum, målt fra afgang til hjemkomst med skønnede køretider og appens egen rækkefølge. → { order, span, wait, late } (minutter; late = den største forsinkelse) */
+/** En dag med tidsrum, målt fra afgang til hjemkomst med skønnede køretider og appens egen rækkefølge. → { order, span, wait, late: Map(id → minutter for sent) } */
 export function windowDay(visits, routes, info, start, { at, stopMin = 0, factor = 1 }) {
   const order = orderByWindow(bestDayOrder(visits, routes, (v) => info(v.id).a, start), info, { start, at, stopMin, factor }); const legs = estimateLegs(order.map((id) => info(id).a), start).map((l) => (l.sec == null ? null : l.sec / 60 * factor));
-  const r = arrivals(order, info, legs, { at, stopMin, fromStart: start?.lat != null }); return { order, span: r.end - at, wait: r.wait, late: Math.max(0, ...[...r.at.values()].map((x) => x.late)) };
+  const r = arrivals(order, info, legs, { at, stopMin, fromStart: start?.lat != null }); return { order, span: r.end - at, wait: r.wait, late: new Map([...r.at].map(([id, x]) => [id, x.late])) };
 }
 /** Optimal rækkefølge med luftlinje (bruges uden Google, og som udgangspunkt for Google ved > 25 stop). */
 export function localOptimal(visits, addrOf, start) {
