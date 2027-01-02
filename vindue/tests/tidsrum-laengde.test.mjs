@@ -60,3 +60,7 @@ test('"saml dage" lægger ikke en kort dag ind, hvor ventetiden gør dagen for l
   const [p] = S.shortDayProposals(ok, { ...opts, measure: M }); assert.deepEqual([p.date, p.parts[0].to, p.parts[0].before, p.parts[0].after], ['2027-03-10', DAY, 300, 480]);
   const [q] = S.shortDayProposals(bad, { ...opts, measure: { ...M, dayStart: null } }); assert.ok(q, 'forudsætning: uden ventetid foreslås den'); assert.throws(() => S.collectShortDay(bad, admin, q, { ...opts, measure: M }), /ændret/); S.collectShortDay(ok, admin, p, { ...opts, measure: M }); assert.equal(day(ok).span, 480);
 });
+test('Gennemfør: ét besøg, hvis tidsrum alene gør dagen for lang, må flyttes til en tom dag; sammen med andre afvises det', () => {
+  const one = mk([[60, '17:00', '', W]]); const c = chk(one, [move(one, 0, DAY)]); assert.deepEqual(c.violations, []); assert.ok(c.diag.some((x) => x.d === DAY && x.total === 630));
+  const two = mk([[30, '16:00'], [60, '17:00', '', W]]); assert.deepEqual([on(chk(two, [move(two, 1, DAY)])).total, on(chk(two, [move(two, 1, DAY)])).window], [630, true]);
+});
