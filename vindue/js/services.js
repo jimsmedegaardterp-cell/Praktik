@@ -315,7 +315,7 @@ export function updateAgreement(db, a, { price, dropNext, ...vals }, todayIso) {
   const rhythmChanged = !['intervalWeeks', 'anchorDate', 'seasonMonths'].every(same) || a.active !== vals.active;
   Object.assign(a, vals);
   const open = (v) => v.agreementId === a.id && v.status === 'planlagt' && v.plannedDate >= todayIso;
-  if (rhythmChanged) { a.idPrefix = `${a.id}~${a.anchorDate}~${a.intervalWeeks}`; db.visits = db.visits.filter((v) => !(open(v) && !v.manual)); }
+  if (rhythmChanged) { a.idPrefix = `${a.id}~${a.anchorDate}~${a.intervalWeeks}`; db.visits = D.dropVisits(db.visits, (v) => open(v) && !v.manual, { at: now() }); }
   else for (const v of db.visits) if (open(v)) Object.assign(v, { price: D.priceAt(a, v.plannedDate), service: a.service, durationMin: a.durationMin }, (v.routeId || null) === oldRoute ? { routeId: a.routeId } : {});
   return rhythmChanged;
 }
@@ -1003,7 +1003,7 @@ export function moveToRoute(db, user, agreementIds, routeId, todayIso, untilIso)
     a.routeId = routeId;
     if (a.intervalWeeks) {
       a.anchorDate = anchor; a.idPrefix = `${a.id}~${anchor}`;
-      db.visits = db.visits.filter((v) => !(v.agreementId === a.id && v.status === 'planlagt' && !v.manual && v.plannedDate >= todayIso));
+      db.visits = D.dropVisits(db.visits, (v) => v.agreementId === a.id && v.status === 'planlagt' && !v.manual && v.plannedDate >= todayIso, { by: user.id, at: now() });
       const nv = D.generateVisits(a, anchor, untilIso, db.visits.filter((v) => v.agreementId === a.id), db.closedDays); db.visits.push(...nv); visits += nv.length;
     }
     for (const v of db.visits) if (v.agreementId === a.id && v.status === 'planlagt' && v.manual && v.plannedDate >= todayIso) v.routeId = routeId;
@@ -1062,7 +1062,7 @@ export function applyRouteMoves(db, user, moves, startIso, untilIso, routeAnchor
       // (hverdagsnormaliseret: en lørdagsrytme køres om mandagen – vinduet regnes fra den faktiske hverdag)
       const orig = a.optBase?.at === a.anchorDate ? a.optBase.orig : wkdayOf(a.anchorDate); a.optBase = { orig, at: anchor };
       if (r) a.routeId = r.id; a.anchorDate = anchor; a.idPrefix = `${a.id}~${anchor}`;
-      db.visits = db.visits.filter((v) => !(v.agreementId === a.id && v.status === 'planlagt' && !v.manual && v.plannedDate >= startIso));
+      db.visits = D.dropVisits(db.visits, (v) => v.agreementId === a.id && v.status === 'planlagt' && !v.manual && v.plannedDate >= startIso, { by: user.id, at: now() });
       const nv = D.generateVisits(a, fromR, untilIso, db.visits.filter((v) => v.agreementId === a.id), db.closedDays); db.visits.push(...nv); visits += nv.length;
       if (r) for (const v of db.visits) if (v.agreementId === a.id && v.manual && v.status === 'planlagt' && v.plannedDate >= startIso) v.routeId = r.id;
     }
@@ -1205,7 +1205,7 @@ export function undoDelta(db, delta, todayIso, out = { reverted: 0, restored: 0,
     const a = ags.get(agId), ae = delta.agreements.find((x) => x.id === agId && x.ks); if (!a || !ae) continue;
     const after = { ...a }; for (const k of ae.ks) setKey(after, k, ae.a); // aftalen, som operationen efterlod den
     const ids = new Set(delta.visits.map((e) => e.add?.id).filter(Boolean)); for (const v of db.visits) ids.add(v.id);
-    const ks = [...ids].filter((id) => id.startsWith(pre + '#')).map((id) => Number(id.slice(pre.length + 1))).filter(Number.isInteger);
+    const ks = [...ids].filter((id) => id.startsWith(pre + '#')).map((id) => Number(id.slice(pre.length + 1).replace(/\++$/, ''))).filter(Number.isInteger);
     if (ks.length && after.intervalWeeks) { const have = new Set(ks); for (let k = Math.min(...ks); k < Math.max(...ks); k++) if (!have.has(k)) { const r = D.rhythmDate(after, k); if (D.inSeason(after, r)) addT(agId, r); } }
   }
   const oldEnd = new Map(); for (const e of delta.visits) if (e.del) { const d = key(e.del), m = oldEnd.get(e.del.agreementId); if (!m || d > m) oldEnd.set(e.del.agreementId, d); }
@@ -1271,7 +1271,7 @@ export function clearCustomerData(db, user) {
   // hvem de gamle kunde-id'er var (kundenr., ellers navn): kommer der senere arbejde ind fra en enhed, der var offline, kan det genkendes
   const cleared = [...(db.imports || []).filter((b) => b.kind === 'ryddet'), { batchId: uid('ryd'), at: now(), kind: 'ryddet', done: [], old: Object.fromEntries(db.customers.map((c) => [c.id, no(c) ? [no(c)] : [null, c.name]])) }];
   for (const k of ['customers', 'addresses', 'agreements', 'routes', 'visits', 'invoiceLinks', 'smsMessages', 'imports']) db[k] = [];
-  db.imports = cleared;
+  db.imports = cleared; if (db.payRuns) db.payRuns = db.payRuns.map(D.voidPayRun); // numrene er brugt og må ikke genbruges
   db.customerNotes = notes; db.dayPlans = {}; db.vdraft = {};
   db.settings.dblOk = (db.settings.dblOk || []).filter((k) => String(k).startsWith('s:')); db.settings.realData = true; // "Det er i orden" (kunde+opgaver) huskes
   audit(db, user.id, 'data.clearCustomers', '-', n);
@@ -1307,7 +1307,7 @@ export function strandedWork(db) {
   const live = db.customers.filter((c) => !c.deleted && !old[c.id]); const used = new Set();
   return [...found.values()].map((x) => { const [no, name] = old[x.visit.customerId]; const customer = findByNo(live, no, name || db.customers.find((c) => c.id === x.visit.customerId)?.name);
     const gap = (v) => Math.abs(Date.parse(v.plannedDate) - Date.parse(x.visit.plannedDate)) / 864e5 + (v.service === x.visit.service ? 0 : 0.5);
-    const target = customer ? db.visits.filter((v) => v.customerId === customer.id && v.status === 'planlagt' && !used.has(v.id) && gap(v) <= 14).sort((p, q) => gap(p) - gap(q))[0] || null : null; if (target) used.add(target.id);
+    const target = customer ? db.visits.filter((v) => v.customerId === customer.id && v.status === 'planlagt' && !v.payroll && !used.has(v.id) && gap(v) <= 14).sort((p, q) => gap(p) - gap(q))[0] || null : null; if (target) used.add(target.id);
     return { ...x, customer, target, label: customer?.name || name || `Kundenr. ${no}` }; });
 }
 /** Admins afgørelse: 'overfoer' = registreringen flyttes til den nye kunde (det planlagte besøg bliver til det udførte); 'slet' = den kasseres. */
@@ -1316,7 +1316,7 @@ export function resolveStranded(db, user, visitId, how) {
   if (how === 'overfoer') { if (!x.customer) throw new Error('Kunden findes ikke (entydigt) i de nye data');
     const base = x.target || { id: uid('v'), customerId: x.customer.id, addressId: db.addresses.find((a) => a.customerId === x.customer.id)?.id || null, agreementId: null, routeId: null, plannedDate: v.plannedDate, durationMin: v.durationMin, manual: true };
     const nv = { ...base, history: [...(base.history || []), ...(v.history || []), { at: now(), action: 'overført', from: v.id, by: user.id }] };
-    for (const k of ['status', 'completion', 'price', 'service', 'extras', 'split']) if (v[k] !== undefined) nv[k] = v[k];
+    for (const k of ['status', 'completion', 'price', 'service', 'extras', 'split', 'payroll', 'payrollHist']) if (v[k] !== undefined) nv[k] = v[k]; // er lønnen afregnet, følger den med
     db.visits = db.visits.filter((w) => w.id !== nv.id); db.visits.push(nv); }
   db.visits = db.visits.filter((w) => w.id !== v.id); (db.imports.find((b) => b.kind === 'ryddet' && b.old[v.customerId]).done ||= []).push(v.id);
   // den gamle kunde fjernes, hvis enheden havde genskabt den, og intet længere hører til den
@@ -1368,7 +1368,7 @@ export function removeAddress(db, user, addressId, { moveTo = null, today }) {
     if (to) { g.addressId = to.id; moved++; } else { deleteAgreement(db, user, g.id, today); stopped++; }
   }
   if (to) for (const v of db.visits) if (v.addressId === a.id && open(v)) { v.addressId = to.id; visitsMoved++; }
-  db.visits = db.visits.filter((v) => !(v.addressId === a.id && open(v) && v.plannedDate >= today));
+  db.visits = D.dropVisits(db.visits, (v) => v.addressId === a.id && open(v) && v.plannedDate >= today, { by: user.id, at: now() });
   for (const r of db.routes) if (r.order?.includes(a.id)) r.order = to && !r.order.includes(to.id) ? r.order.map((x) => (x === a.id ? to.id : x)) : r.order.filter((x) => x !== a.id);
   for (const n of db.customerNotes || []) if (n.addressId === a.id) n.addressId = (to || others[0]).id;
   const archived = db.visits.some((v) => v.addressId === a.id);
@@ -1379,13 +1379,13 @@ export function removeAddress(db, user, addressId, { moveTo = null, today }) {
 export function deleteAgreement(db, user, agreementId, todayIso) {
   require_(user, 'agreement.edit');
   const a = db.agreements.find((x) => x.id === agreementId); if (!a) throw new Error('Aftalen findes ikke');
-  const before = db.visits.length;
-  db.visits = db.visits.filter((v) => !(v.agreementId === a.id && (v.status === 'planlagt' || v.status === 'udsat') && v.plannedDate >= todayIso));
+  const hit = (v) => v.agreementId === a.id && (v.status === 'planlagt' || v.status === 'udsat') && v.plannedDate >= todayIso; const removedVisits = db.visits.filter(hit).length;
+  db.visits = D.dropVisits(db.visits, hit, { by: user.id, at: now() });
   db.agreements = db.agreements.filter((x) => x.id !== a.id);
   const r = db.routes.find((x) => x.id === a.routeId);
   if (r?.order && !db.agreements.some((x) => x.routeId === r.id && x.addressId === a.addressId)) r.order = r.order.filter((x) => x !== a.addressId);
-  audit(db, user.id, 'agreement.delete', a.id, { service: a.service, removedVisits: before - db.visits.length });
-  return { removedVisits: before - db.visits.length };
+  audit(db, user.id, 'agreement.delete', a.id, { service: a.service, removedVisits });
+  return { removedVisits };
 }
 
 /** Tekst på fakturaen for et besøg: aftalens fakturatekst (eller en anden af kundens aftaler, hvis opgaven er skiftet); ellers opgaven. */
@@ -1499,13 +1499,13 @@ export function visitCommission(db, v) {
   return out;
 }
 export function payrollPending(db, toIso) {
-  const from = db.settings.payrollFrom || '0000'; const lines = [];
+  const from = db.settings.payrollFrom || '0000'; const lines = []; const chain = D.payChains(db);
   for (const v of db.visits) {
-    const d = v.completion?.at?.slice(0, 10); const cur = visitCommission(db, v);
-    if (!v.payroll) { if (!d || d < from || d > toIso) continue; for (const [e, x] of Object.entries(cur)) lines.push({ visitId: v.id, e, base: x.base, com: x.com, pct: x.pct, kind: 'ny', date: d }); continue; }
-    const prev = v.payroll.amounts || {};
+    const d = v.completion?.at?.slice(0, 10); const cur = visitCommission(db, v); const last = chain(v).at(-1);
+    if (!last) { if (!d || d < from || d > toIso) continue; for (const [e, x] of Object.entries(cur)) lines.push({ visitId: v.id, e, base: x.base, com: x.com, pct: x.pct, kind: 'ny', date: d }); continue; }
+    const prev = last.amounts || {};
     for (const e of new Set([...Object.keys(cur), ...Object.keys(prev)])) { const db_ = Math.round(((cur[e]?.base || 0) - (prev[e]?.base || 0)) * 100) / 100; const dc = Math.round(((cur[e]?.com || 0) - (prev[e]?.com || 0)) * 100) / 100;
-      if (Math.abs(dc) >= 0.01) lines.push({ visitId: v.id, e, base: db_, com: dc, pct: cur[e]?.pct || 0, kind: 'rettelse', date: d || v.payroll.at.slice(0, 10) }); }
+      if (Math.abs(dc) >= 0.01) lines.push({ visitId: v.id, e, base: db_, com: dc, pct: cur[e]?.pct || 0, kind: 'rettelse', date: d || last.at.slice(0, 10) }); }
   }
   return lines;
 }
@@ -1523,11 +1523,29 @@ export function settlePayroll(db, user, toIso) {
   audit(db, user.id, 'payroll.settle', run.run, { to: toIso, lines: lines.length });
   return { id: run.run, at: run.at, to: toIso, lines, totals: payrollTotals(lines) };
 }
-/** Tidligere afregninger, genskabt fra stemplerne på besøgene (nyeste først). */
+/** Det, brugeren ser, før der afregnes. Er det ændret ved synk, gælder svaret ikke længere. */
+export const payKey = (db, toIso) => JSON.stringify(payrollPending(db, toIso).map((l) => [l.visitId, l.e, l.base, l.com]).sort());
+/**
+ * Afregn med fælles database. Kørslen oprettes som nummer n hos serveren, FØR den findes på enheden eller kan hentes som fil. Har en anden enhed afregnet, siden denne
+ * sidst hentede, er nummeret optaget, og intet sker her. At synke først er ikke nok: to enheder kan begge nå at hente, før den første skriver.
+ * seen = payKey, da brugeren sagde ja. sync → true ved succes, claim(run) → true/false (sync.js). → som settlePayroll
+ */
+export async function settleShared(db, user, toIso, { seen, sync, claim }) {
+  require_(user, 'economy.view'); if (!(await sync())) throw new Error('Kræver net: appen skal først tjekke, om lønnen er afregnet på en anden enhed. Intet er afregnet.');
+  settleExtras(db); const lines = payrollPending(db, toIso); if (!lines.length) throw new Error('Intet at afregne'); if (payKey(db, toIso) !== seen) throw new Error('Beløbene er ændret på en anden enhed. Intet er afregnet. Se dem igen.');
+  const amounts = {}; for (const id of new Set(lines.map((l) => l.visitId))) amounts[id] = visitCommission(db, db.visits.find((v) => v.id === id));
+  const run = { ...D.nextPayRun(db), run: uid('pay'), at: now(), to: toIso, by: user.id, lines, amounts }; let mine;
+  try { mine = await claim(run); } catch { throw new Error('Forbindelsen røg, mens lønnen blev afregnet. Synkronisér: Står afregningen under "Tidligere afregninger", er den gennemført, og filen hentes der. Ellers er intet afregnet.'); }
+  if (!mine) { await sync(); throw new Error('Lønnen er lige blevet afregnet på en anden enhed. Intet er afregnet her. Se beløbene igen.'); }
+  if (!(db.payRuns ||= []).some((r) => r.id === run.id)) db.payRuns.push(run); D.stampPayRuns(db);
+  audit(db, user.id, 'payroll.settle', run.run, { to: toIso, lines: lines.length, no: run.seq });
+  return { id: run.run, at: run.at, to: toIso, lines, totals: payrollTotals(lines) };
+}
+/** Tidligere afregninger (nyeste først): kørslernes egne linjer, og for afregninger uden post genskabt fra stemplerne på besøgene. */
 export function payrollRuns(db) {
-  const runs = new Map();
-  for (const v of db.visits) { const st = [...(v.payrollHist || []), ...(v.payroll ? [v.payroll] : [])]; let prev = {};
-    for (const e of st) { const r = runs.get(e.run) || { id: e.run, at: e.at, to: e.to, lines: [] }; runs.set(e.run, r);
+  const runs = new Map(D.payRunList(db).map((r) => [r.run, { id: r.run, at: r.at, to: r.to, lines: r.lines }])); const fixed = new Set(runs.keys()); const chain = D.payChains(db);
+  for (const v of db.visits) { let prev = {};
+    for (const e of chain(v)) { if (fixed.has(e.run)) { prev = e.amounts || {}; continue; } const r = runs.get(e.run) || { id: e.run, at: e.at, to: e.to, lines: [] }; runs.set(e.run, r);
       for (const k of new Set([...Object.keys(e.amounts || {}), ...Object.keys(prev)])) { const c = Math.round(((e.amounts?.[k]?.com || 0) - (prev[k]?.com || 0)) * 100) / 100; if (Math.abs(c) < 0.01) continue;
         r.lines.push({ visitId: v.id, e: k, base: Math.round(((e.amounts?.[k]?.base || 0) - (prev[k]?.base || 0)) * 100) / 100, com: c, pct: e.amounts?.[k]?.pct || 0, kind: Object.keys(prev).length ? 'rettelse' : 'ny', date: v.completion?.at?.slice(0, 10) || e.at.slice(0, 10) }); }
       prev = e.amounts || {}; } }
@@ -1558,9 +1576,9 @@ export function addFixedExtra(db, user, visit, { text, price, min = 0, mode = 'h
 /** Fortryd en fast ydelse: aftalen stoppes, og dens kommende planlagte besøg fjernes. */
 export function removeFixedExtra(db, user, agreementId, todayIso) {
   const ag = db.agreements.find((a) => a.id === agreementId); if (!ag) return 0;
-  ag.active = false; const n = db.visits.length;
-  db.visits = db.visits.filter((v) => !(v.agreementId === ag.id && v.status === 'planlagt' && v.plannedDate >= todayIso));
-  audit(db, user.id, 'agreement.fixedExtraUndo', ag.id); return n - db.visits.length;
+  ag.active = false; const hit = (v) => v.agreementId === ag.id && v.status === 'planlagt' && v.plannedDate >= todayIso; const n = db.visits.filter(hit).length;
+  db.visits = D.dropVisits(db.visits, hit, { by: user.id, at: now() });
+  audit(db, user.id, 'agreement.fixedExtraUndo', ag.id); return n;
 }
 /** Forslag til ekstraopgaver: kundens egne (seneste pris/tid) og dem, der ofte bruges hos andre kunder. */
 export function extraSuggestions(db, customerId, max = 8) {

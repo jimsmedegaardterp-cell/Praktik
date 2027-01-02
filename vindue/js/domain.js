@@ -107,7 +107,8 @@ export function generateVisits(agreement, fromIso, toIso_, existing = [], extraC
   if (!agreement.active || !agreement.intervalWeeks) return []; // 0 = "Ikke fast"
   const have = new Set(existing.map((v) => v.id));
   // en dag, hvor aftalen allerede er registreret, får ikke et nyt planlagt besøg (fx når rytmen ændres, efter at dagens besøg er udført)
-  const taken = new Set(existing.filter((v) => v.agreementId === agreement.id && v.status !== 'planlagt').map((v) => v.plannedDate));
+  const taken = new Set(existing.filter((v) => v.agreementId === agreement.id && v.status !== 'planlagt' && !v.payOnly).map((v) => v.plannedDate));
+  const payOnly = new Set(existing.filter((v) => v.payOnly).map((v) => v.id)); // id'et er optaget af et lønspor: gangen skal stadig planlægges
   const out = [];
   const step = agreement.intervalWeeks * 7;
   let k = Math.max(0, Math.ceil(diffDays(agreement.anchorDate, fromIso) / step));
@@ -115,7 +116,7 @@ export function generateVisits(agreement, fromIso, toIso_, existing = [], extraC
     const r = rhythmDate(agreement, k);
     if (r > toIso_) break;
     if (!inSeason(agreement, r)) continue;
-    const id = `${agreement.idPrefix || agreement.id}#${k}`; // idPrefix sættes når rytmen/startdatoen ændres, så nye besøg ikke får gamle besøgs id
+    let id = `${agreement.idPrefix || agreement.id}#${k}`; while (payOnly.has(id)) id += '+'; // idPrefix sættes når rytmen/startdatoen ændres, så nye besøg ikke får gamle besøgs id
     if (have.has(id)) continue;
     const plannedDate = plannedFor(r, extraClosed); if (taken.has(plannedDate)) continue;
     out.push({
@@ -146,7 +147,7 @@ export const isBillable = (v) => BILLABLE.has(v.status);
 /** Tid på et besøg: aftalens tid + minutter på ekstraopgaver. */
 export const visitMin = (v) => (v.durationMin ?? 15) + (v.extras || []).reduce((s, x) => s + (Number(x?.min) || 0), 0);
 /** En enkelt opgave uden rute ("+ Ny opgave"), der er registreret: den skal kun faktureres og står hverken i kalenderen eller i dagens tid, kørsel og optimering. Skal den laves en bestemt dag, er den åben og står der. */
-export const offPlan = (v) => !!v.oneOff && !v.routeId && v.status !== 'planlagt' && v.status !== 'udsat';
+export const offPlan = (v) => !!v.payOnly || !!v.oneOff && !v.routeId && v.status !== 'planlagt' && v.status !== 'udsat';
 export const visitTotal = (v) => (v.price || 0) + (v.extras || []).reduce((s, x) => s + (Number(x.price) || 0), 0);
 
 /** Hvad afviger en ny registrering på fra den, besøget allerede har? Felter, der ikke er angivet, sammenlignes ikke. */
@@ -181,6 +182,7 @@ export function completeVisit(visit, { result, opId, by, at, note = '', price, c
 /** Hvorfor kan registreringen ikke fortrydes? null = den kan. Et link med fejl blokerer også: ved timeout kan kladden findes i e-conomic. */
 export function undoBlock(visit, invoiceLinks = []) {
   if (!visit?.completion || !FINAL.has(visit.status)) return 'Besøget er ikke registreret';
+  if (visit.payOnly) return 'Besøget er fjernet fra planen og findes kun, fordi lønnen er afregnet';
   const l = invoiceLinks.find((x) => x.visitIds.includes(visit.id) && x.status !== 'erstattet' && !isReleased(x)); if (!l) return null;
   return l.status === 'fejl' ? 'En faktura for besøget fejlede, og den kan findes i e-conomic. Få den afklaret under Fakturering først.' : l.status === 'afventer' ? 'En faktura for besøget er ved at blive oprettet.' : 'Besøget er på en faktura. Ret det i e-conomic (kreditnota eller slet kladden).';
 }
@@ -193,6 +195,33 @@ export function undoVisit(visit, { by, at, reason = '', hold = null }) {
 }
 /** Alle lønkørsler, besøget har været med i, ældste først (stemplerne er det eneste sted, de findes). */
 export const payStamps = (v) => [...(v?.payrollHist || []), ...(v?.payroll ? [v.payroll] : [])];
+/**
+ * Fjern besøg fra planen. Et åbent besøg kan have lønstempler (registreringen blev fortrudt efter afregningen), og så mangler modposten endnu: det slettes ikke,
+ * men bliver stående som aflyst (payOnly: uden for kalender og optimering), så beløbet trækkes fra præcis én gang.
+ */
+export const payStub = (v, { by = null, at }) => ({ ...completeVisit(v, { result: 'aflyst', opId: 'loen:' + v.id, by, at, note: 'Fjernet fra planen. Beholdt, fordi lønnen er afregnet' }).visit, payOnly: true });
+export const dropVisits = (visits, hit, who) => visits.flatMap((v) => (!hit(v) ? [v] : payStamps(v).length ? [v.payOnly ? v : payStub(v, who)] : []));
+
+/* ---------------- Lønkørsler (db.payRuns) ----------------
+ * Hver afregning er én post med fortløbende nummer som id, og databasens nøgle er unik: to enheder kan ikke begge oprette nummer n (services.settleShared).
+ * Posten har kørslens linjer, præcis som de blev eksporteret, og ændres aldrig. Stemplerne på besøgene er en kopi, som sættes igen, hvis den mangler.
+ * Afregninger uden fælles database (og fra før posterne) findes kun som stempler. void = kundedata er ryddet; kun nummeret er tilbage.
+ */
+export const payRunList = (db) => (db.payRuns || []).filter((r) => !r.void).sort((a, b) => a.seq - b.seq);
+export const nextPayRun = (db) => { const seq = 1 + Math.max(0, ...(db.payRuns || []).map((r) => r.seq)); return { id: 'loen-' + String(seq).padStart(6, '0'), seq }; };
+export const voidPayRun = ({ id, seq, run, at }) => ({ id, seq, run, at, void: true });
+/** Alle kørsler pr. besøg, ældste først: stemplerne plus de kørsler, hvis stempel mangler. → (besøg) => kæden */
+export function payChains(db) {
+  const by = new Map(), seq = new Map(); for (const r of payRunList(db)) { seq.set(r.run, r.seq); for (const id in r.amounts) by.set(id, [...(by.get(id) || []), r]); }
+  return (v) => { const out = payStamps(v); for (const r of by.get(v.id) || []) { if (out.some((p) => p.run === r.run)) continue; const later = out.findIndex((p) => seq.get(p.run) > r.seq);
+    out.splice(later < 0 ? out.length : later, 0, { run: r.run, at: r.at, to: r.to, by: r.by, amounts: r.amounts[v.id] }); } return out; };
+}
+/** Sæt manglende stempler. → antal ændrede besøg */
+export function stampPayRuns(db) {
+  if (!payRunList(db).length) return 0; const chain = payChains(db); let n = 0;
+  for (const v of db.visits) { const c = chain(v); if (c.length === payStamps(v).length) continue; v.payroll = c.at(-1); if (c.length > 1) v.payrollHist = c.slice(0, -1); n++; }
+  return n;
+}
 /** Er netop registreringen på b fortrudt på a? (en ny registrering har et nyt tidspunkt og er ikke ramt) */
 export const undoes = (a, b) => !!a && !!b?.completion && (a.history || []).some((h) => h.action === 'fortrudt' && h.opAt === b.completion.at && h.op === (b.completion.opId ?? null));
 /** Det, en registrering faktureres som: [beløb ekskl. moms, dato]. Gemmes på fakturalinket, så man kan se, hvilken registrering fakturaen gælder. */

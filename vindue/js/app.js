@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-02 #170';
+export const VERSION = '2027-01-02 #171';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -2437,9 +2437,12 @@ document.addEventListener('click', async (e) => {
       case 'optStop': { optState().stop = true; ui._optStop?.(); ui._optReject?.(new Error('stop')); toast('Beregningen er stoppet'); return; }
       case 'optAll': optState().off = new Set(); break;
       case 'payFromSet': { const v = document.getElementById('payFrom').value; if (!v) return toast('Vælg en dato'); db.settings.payrollFrom = v; S.audit(db, ui.user.id, 'payroll.from', v); break; }
-      case 'paySettle': { const to = ui.payTo || todayIso(); const n = S.payrollPending(db, to).length;
+      case 'paySettle': { const to = ui.payTo || todayIso(); S.settleExtras(db); const seen = S.payKey(db, to); const n = S.payrollPending(db, to).length;
         if (!confirm(`Afregn provision til og med ${fmt(to)} (${n} linjer)?\n\nBesøgene markeres som afregnet og kommer ikke med igen. Løngrundlaget hentes som CSV.`)) return;
-        const r = S.settlePayroll(db, ui.user, to); runCsv(r); toast('Afregnet – løngrundlag hentet'); render(); return danlonDialog(r); }
+        if (ui._paying) return; ui._paying = true; let r;
+        try { r = syncer ? await S.settleShared(db, ui.user, to, { seen, sync: freshSync, claim: (run) => syncer.claim('payrun', run, (x) => x?.run === run.run) }) : S.settlePayroll(db, ui.user, to); await save(); }
+        catch (er) { alert(er.message); return render(); } finally { ui._paying = false; }
+        doSync(); runCsv(r); toast('Afregnet – løngrundlag hentet'); render(); return danlonDialog(r); }
       case 'payCsv': { const r = S.payrollRuns(db).find((x) => x.id === id); if (r) runCsv(r); return; }
       case 'odAll': ui.odSel = new Set(overdueLinks().map((l) => l.id)); break;
       case 'remindSel': return remindDialog();

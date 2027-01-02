@@ -2,7 +2,7 @@
 // Princip: det, der skal bestå af hensyn til løn, omsætning og bogføring, er opregnet her (hvidliste); alt andet fjernes – så et nyt felt på
 // en kunde eller adresse ikke bliver glemt. Alle funktioner er gentagelige: kørt to gange giver det samme, og synk kan derfor køre dem igen,
 // hvis en enhed, der var offline, sender noget om en slettet kunde.
-import { invoiceQueue, releasedVisits, undoneInvoiced } from './domain.js';
+import { invoiceQueue, releasedVisits, undoneInvoiced, payStamps, payStub } from './domain.js';
 
 export const ERASED_NAME = 'Slettet kunde';
 const WORK = 'Udført arbejde', EXTRA = 'Ekstraopgave', GONE = '[slettet]';
@@ -49,7 +49,7 @@ const bareAgreement = (a) => ({ ...pick(a, ['id', 'idPrefix', 'customerId', 'add
 const bareHistory = (hs) => { const seen = new Set(); return (hs || []).filter((h) => h.action !== 'husk').map((h) => { const { note, x: opgave, ...rest } = h; return rest; }).filter((h) => { const k = JSON.stringify(h); return !seen.has(k) && seen.add(k); }); };
 /** Registreret arbejde: hvem, hvornår, hvor meget og til hvilken pris består (løn, omsætning, faktura); al fri tekst fjernes. */
 function bareVisit(v) {
-  const x = pick(v, ['id', 'agreementId', 'customerId', 'addressId', 'routeId', 'seriesIndex', 'plannedDate', 'rhythmDate', 'status', 'price', 'durationMin', 'manual', 'split', 'payroll', 'importBatch', 'completion']);
+  const x = pick(v, ['id', 'agreementId', 'customerId', 'addressId', 'routeId', 'seriesIndex', 'plannedDate', 'rhythmDate', 'status', 'price', 'durationMin', 'manual', 'split', 'payroll', 'payrollHist', 'payOnly', 'importBatch', 'completion']);
   if (x.completion) { const { note, missed, ...c } = x.completion; x.completion = { ...c, note: '' }; }
   if (v.extras) x.extras = v.extras.map((e) => ({ ...pick(e, ['price', 'min']), text: EXTRA }));
   return { ...x, service: WORK, history: bareHistory(v.history) };
@@ -131,7 +131,7 @@ export function eraseCustomer(db, id, ident = identityOf(db, id)) {
   const mine = (x) => x.customerId === id; const drop = () => null;
   // kladder først: de kendes kun på besøgets id
   for (const k of Object.keys(db.vdraft || {})) if (owns(k)) { delete db.vdraft[k]; n++; }
-  each('visits', mine, (v) => (open(v) ? null : bareVisit(v)));
+  each('visits', mine, (v) => (!open(v) ? bareVisit(v) : payStamps(v).length ? bareVisit(payStub(v, { at: payStamps(v).at(-1).at })) : null)); // afregnet og fortrudt: modposten mangler endnu
   const c = db.customers[i], bare = bareCustomer(c); if (!same(bare, c)) { for (const k of Object.keys(c)) delete c[k]; Object.assign(c, bare); n++; }
   each('addresses', mine, bareAddress); each('agreements', mine, bareAgreement);
   const loose = looseNotes(db, id, ident); const carried = (x) => loose.mine(x.no, x.name, x.unsure);
