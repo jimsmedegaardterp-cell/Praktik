@@ -15,7 +15,8 @@ function setup() {
 const overs = (r, g) => Object.entries(r.after.perDate).filter(([d, x]) => d <= r.P.end && x.work + g[d] > r.P.opts.maxDay + 0.5).length;
 
 test('efterregning med Google: dage, der kun holdt med skønnet, rettes – og skønnet holder stadig', async () => {
-  const t = setup(); const first = await t.solve({}); const at = O.stopsByDate(first.P, first.moves); const g0 = {}; for (const d of Object.keys(first.after.perDate)) g0[d] = (await t.measure(at.get(d))).min;
+  const t = setup(); const first = await t.solve({}); assert.deepEqual((await t.solve({})).moves, first.moves, 'samme søgning giver samme forslag – ellers afhænger testen af maskinens fart');
+  const at = O.stopsByDate(first.P, first.moves); const g0 = {}; for (const d of Object.keys(first.after.perDate)) g0[d] = (await t.measure(at.get(d))).min;
   assert.ok(overs(first, g0) > 0, 'forudsætning: uden efterregning er der dage over maks.');
   const r = await O.refine(first, t); assert.equal(r.error, null); assert.equal(overs(r, r.google), 0); assert.ok(r.round >= 1);
   // samme forslag målt alene med skønnet (som kontrollen før Gennemfør): heller ingen dag over
@@ -48,8 +49,10 @@ test('kvittering: følger det valgte forslag – fravalg kræver ny måling, og 
   const less = r.moves.slice(0, Math.floor(r.moves.length / 2)); const before = receipt(less); assert.ok(before.missing > 0, 'ændrede dage er ikke målt'); assert.ok(before.missing < before.days, 'uændrede dage beholder deres måling');
   await check(less); const at = O.stopsByDate(r.P, less); let over = 0; for (const [d, x] of Object.entries(O.evaluate(r.P, less).perDate)) if (d <= r.P.end && x.work + (await t.measure(at.get(d))).min > r.P.opts.maxDay + 0.5) over++;
   const after = receipt(less); assert.equal(after.missing, 0); assert.equal(after.over, over); assert.deepEqual(receipt(r.moves), full);
-  const E = O.evaluate(r.P, r.moves), m = O.stopsByDate(r.P, r.moves), tot = Object.entries(E.perDate).filter(([d]) => d <= r.P.end).map(([d, x]) => x.work + mem.get(id(m.get(d)))).sort((a, b) => b - a); const lim = (tot[2] + tot[3]) / 2;
-  assert.equal(O.googleReceipt({ ...r.P, opts: { ...r.P.opts, maxDay: lim - 0.5 } }, E, (d) => mem.get(id(m.get(d)))).over, tot.filter((x) => x > lim).length, 'dage over maks. tælles');
+  const E = O.evaluate(r.P, r.moves), m = O.stopsByDate(r.P, r.moves), tot = Object.entries(E.perDate).filter(([d]) => d <= r.P.end).map(([d, x]) => x.work + mem.get(id(m.get(d)))).sort((a, b) => b - a);
+  // grænsen lægges mellem to dage, der ikke er lige lange: er de længste dage ens, ville der ellers stå 0 = 0
+  const k = tot.findIndex((x, i) => x - tot[i + 1] > 0.1); assert.ok(k >= 0, 'forudsætning: dagene er ikke alle lige lange'); const lim = (tot[k] + tot[k + 1]) / 2;
+  assert.equal(O.googleReceipt({ ...r.P, opts: { ...r.P.opts, maxDay: lim - 0.5 } }, E, (d) => mem.get(id(m.get(d)))).over, k + 1, 'dage over maks. tælles');
 });
 
 test('et besøg uden adresse eller et ufuldstændigt svar: dagen er ikke målt, og kvitteringen bliver ikke grøn', async () => {
