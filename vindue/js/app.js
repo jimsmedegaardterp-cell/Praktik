@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-02 #169';
+export const VERSION = '2027-01-02 #170';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -291,7 +291,7 @@ function kundekort(c) {
       <a class="btn pri" id="smsOwn" href="#">📱 Send fra min telefon</a></div>
       <p class="small mute">Gratis: åbner telefonens SMS-app med teksten. Beskeden logges her; kundens svar kommer på din telefon.</p></div>
     <div class="card"><h2>Besøg</h2><div style="max-height:380px;overflow:auto"><table><tr><th>Dato</th><th>Ydelse</th><th>Pris</th><th>Status</th></tr>
-      ${vs.map((v) => `<tr style="${v.plannedDate === t ? 'font-weight:600' : ''}"><td>${fmt(v.plannedDate)} ${v.plannedDate.slice(0, 4)}${v.plannedDate !== v.rhythmDate ? ' <span class="small mute" title="Grundrytme">(' + fmt(v.rhythmDate) + ')</span>' : ''}</td><td class="small">${esc(v.service)}<br><span class="mute">${esc(addr(v.addressId)?.street)}</span>${v.completion?.note ? `<br>💬 ${esc(v.completion.note)}` : ''}</td><td>${kr(D.visitTotal(v))}</td><td>${pill(v.status)} ${v.status === 'planlagt' || v.status === 'udsat' ? `<button class="small" data-act="visit" data-id="${v.id}">…</button>` : ''}</td></tr>`).join('')}
+      ${vs.map((v) => `<tr style="${v.plannedDate === t ? 'font-weight:600' : ''}"><td>${fmt(v.plannedDate)} ${v.plannedDate.slice(0, 4)}${v.plannedDate !== v.rhythmDate ? ' <span class="small mute" title="Grundrytme">(' + fmt(v.rhythmDate) + ')</span>' : ''}</td><td class="small">${esc(v.service)}<br><span class="mute">${esc(addr(v.addressId)?.street)}</span>${v.completion?.note ? `<br>💬 ${esc(v.completion.note)}` : ''}</td><td>${kr(D.visitTotal(v))}</td><td>${pill(v.status)} ${v.status === 'planlagt' || v.status === 'udsat' ? `<button class="small" data-act="visit" data-id="${v.id}">…</button>` : D.offPlan(v) && canUndo(v) ? `<button class="small" data-act="undoReg" data-id="${v.id}">Fortryd</button>` : ''}</td></tr>`).join('')}
     </table></div>
     ${invs.length ? `<h3>Fakturaer</h3>${invs.map((l) => `<div class="small">${l.invoiceNumber ? 'Faktura ' + l.invoiceNumber : 'Kladde ' + (l.draftNumber ?? '–')} · ${l.gross ? `${kr(l.gross)} inkl. moms` : `${kr(l.total)} ekskl. moms`} · <span class="pill ${INV[l.status]}">${INVT[l.status] || l.status}</span> ${invPay(l)}${l.status === 'bogført' && l.payment !== 'betalt' && l.dueDate ? ` <span class="mute">mangler ${kr(D.invoiceRemainder(l))}, forfald ${fmt(l.dueDate)}</span>` : ''}</div>`).join('')}` : ''}</div>
   </div>`;
@@ -559,7 +559,7 @@ const overCapNote = (dates) => { const cm = S.hardCapMin(db.settings.maxDayH); c
 /** Længste arbejdsdag (arbejde + kørsel), før slutningen af turen rykkes til næste dag. */
 const capMin = () => (Number(db.settings.maxDayH) || 9) * 60;
 const levelOpts = () => (db.settings.levelDays === false ? null : { fromIso: db.settings.levelStart || null, capMin: capMin(), start: startPoint(), isOther, factor: db.settings.driveFactor || 1, stopMin: Number(db.settings.stopMin) || 0 });
-const dayVisits = (d, vs = db.visits.filter((v) => v.plannedDate === d)) => vs.filter((v) => v.plannedDate === d && v.status !== 'aflyst' && v.status !== 'forgaeves' && !isOther(v));
+const dayVisits = (d, vs = db.visits.filter((v) => v.plannedDate === d)) => vs.filter((v) => v.plannedDate === d && !D.offPlan(v) && v.status !== 'aflyst' && v.status !== 'forgaeves' && !isOther(v));
 /** Google-køretid for alle dage som standard: hentes automatisk (højst én gang pr. ændring af dagen) og gemmes på dagen. */
 function ensureDayGoogle(d) {
   if (!db.settings.googleKey || !startPoint()) return; const vs = dayVisits(d); if (!vs.length || dayLegsFresh(d, vs)) return;
@@ -589,7 +589,7 @@ function dayLen(d, vs) {
 }
 function kalender() {
   const ws = ui.weekStart; const rf = ui.calRoute || '';
-  const wv = db.visits.filter((v) => v.plannedDate >= ws && v.plannedDate <= D.addDays(ws, 6) && (!rf || v.routeId === rf));
+  const wv = db.visits.filter((v) => !D.offPlan(v) && v.plannedDate >= ws && v.plannedDate <= D.addDays(ws, 6) && (!rf || v.routeId === rf));
   // weekend vises kun, når der ligger besøg på den
   const days = [0, 1, 2, 3, 4, 5, 6].map((i) => D.addDays(ws, i)).filter((d, i) => i < 5 || wv.some((v) => v.plannedDate === d));
   if (ui.calDay && (ui.calDay < ws || ui.calDay > D.addDays(ws, 6))) ui.calDay = null;
@@ -897,7 +897,7 @@ const dblStable = (ids) => { const vs = ids.map((id) => db.visits.find((v) => v.
   return 's:' + [c?.customerNo || c?.skvizbizId || c?.name || '', addr(vs[0].addressId)?.street || '', ...vs.map((v) => { const g = db.agreements.find((x) => x.id === v.agreementId); return `${g?.service ?? v.service ?? ''}|${g?.price ?? v.price ?? ''}`; }).sort()].join('¦'); };
 function dblGroups() {
   const other = (v) => S.freeRoute(route(v.routeId)); const ok = new Set(db.settings.dblOk || []);
-  return D.findDoubleBookings(db.visits.filter((v) => v.plannedDate >= todayIso() && !other(v))).filter((ids) => !ok.has(dblKey(ids)) && !ok.has(dblStable(ids)));
+  return D.findDoubleBookings(db.visits.filter((v) => v.plannedDate >= todayIso() && !other(v) && !D.offPlan(v))).filter((ids) => !ok.has(dblKey(ids)) && !ok.has(dblStable(ids)));
 }
 function dblDialog() {
   const groups = dblGroups();
@@ -1198,7 +1198,7 @@ function routeStops(routeId, day) {
 }
 /** Ny rækkefølge for én rute på én dag (påvirker kun dagen; de andre ruter samme dag beholder deres pladser). */
 function setRouteDayOrder(day, ids) {
-  const vs = db.visits.filter((v) => v.plannedDate === day && v.status !== 'aflyst' && v.status !== 'forgaeves');
+  const vs = db.visits.filter((v) => v.plannedDate === day && !D.offPlan(v) && v.status !== 'aflyst' && v.status !== 'forgaeves');
   const cur = dayOrder(day, vs); const set = new Set(ids); let k = 0;
   const out = cur.map((id) => (set.has(id) ? ids[k++] : id)); for (const id of ids) if (!out.includes(id)) out.push(id);
   setDayOrder(day, out);
@@ -1668,7 +1668,7 @@ const COLLECT_WEEKS = 6;
 const collectOpts = (o) => { const f = D.addDays(todayIso(), 1); return { fromIso: f, toIso: D.addDays(f, COLLECT_WEEKS * 7 - 1), minDay: optMinH(o) * 60, capMin: S.hardCapMin(o.maxH), back: o.back, measure: { start: startPoint(), factor: db.settings.driveFactor || 1, stopMin: Number(db.settings.stopMin) || 0, isOther } }; };
 /** Forslagene regnes i en Web Worker. Funktioner kan ikke sendes dertil, så besøg, der køres af andre, sorteres fra her. */
 function collectSnap(co) {
-  const { isOther: other, ...measure } = co.measure; return structuredClone({ kind: 'collect', db: { addresses: db.addresses, agreements: db.agreements, routes: db.routes, visits: db.visits.filter((v) => v.plannedDate >= co.fromIso && v.plannedDate <= co.toIso && !other(v)), closedDays: db.closedDays }, opts: { ...co, measure } });
+  const { isOther: other, ...measure } = co.measure; return structuredClone({ kind: 'collect', db: { addresses: db.addresses, agreements: db.agreements, routes: db.routes, visits: db.visits.filter((v) => v.plannedDate >= co.fromIso && v.plannedDate <= co.toIso && !other(v) && !D.offPlan(v)), closedDays: db.closedDays }, opts: { ...co, measure } });
 }
 function collectRun(data) {
   let w; try { w = new Worker(new URL('./optworker.js?v=' + (new URL(import.meta.url).searchParams.get('v') || ''), import.meta.url), { type: 'module' }); } catch { return Promise.resolve(S.shortDayProposals(data.db, data.opts)); }
@@ -1737,7 +1737,7 @@ async function optCalibrate() {
 /* ---------------- Mobil dagsrute ---------------- */
 function mobil() {
   const myRoutes = db.routes.filter((r) => isAdmin() || r.employeeId === ui.user.employeeId);
-  const dayStops = (d) => [...myRoutes.flatMap((r) => routeStops(r.id, d)), ...(isAdmin() ? db.visits.filter((v) => !v.routeId && v.plannedDate === d) : [])];
+  const dayStops = (d) => [...myRoutes.flatMap((r) => routeStops(r.id, d)), ...(isAdmin() ? db.visits.filter((v) => !v.routeId && v.plannedDate === d && !D.offPlan(v)) : [])];
   // første gang: i dag, ellers næste dag med besøg
   if (ui._mobDayFor !== ui.user.id) { ui._mobDayFor = ui.user.id; if (!dayStops(ui.day).length) { const nx = [...new Set(db.visits.filter((v) => v.plannedDate >= todayIso() && v.status === 'planlagt').map((v) => v.plannedDate))].sort().find((d) => dayStops(d).length); if (nx) ui.day = nx; } }
   const day = ui.day; const stops = dayStops(day); const plan = db.dayPlans?.[day];
@@ -1803,7 +1803,7 @@ const DONE = new Set(['udfoert', 'delvis']);
 /** Kørsel for en mængde besøg: gemt Google-dagsplan pr. dag hvor den findes, ellers skøn. */
 /** Kørsel for en mængde besøg = deres andel af hver dags samlede tur (fordelt efter arbejdstid). Så får en lille rute ikke hele turen hjemmefra. */
 function driveOf(vs) {
-  const byDay = new Map(); for (const v of vs) if (v.status !== 'aflyst' && v.status !== 'forgaeves' && !isOther(v)) byDay.set(v.plannedDate, [...(byDay.get(v.plannedDate) || []), v]);
+  const byDay = new Map(); for (const v of vs) if (v.status !== 'aflyst' && v.status !== 'forgaeves' && !isOther(v) && !D.offPlan(v)) byDay.set(v.plannedDate, [...(byDay.get(v.plannedDate) || []), v]);
   const all = new Map(); for (const v of db.visits) if (byDay.has(v.plannedDate)) all.set(v.plannedDate, [...(all.get(v.plannedDate) || []), v]);
   let min = 0, km = 0, est = 0;
   for (const [d, g] of byDay) { const L = dayLen(d, all.get(d) || g); if (!L || !L.work) continue; const f = Math.min(1, mins(g) / L.work); min += L.drive * f; km += (L.km || 0) * f; if (!L.google) est++; }
@@ -2051,7 +2051,7 @@ async function ecoPushDialog(customerId) {
 /** Arbejde fra en enhed, der var offline, da kundedata blev ryddet – afklares her, før det kan faktureres. */
 function undoneCard() {
   const xs = isAdmin() ? D.undoneInvoiced(db.visits, db.invoiceLinks) : []; if (!xs.length) return '';
-  return `<div class="card" style="border-color:var(--bad)"><h2>⚠️ Fortrudt, men på en faktura (${xs.length})</h2><p class="small">Fakturaen kan gælde den gamle registrering, også hvis besøget er registreret igen. Sammenlign beløb og dato i e-conomic. Er den forkert, så slet kladden, eller lav en kreditnota.</p>
+  return `<div class="card" style="border-color:var(--bad)"><h2>⚠️ Fortrudt eller rettet, men på en faktura (${xs.length})</h2><p class="small">Fakturaen kan gælde den gamle registrering eller pris, også hvis besøget er registreret igen. Sammenlign beløb og dato i e-conomic. Er den forkert, så slet kladden, eller lav en kreditnota.</p>
     ${xs.map((v) => `<div><a href="#" data-cust="${v.customerId}">${esc(cust(v.customerId)?.name)}</a> · ${fmt(v.plannedDate)} · ${esc(v.service)}${D.isBillable(v) ? ` · nu ${kr(D.visitTotal(v))} ekskl. moms, udført ${fmt(v.completion.at.slice(0, 10))} <button class="small" data-act="invConfirm" data-id="${v.id}">Fakturaen er rigtig</button>` : ''}</div>`).join('')}</div>`;
 }
 function strandedCard() {
@@ -2062,28 +2062,80 @@ function strandedCard() {
       <div class="small mute">${!x.customer ? 'Kunden findes ikke entydigt i de nye data' : x.target ? `Ser ud til at være besøget ${fmt(x.target.plannedDate)}` : 'Intet planlagt besøg passer – lægges ind som ekstra besøg'}</div></td>
       <td>${x.customer ? `<button class="pri" data-act="strMove" data-id="${esc(x.visit.id)}">Overfør til kunden</button> ` : ''}<button class="bad" data-act="strDrop" data-id="${esc(x.visit.id)}">Slet</button></td></tr>`).join('')}</table></div>`;
 }
-/** Ventende besøg i køen: hvem og hvad der ventes på. Uden et planlagt besøg hos betaleren ville husene vente for evigt – det skal ses. */
-function waitText(p) {
-  if (!p) return ''; if (db.visits.some((v) => v.customerId === p.id && D.isBillable(v) && v.completion?.at && D.dkDate(v.completion.at) === D.dkDate(Date.now()))) return '<div class="small mute">⏳ samles på én faktura i morgen</div>';
+/** Hvorfor et besøg på listen ikke er valgt på forhånd. Uden et planlagt besøg hos betaleren ville husene vente for evigt – det skal ses. */
+function waitText(w) {
+  if (!w) return ''; const p = w.payer; const soft = (t) => `<div class="small mute">⏳ ${t}</div>`;
+  if (w.why === 'maaned') return soft(`samles pr. måned – klar den 1. ${esc(new Date(Date.UTC(+todayIso().slice(0, 4), +todayIso().slice(5, 7), 1)).toLocaleDateString('da-DK', { month: 'long', timeZone: 'UTC' }))}`);
+  if (w.why === 'tidligere') return '<div class="small"><span class="pill warn" title="Har været på en faktura, der er slettet eller krediteret">har været faktureret før – vælg selv</span></div>';
+  if (w.why === 'nul') return '<div class="small"><span class="pill warn">0 kr – ret prisen, eller fjern den</span></div>';
+  if (db.visits.some((v) => v.customerId === p.id && D.isBillable(v) && v.completion?.at && D.dkDate(v.completion.at) === D.dkDate(Date.now()))) return soft('samles på én faktura i morgen');
   const next = db.visits.filter((v) => v.customerId === p.id && (v.status === 'planlagt' || v.status === 'udsat')).map((v) => v.plannedDate).sort()[0];
-  return next ? `<div class="small mute">⏳ venter på ${esc(p.name)}s egen adresse (${fmt(next)})</div>` : `<div class="small" style="color:var(--bad)">⚠️ venter på ${esc(p.name)}, som ikke har noget planlagt besøg – vælg selv til fakturering</div>`;
+  return next ? soft(`venter på ${esc(p.name)}s egen adresse (${fmt(next)})`) : `<div class="small" style="color:var(--bad)">⚠️ venter på ${esc(p.name)}, som ikke har noget planlagt besøg – vælg selv til fakturering</div>`;
+}
+/** Til- og fravalg på listen huskes, så en synk, der tegner siden forfra, ikke vælger noget igen, der er valgt fra. */
+const pick = (v, w) => (ui.qPick ||= new Map()).get(v.id) ?? !w;
+const billRows = () => [...$view.querySelectorAll('.qv')];
+function billSum() {
+  const b = document.getElementById('billBtn'); if (!b) return; const vs = billRows().filter((x) => x.checked).map((x) => db.visits.find((v) => v.id === x.value)).filter(Boolean); const n = new Set(vs.map((v) => S.payerOf(db, cust(v.customerId))?.id)).size;
+  b.disabled = !n; b.innerHTML = n ? `Fakturér ${n} ${n === 1 ? 'kunde' : 'kunder'} · ${kr(vs.reduce((s, v) => s + D.visitTotal(v), 0))}` : 'Vælg, hvad der skal faktureres';
+  const all = document.getElementById('all'); if (all) all.checked = billRows().every((x) => x.checked || x.dataset.wait);
+}
+/** Ret en linje, før fakturaen laves. */
+function billEditDialog(id) {
+  const v = db.visits.find((x) => x.id === id); if (!v) return; const key = S.billKey(db, v); const c = cust(v.customerId); const xs = v.extras || [];
+  const row = (x, i) => `<div class="row xrow" data-i="${i ?? ''}"><label class="sp"><span>Ekstraarbejde</span><input class="xt" value="${esc(x?.text || '')}"></label><label><span>Pris</span><input class="xp" type="number" min="0" step="0.01" value="${x ? Number(x.price) || 0 : ''}" style="width:95px"></label><button type="button" class="small" data-xdel title="Fjern">✕</button></div>`;
+  openDlg(`<h2>${esc(c?.name)}</h2><p class="small mute">${fmt(v.completion.at.slice(0, 10))} · ${esc(addr(v.addressId)?.street || '')} · ${esc(emp(v.completion.by)?.name ?? '')}</p>${v.completion.note ? `<p class="small">💬 ${esc(v.completion.note)}</p>` : ''}
+    <div class="row"><label class="sp"><span>Tekst på fakturaen</span><input name="text" maxlength="250" value="${esc(S.invoiceTextFor(db, v))}"></label><label><span>Pris</span><input name="price" type="number" min="0" step="0.01" value="${v.price}" style="width:95px"></label></div>
+    <div id="xRows">${xs.map(row).join('')}</div><button type="button" class="link small" id="xAdd">+ Ekstraarbejde</button>
+    <p>I alt <b id="eSum"></b> <span class="small mute">ekskl. moms</span></p><p class="small mute">Gælder kun denne gang. Den faste pris på aftalen ændres ikke.${v.payroll ? ' Lønnen er afregnet; en ændret pris reguleres ved næste afregning.' : ''}</p>
+    <button type="button" class="small bad" id="eDrop">🗑 Skal ikke faktureres …</button>`, async (f) => {
+    const rows = [...document.querySelectorAll('#xRows .xrow')].map((r) => ({ ...(r.dataset.i !== '' ? { i: +r.dataset.i } : {}), text: r.querySelector('.xt').value, price: r.querySelector('.xp').value })).filter((x) => x.text.trim() || x.price !== '');
+    if (ecoReal() && !(await freshSync())) return 'Kræver net: appen skal først tjekke, om besøget er faktureret på en anden enhed.';
+    S.editBilling(db, ui.user, id, { price: f.price, text: f.text, extras: rows }, key); await save(); doSync(); toast('Rettet');
+  });
+  const body = document.getElementById('dlgBody'); const sum = () => { document.getElementById('eSum').textContent = kr([body.elements.price, ...body.querySelectorAll('.xp')].reduce((s, x) => s + (Number(x.value) || 0), 0)); }; body.oninput = sum; sum();
+  document.getElementById('xAdd').onclick = () => { document.getElementById('xRows').insertAdjacentHTML('beforeend', row()); body.querySelector('.xrow:last-child .xt').focus(); };
+  document.getElementById('xRows').onclick = (e) => { const b = e.target.closest('[data-xdel]'); if (b) { b.closest('.xrow').remove(); sum(); } };
+  document.getElementById('eDrop').onclick = () => { document.getElementById('dlg').close(); queueDropDialog([id]); };
+}
+/** Ét tryk: hent det nyeste, kontrollér, at det valgte er det, der blev vist, og lav fakturaerne. */
+async function billNow(b, api) {
+  const vs = billRows().filter((x) => x.checked).map((x) => x.value); if (!vs.length) return; const keys = new Map(vs.map((id) => [id, ui._billKeys?.get(id)])); const real = ecoReal(), drafts = onlyDrafts();
+  if (real && !drafts && !confirm(`${b.textContent.trim()}?\n\nFakturaerne bogføres${db.settings.economic.sendEmail === false ? '' : ' og sendes til kunderne'} med det samme. Det kan ikke fortrydes.`)) return;
+  b.disabled = true; b.textContent = 'Henter det nyeste …';
+  if (real && !(await freshSync())) { render(); return alert('Der er ikke forbindelse til databasen. Intet er faktureret – prøv igen, når der er net.'); }
+  if (ecoReal() !== real || onlyDrafts() !== drafts || vs.some((id) => S.billKey(db, db.visits.find((v) => v.id === id)) !== keys.get(id) || !invQueue().some((v) => v.id === id))) { render(); return alert('Noget på listen er ændret på en anden enhed. Intet er faktureret – se listen igennem, og tryk igen.'); }
+  const at = document.getElementById('billBtn') || b; at.disabled = true; const r = await S.billVisits(db, ui.user, vs, api(), { book: real, progress: (i, n) => { const x = document.getElementById('billBtn'); if (x) { x.disabled = true; x.textContent = `${drafts ? 'Laver kladde' : 'Fakturerer'} ${i} af ${n} …`; } } });
+  await save(); doSync(); render(); const n = (...st) => r.filter((l) => st.includes(l.status)).length; const ok = real && !drafts ? n('bogført') : n('kladde', 'bogført'); const bad = r.filter((l) => !(real && !drafts ? ['bogført'] : ['kladde', 'bogført']).includes(l.status) || l.error);
+  toast(real && !drafts ? `${ok} faktura(er) ${db.settings.economic.sendEmail === false ? 'bogført' : 'bogført og sendt'}` : `${ok} kladde(r) oprettet`);
+  if (bad.length) openDlg(`<h2>${bad.length} kræver, at du ser på dem</h2><ul>${bad.map((l) => `<li><b>${esc(cust(l.customerId)?.name)}</b>: ${esc(l.status === 'kobling' ? 'vælg, hvilken kunde i e-conomic det er' : l.error || 'ikke afsluttet – prøv igen')}</li>`).join('')}</ul><p class="small">${ok} andre er klaret. Tryk på knappen ud for fakturaen på listen herunder.</p>`, null, 'OK');
 }
 function faktura() {
-  const waits = S.payerWait(db); const q = invQueue().sort((a, b) => a.completion.at.localeCompare(b.completion.at));
-  const links = [...liveLinks()].reverse();
-  const drafts = onlyDrafts(); const manual = D.releasedVisits(db.invoiceLinks); const dirty = ecoReal() ? db.customers.filter((c) => c.economicDirty && !c.deleted) : [];
-  $view.innerHTML = ecoTabs() + undoneCard() + strandedCard() + overdueCard() + cashCard() + `<div class="card"><div class="row"><h2 class="sp">Faktureringskø (${q.length})</h2><label class="small"><input type="checkbox" id="perC" ${db.settings.perCustomerInvoice ? 'checked' : ''}> Samlefaktura pr. kunde</label></div>
-    ${q.length ? `<table><tr><th><input type="checkbox" id="all" checked></th><th>Udført</th><th>Kunde</th><th class="hide-m">Ydelse</th><th>Af</th><th>Pris</th></tr>${q.map((v) => `<tr><td><input type="checkbox" class="qv" value="${v.id}" ${waits(v) ? 'data-wait="1"' : 'checked'}></td><td>${fmt(v.completion.at.slice(0, 10))}</td><td>${esc(cust(v.customerId).name)}${cust(v.customerId).billTo ? `<div class="small mute">💳 faktureres via ${esc(cust(cust(v.customerId).billTo)?.name)}</div>` : ''}${waitText(waits(v))}</td><td class="hide-m small">${esc(v.service)}${v.status === 'delvis' ? ' (delvis)' : ''}${v.completion.priceChanged ? ' <span class="pill warn">pris ændret</span>' : ''}${manual.has(v.id) ? ' <span class="pill warn" title="Har været på en faktura, der er slettet eller krediteret. Automatikken rører den ikke – du vælger selv">faktureres ikke automatisk</span>' : ''}${v.completion.note ? `<br>💬 ${esc(v.completion.note)}` : ''}</td><td>${esc(emp(v.completion.by)?.name ?? v.completion.by)}<div class="small mute">${esc(PAY[cust(v.customerId).paymentMethod] ?? '')}${v.completion.cashPaid ? ` <span class="pill ok">${v.completion.payMethod === 'mobilepay' ? 'MobilePay' : 'kontant'} modtaget</span>` : ''}</div></td><td>${kr(D.visitTotal(v))}</td></tr>`).join('')}</table>
-    <div class="row" style="margin-top:10px"><button class="${ecoReal() ? '' : 'pri'}" data-act="approve">${ecoReal() ? (drafts ? 'Opret kladder for valgte' : 'Fakturér valgte nu') : 'Godkend valgte → opret kladder (øve-udgave)'}</button><button class="bad" data-act="queueDrop">🗑 Fjern valgte …</button>${ecoReal() ? '' : `<label class="small"><input type="checkbox" id="fail" ${eco.failNext ? 'checked' : ''}> Simulér timeout ved næste kald</label>`}</div>
-    ${ecoReal() ? `<p class="small"><b>Automatisk:</b> færdigmeldte besøg ${drafts ? 'bliver til kladder' : 'faktureres'} af sig selv efter 5 minutter (så fejl kan nå at rettes). Kunder med "samlet pr. måned" faktureres den 1. i næste måned, og ⏳ venter på betalerens egen adresse. Det sker, mens appen er åben på ${autoRunnerHtml()}.</p><p class="small mute">${drafts ? '<b>Kun kladder:</b> du kontrollerer og bogfører selv i e-conomic. Appen opdager det og henter betalingsstatus.' : `Fakturaerne bogføres og ${db.settings.economic.sendEmail === false ? '<b>sendes ikke</b> (slået fra under Admin)' : 'sendes pr. mail til kunder med e-mail og "Email"-faktura'}.`} Kontant registrerer du selv i e-conomic (listen ovenfor); bank og MobilePay afstemmes i e-conomic.</p>` : '<p class="small mute">⚠️ e-conomic er ikke forbundet – dette er en øve-udgave uden rigtige fakturaer. Opsætning: Admin → e-conomic.</p>'}` : '<p class="mute">Intet klar til fakturering. Registrér et besøg som udført i 📱 Dagsrute.</p>' + (ecoReal() ? `<p class="small"><b>Automatisk fakturering</b> kører på ${autoRunnerHtml()}.</p>` : '')}</div>
+  const waits = S.billWait(db); const q = invQueue().sort((a, b) => D.dkDate(b.completion.at).localeCompare(D.dkDate(a.completion.at)) || a.completion.at.localeCompare(b.completion.at)); ui._billKeys = new Map(q.map((v) => [v.id, S.billKey(db, v)]));
+  const links = [...liveLinks()].reverse(); const days = new Map(); for (const v of q) { const d = D.dkDate(v.completion.at); days.set(d, [...(days.get(d) || []), v]); }
+  const drafts = onlyDrafts(); const dirty = ecoReal() ? db.customers.filter((c) => c.economicDirty && !c.deleted) : []; const auto = ecoReal() && db.settings.economic?.autoDevice;
+  const line = (v) => { const c = cust(v.customerId), w = waits(v); return `<div class="row billrow" style="border-bottom:1px solid var(--line);padding:8px 0;flex-wrap:nowrap;align-items:flex-start"><input type="checkbox" class="qv" value="${v.id}" ${w ? 'data-wait="1"' : ''} ${pick(v, w) ? 'checked' : ''} style="margin-top:4px" aria-label="Vælg ${esc(c?.name)}">
+      <div class="sp" style="min-width:0"><b>${esc(c?.name)}</b>${v.status === 'delvis' ? ' <span class="pill warn">delvis</span>' : ''}${D.editedAt(v) ? ' <span class="pill">rettet</span>' : v.completion.priceChanged ? ' <span class="pill warn">pris ændret</span>' : ''}${v.completion.cashPaid ? ` <span class="pill ok">${v.completion.payMethod === 'mobilepay' ? 'MobilePay' : 'kontant'} modtaget</span>` : ''}
+        <div class="small">${esc(S.invoiceTextFor(db, v))}${(v.extras || []).length ? ` · ${kr(v.price)}` : ''}</div>${(v.extras || []).map((x) => `<div class="small">➕ ${esc(x.text)} · ${kr(Number(x.price) || 0)}</div>`).join('')}${v.completion.note ? `<div class="small">💬 ${esc(v.completion.note)}</div>` : ''}
+        <div class="small mute">${esc(emp(v.completion.by)?.name ?? v.completion.by)}${c?.billTo ? ` · 💳 til ${esc(cust(c.billTo)?.name)}` : ''}</div>${waitText(w)}</div>
+      <div style="text-align:right;white-space:nowrap"><b>${kr(D.visitTotal(v))}</b><br><button class="small" data-act="billEdit" data-id="${v.id}">✏️ Ret</button></div></div>`; };
+  $view.innerHTML = ecoTabs() + undoneCard() + strandedCard() + overdueCard() + cashCard() + `<div class="card"><div class="row"><h2 class="sp">Klar til fakturering (${q.length})</h2>${q.length ? '<label class="small"><input type="checkbox" id="all"> Vælg alle</label>' : ''}</div>
+    ${auto ? `<div class="warnbox small">Automatikken laver ${drafts ? 'kladder' : 'fakturaer'} af sig selv efter 5 minutter på ${autoRunnerHtml()}. Vil du selv se listen igennem og trykke, så slå den fra. <button class="small pri" data-act="autoOff">Slå automatikken fra</button></div>` : ''}
+    ${q.length ? [...days].map(([d, vs]) => `<h3 style="margin-bottom:0">${d === todayIso() ? 'I dag' : fmt(d)} <span class="small mute">${vs.length} · ${kr(vs.reduce((s, v) => s + D.visitTotal(v), 0))}</span></h3>${vs.map(line).join('')}`).join('') + `
+    <div class="billbar"><button class="pri" id="billBtn" data-act="approve"></button></div>
+    <p class="small mute">Beløb er ekskl. moms. ${ecoReal() ? (drafts ? '<b>Kun kladder:</b> du kontrollerer og bogfører selv i e-conomic. Vil du sende direkte herfra, så slå "Appen bogfører selv" til under Admin → e-conomic.' : `Fakturaerne bogføres og ${db.settings.economic.sendEmail === false ? '<b>sendes ikke</b> (slået fra under Admin)' : 'sendes pr. mail til kunder med e-mail og "Email"-faktura'}.`) : '⚠️ e-conomic er ikke forbundet – dette er en øve-udgave uden rigtige fakturaer.'}</p>
+    <div class="row"><button class="small bad" data-act="queueDrop">🗑 Fjern valgte …</button><label class="small"><input type="checkbox" id="perC" ${db.settings.perCustomerInvoice ? 'checked' : ''}> Saml flere besøg hos samme kunde på én faktura</label>${ecoReal() ? '' : `<label class="small"><input type="checkbox" id="fail" ${eco.failNext ? 'checked' : ''}> Simulér timeout ved næste kald</label>`}</div>` : '<p class="mute">Intet klar til fakturering. Når en medarbejder melder en opgave færdig, kommer den her.</p>'}
+    ${ecoReal() && !auto ? '<p class="small mute">Intet faktureres, før du trykker. <button class="small" data-act="autoHere">Lad hellere denne enhed gøre det automatisk</button></p>' : ''}</div>
   <div class="card"><div class="row"><h2 class="sp">Fakturaer${ecoReal() ? '' : ' (øve-udgave)'}</h2><button data-act="syncPay">Hent betalingsstatus</button></div>
     ${dirty.length ? `<p class="small">✏️ ${dirty.length} kunder afviger fra e-conomic (sendes ikke af sig selv): ${dirty.slice(0, 10).map((c) => `<a href="#" data-cust="${c.id}">${esc(c.name)}</a>`).join(', ')}${dirty.length > 10 ? ' …' : ''}</p>` : ''}
     ${links.length ? `<table class="stack"><tr><th>Kunde</th><th>Besøg</th><th>Beløb inkl. moms</th><th>e-conomic</th><th>Status</th><th></th></tr>${links.map((l) => `<tr><td>${esc(cust(l.customerId)?.name)}</td><td>${l.visitIds.length}</td><td>${l.gross ? kr(l.gross) : l.total ? 'ca. ' + kr(D.invoiceGross(l)) : '–'}${l.total ? `<div class="small mute">${kr(l.total)} ekskl.</div>` : ''}</td><td class="small">${l.invoiceNumber ? 'Faktura ' + l.invoiceNumber : l.draftNumber ? 'Kladde ' + l.draftNumber : '–'}${l.altInvoiceNumbers?.length ? `<div style="color:var(--bad)">⚠️ Også bogført som ${esc(l.altInvoiceNumbers.join(', '))} – kontrollér og krediter den ene i e-conomic</div>` : ''}${l.error ? `<div style="color:var(--bad)">${esc(l.error)}</div>` : ''}</td>
       <td><span class="pill ${INV[l.status]}">${INVT[l.status] || l.status}</span> ${invPay(l)}${l.sentBy === 'Email' ? ' <span class="pill">✉️ sendt</span>' : ''}${l.paymentRegistered ? ` <span class="pill ok" title="Kontant registreret i e-conomic">💵 ${l.paymentRegistered.amount ? kr(l.paymentRegistered.amount) : ''}</span>` : ''}</td>
       <td>${invButtons(l, drafts)}</td></tr>`).join('')}</table>` : '<p class="mute">Ingen endnu.</p>'}
     <p class="small mute">Status vises først som "kladde"/"bogført", når e-conomic har bekræftet. Regnskab, moms og bank ligger i e-conomic – appen henter betalingsstatus.</p></div>`;
-  const all = document.getElementById('all'); if (all) all.onchange = () => $view.querySelectorAll('.qv').forEach((x) => (x.checked = all.checked && !x.dataset.wait)); // de ventende vælges kun ét for ét
-  document.getElementById('perC').onchange = (e) => { db.settings.perCustomerInvoice = e.target.checked; save(); };
+  const all = document.getElementById('all'); const set = (x, on) => { x.checked = on; ui.qPick.set(x.value, on); }; ui.qPick ||= new Map();
+  if (all) all.onchange = () => { for (const x of billRows()) set(x, all.checked && !x.dataset.wait); billSum(); }; // de ventende vælges kun ét for ét
+  billRows().forEach((x) => (x.onchange = () => { set(x, x.checked); billSum(); })); billSum();
+  const pc = document.getElementById('perC'); if (pc) pc.onchange = () => { db.settings.perCustomerInvoice = pc.checked; save(); };
   const fl = document.getElementById('fail'); if (fl) fl.onchange = (e) => (eco.failNext = e.target.checked ? 1 : 0);
 }
 
@@ -2496,9 +2548,9 @@ document.addEventListener('click', async (e) => {
         if (!confirm(mv ? `Overfør registreringen til ${x.label}? Den kan derefter faktureres.` : `Slet registreringen hos ${x.label}? Den bliver ikke faktureret.`)) return;
         S.resolveStranded(db, ui.user, id, mv ? 'overfoer' : 'slet'); toast(mv ? 'Overført' : 'Slettet'); break; }
       case 'queueDrop': return queueDropDialog([...$view.querySelectorAll('.qv:checked')].map((x) => x.value));
-      case 'approve': { const ids = [...$view.querySelectorAll('.qv:checked')].map((x) => x.value); if (!ids.length) return; b.disabled = true; b.textContent = 'Opretter…'; const real = ecoReal(); const drafts = onlyDrafts(); if (real && !confirm(drafts ? `Opret kladder for ${ids.length} besøg i e-conomic? De bogføres ikke.` : `Fakturér ${ids.length} besøg i e-conomic? Fakturaerne bogføres${db.settings.economic.sendEmail === false ? '' : ' og sendes til kunderne'} med det samme.`)) { b.disabled = false; return render(); }
-        const r = await S.approveAndBook(db, ui.user, ids, ecoApi(), { book: real });
-        const n = (st) => r.filter((l) => l.status === st).length; toast((n('kobling') ? `${n('kobling')} mangler valg af kunde · ` : '') + (real && !drafts ? `${n('bogført')} faktura(er) bogført${n('kladde') ? ', ' + n('kladde') + ' kladde(r) mangler bogføring' : ''}${n('fejl') ? ', ' + n('fejl') + ' fejl' : ''}` : `${n('kladde')} kladde(r) oprettet${n('fejl') ? ', ' + n('fejl') + ' fejl' : ''}`)); break; }
+      case 'approve': return billNow(b, () => ecoApi());
+      case 'billEdit': return billEditDialog(id);
+      case 'autoOff': S.stopAutoRunner(db.settings); S.audit(db, ui.user.id, 'economic.settings', 'autoDevice', { value: null }); await save(); doSync(); toast('Automatikken er slået fra'); break; // gemt og sendt med det samme
       case 'retry': { b.disabled = true; const l = await S.retryInvoice(db, ui.user, id, ecoApi()); if (ecoReal() && !onlyDrafts() && l.status === 'kladde') await S.bookInvoice(db, ui.user, id, ecoApi()); break; }
       case 'ecoLink': try { await ecoLinkDialog(id); } catch (er) { toast('Fejl: ' + er.message); } return;
       case 'ecoPush': try { await ecoPushDialog(id); } catch (er) { toast('Fejl: ' + er.message); } return;
@@ -2691,7 +2743,7 @@ document.addEventListener('click', async (e) => {
         if (!confirm(`Færdigmeld ${plan.length} kunder? Udførte går i faktureringskøen.`)) return;
         const sn = S.dateSnap(db); const r = applyDecisions(plan); ui.sel = new Set();
         toast(`${r.done} færdigmeldt${r.moved ? `, ${r.moved} flyttet` : ''}${r.conflicts.length ? ', ' + r.conflicts.length + ' konflikter' : ''}` + laterNote(r) + overCapNote(S.changedDates(db, sn))); break; }
-      case 'dayMenu': document.getElementById('dlg').open && document.getElementById('dlg').close(); return bulkDialog(db.visits.filter((v) => v.plannedDate === b.dataset.d && (!ui.calRoute || v.routeId === ui.calRoute)), `Hele ${fmt(b.dataset.d)}`);
+      case 'dayMenu': document.getElementById('dlg').open && document.getElementById('dlg').close(); return bulkDialog(db.visits.filter((v) => !D.offPlan(v) && v.plannedDate === b.dataset.d && (!ui.calRoute || v.routeId === ui.calRoute)), `Hele ${fmt(b.dataset.d)}`);
       case 'bulk': return bulkDialog(ui._stops.filter((v) => ui.sel.has(v.id)), `${route(ui.route).name} ${fmt(ui.day)}`);
       case 'selAll': { const all = ui._stops.every((v) => ui.sel.has(v.id)); ui._stops.forEach((v) => (all ? ui.sel.delete(v.id) : ui.sel.add(v.id))); break; }
       case 'bulkSms': return smsListDialog(ui._stops.filter((v) => ui.sel.has(v.id)), null, 'SMS til valgte', db.templates.varsel, true);
@@ -2916,8 +2968,8 @@ async function autoEconomic() {
   if (autoBusy || !ecoReal() || gate || !navigator.onLine || S.economicLeftovers(db)) return; autoBusy = true; // en tidligere opsætning skal ryddes først
   try {
     if (!db.settings.economic.autoFrom) { db.settings.economic.autoFrom = new Date().toISOString(); await save(); } // allerede slået til før denne version
-    if (!S.mayRunAuto(db.settings, thisDevice())) return; // kun på den valgte automatik-enhed (#117 R3) – også betalingsstatus
-    const api = ecoApi(); const r = await S.autoInvoice(db, ui.user, api, { from: db.settings.economic.autoFrom, device: thisDevice() });
+    const manual = !db.settings.economic.autoDevice; if (!manual && !S.mayRunAuto(db.settings, thisDevice())) return; // automatik: kun på den valgte enhed (#117 R3) – også betalingsstatus
+    const api = ecoApi(); const r = manual ? (S.resumeStuck(db, ui.user) ? [1] : []) : await S.autoInvoice(db, ui.user, api, { from: db.settings.economic.autoFrom, device: thisDevice() }); // uden automatik laves der aldrig fakturaer her
     const last = +(localStorage.getItem('vindue-paysync') || 0);
     if (Date.now() - last > 3 * 3600e3 && liveLinks().some((l) => l.status === 'kladde' || (l.status === 'bogført' && l.payment !== 'betalt'))) { await S.syncPayments(db, api, ui.user); localStorage.setItem('vindue-paysync', String(Date.now())); r.push(1); }
     if (r.length) { await save(); softRender(); }
