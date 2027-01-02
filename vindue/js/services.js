@@ -1678,11 +1678,13 @@ export function levelDays(db, todayIso, { capMin = 540, start = null, isOther = 
     const put = (vs, x) => { work += x.w; drive += x.c; if (x.a.lat != null) tour.splice(x.at, 0, x.a); seen.add(vs[0].addressId); };
     const fx = fixedBy.get(d) || [];
     for (const v of fx) put([v], stop([v]));
+    // dagens egen plan må være et kvarter over (ellers skubbes en hel uge for småting), men en dag, der får besøg skubbet over på sig, må aldrig komme over grænsen
+    const limit = capMin + (queue.length > own.length ? 0 : tol);
     let i = 0;
     for (; i < groups.length; i++) {
       const gs = groups[i]; const x = stop(gs); const tot = work + x.w + drive + x.c;
       const forced = gs.some((v) => openBetween(base(v), d, closed) >= maxSlide || !canWait(v, d)); // ingen kunde skubbes mere end maxSlide dage
-      if (tot > capMin + tol && !forced && (i > 0 || fx.length)) break; // et kvarter over er i orden (ellers skubbes en hel uge for småting); en tom dag tager altid mindst ét stop
+      if (tot > limit && !forced && (i > 0 || fx.length)) break; // en tom dag tager altid mindst ét stop
       for (const v of gs) out.set(v, d); put(gs, x);
     }
     backlog = [...hold, ...groups.slice(i).flat()];
