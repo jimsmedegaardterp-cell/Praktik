@@ -1636,14 +1636,19 @@ export const levelFrom = (todayIso, closed = []) => nextOpen(nextOpen(todayIso, 
 export function replanHolidays(db, todayIso, level = null) {
   let n = 0; const closed = db.closedDays || []; const from = levelFrom(todayIso, closed);
   const free = new Set(db.routes.filter(freeRoute).map((r) => r.id)); const L = landing(db);
+  /** Næste åbne dag efter en fastholdt dag, der er lukket: på kundens dage, hvis der er valgt nogen, og aldrig oven i en anden gang på samme aftale. */
+  const reopen = (v, days) => { const taken = new Set(db.visits.filter((x) => x !== v && x.agreementId === v.agreementId && (x.status === 'planlagt' || x.status === 'udsat')).flatMap((x) => (movableVisit(x) && !x.held ? [L.base(x), x.plannedDate] : [x.plannedDate])));
+    for (let d = nextOpen(v.plannedDate, closed), first = d, k = 0; ; d = nextOpen(d, closed), k++) { if (k > 30) return first; if (!taken.has(d) && (k > 15 || !days || days.includes(D.weekday(d)))) return d; } };
   for (const v of db.visits) {
     if (!movableVisit(v) || v.plannedDate < todayIso || free.has(v.routeId)) continue; // fri rute: datoerne sættes frit
-    if (D.heldVisit(v, closed)) continue; delete v.held;
-    const days = L.days(v); if (days && v.plannedDate < from && !D.isClosedDay(v.plannedDate, closed)) continue; // ugedage flytter intet i dag og næste arbejdsdag (SMS er sendt)
+    if (D.heldVisit(v, closed)) continue; const days = L.days(v);
+    if (v.held && v.held === v.plannedDate) { v.held = v.plannedDate = reopen(v, days); n++; continue; } // dagen er blevet lukket: videre derfra, ikke tilbage til rytmedagen
+    delete v.held; if (days && v.plannedDate < from && !D.isClosedDay(v.plannedDate, closed)) continue; // ugedage flytter intet i dag og næste arbejdsdag (SMS er sendt)
     const b = L.base(v);
     if (!level && v.lvl && v.plannedDate >= from) delete v.lvl; // udjævning slået fra
     if (level?.fromIso && v.lvl && b < level.fromIso && b >= from) delete v.lvl; // skulle have været kørt før startdatoen: som planlagt
     let p = addOpen(b, v.lvl || 0, closed); if (days && p < from) p = L.base(v, from);
+    if (p < todayIso) p = D.nextWorkday(v.plannedDate, closed); // et kommende besøg lægges aldrig tilbage i fortiden
     if (p !== v.plannedDate) { v.plannedDate = p; n++; }
   }
   if (level) n += levelDays(db, todayIso, level);
