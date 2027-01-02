@@ -1540,8 +1540,11 @@ export function payrollTotals(lines) {
   for (const k in t) for (const f of ['base', 'com', 'fix']) t[k][f] = Math.round(t[k][f] * 100) / 100;
   return t;
 }
+/** Mangler en kørsel, kan der ikke afregnes nogen steder: ellers kan samme løn komme med igen. Gælder begge veje herunder. */
+const requireRuns = (db) => { const lost = D.lostPayRuns(db); if (lost.length) throw new Error(`Lønafregning nr. ${lost.map((r) => r.seq).join(', ')} mangler: en ældre version af appen har slettet den. Åbn appen på den enhed, der afregnede, så lægges den tilbage. Intet er afregnet.`); };
+/** Afregn uden fælles database (kun denne enhed). Er lønnen før afregnet i den fælles database, skal det fortsat ske dér (settleShared), ellers opdages en afregning på en anden enhed ikke. */
 export function settlePayroll(db, user, toIso) {
-  require_(user, 'economy.view');
+  require_(user, 'economy.view'); requireRuns(db); if (D.payRunList(db).length) throw new Error('Lønnen afregnes i den fælles database. Log ind, og prøv igen. Intet er afregnet.');
   settleExtras(db); const lines = payrollPending(db, toIso); if (!lines.length) throw new Error('Intet at afregne');
   const run = { run: uid('pay'), at: now(), to: toIso, by: user.id };
   // stemplet ligger på besøgene (ingen ny posttype) – tidligere stempler gemmes i payrollHist, så historikken kan genskabes
@@ -1558,8 +1561,7 @@ export const payKey = (db, toIso) => JSON.stringify(payrollPending(db, toIso).ma
  */
 export async function settleShared(db, user, toIso, { seen, sync, claim }) {
   require_(user, 'economy.view'); if (!(await sync())) throw new Error('Kræver net: appen skal først tjekke, om lønnen er afregnet på en anden enhed. Intet er afregnet.');
-  const lost = D.lostPayRuns(db); if (lost.length) throw new Error(`Lønafregning nr. ${lost.map((r) => r.seq).join(', ')} mangler: en ældre version af appen har slettet den. Åbn appen på den enhed, der afregnede, så lægges den tilbage. Intet er afregnet.`);
-  settleExtras(db); const lines = payrollPending(db, toIso); if (!lines.length) throw new Error('Intet at afregne'); if (payKey(db, toIso) !== seen) throw new Error('Beløbene er ændret på en anden enhed. Intet er afregnet. Se dem igen.');
+  requireRuns(db); settleExtras(db); const lines = payrollPending(db, toIso); if (!lines.length) throw new Error('Intet at afregne'); if (payKey(db, toIso) !== seen) throw new Error('Beløbene er ændret på en anden enhed. Intet er afregnet. Se dem igen.');
   const amounts = {}; for (const id of new Set(lines.map((l) => l.visitId))) amounts[id] = visitCommission(db, db.visits.find((v) => v.id === id));
   const run = { ...D.nextPayRun(db), run: uid('pay'), at: now(), to: toIso, by: user.id, lines, amounts }; let mine;
   try { mine = await claim(run); } catch { throw new Error('Forbindelsen røg, mens lønnen blev afregnet. Synkronisér: Står afregningen under "Tidligere afregninger", er den gennemført, og filen hentes der. Ellers er intet afregnet.'); }
@@ -1568,15 +1570,17 @@ export async function settleShared(db, user, toIso, { seen, sync, claim }) {
   audit(db, user.id, 'payroll.settle', run.run, { to: toIso, lines: lines.length, no: run.seq });
   return { id: run.run, at: run.at, to: toIso, lines, totals: payrollTotals(lines) };
 }
-/** Tidligere afregninger (nyeste først): kørslernes egne linjer, og for afregninger uden post genskabt fra stemplerne på besøgene. */
-export function payrollRuns(db) {
-  const runs = new Map(D.payRunList(db).map((r) => [r.run, { id: r.run, at: r.at, to: r.to, lines: r.lines }])); const fixed = new Set(runs.keys()); const chain = D.payChains(db);
+/** Tidligere afregninger (nyeste først): kørslernes egne linjer, og for afregninger uden post genskabt fra stemplerne på besøgene.
+ *  Mangler posten, og er kun nogle af dens stempler bevaret, kendes beløbet ikke: kørslen er så kun med, når `partial` er sat (til visning, aldrig til løn), med incomplete: true. */
+export function payrollRuns(db, { partial = false } = {}) {
+  const runs = new Map(D.payRunList(db).map((r) => [r.run, { id: r.run, at: r.at, to: r.to, lines: r.lines }])); const fixed = new Set(runs.keys()); const chain = D.payChains(db); const stamped = new Map();
   for (const v of db.visits) { let prev = {};
-    for (const e of chain(v)) { if (fixed.has(e.run)) { prev = e.amounts || {}; continue; } const r = runs.get(e.run) || { id: e.run, at: e.at, to: e.to, lines: [] }; runs.set(e.run, r);
+    for (const e of chain(v)) { if (fixed.has(e.run)) { prev = e.amounts || {}; continue; } const r = runs.get(e.run) || { id: e.run, at: e.at, to: e.to, lines: [] }; runs.set(e.run, r); if (e.no != null) { const c = stamped.get(e.run) || { n: 0, of: e.of }; c.n++; stamped.set(e.run, c); }
       for (const k of new Set([...Object.keys(e.amounts || {}), ...Object.keys(prev)])) { const c = Math.round(((e.amounts?.[k]?.com || 0) - (prev[k]?.com || 0)) * 100) / 100; if (Math.abs(c) < 0.01) continue;
         r.lines.push({ visitId: v.id, e: k, base: Math.round(((e.amounts?.[k]?.base || 0) - (prev[k]?.base || 0)) * 100) / 100, com: c, pct: e.amounts?.[k]?.pct || 0, kind: Object.keys(prev).length ? 'rettelse' : 'ny', date: v.completion?.at?.slice(0, 10) || e.at.slice(0, 10) }); }
       prev = e.amounts || {}; } }
-  return [...runs.values()].map((r) => ({ ...r, totals: payrollTotals(r.lines) })).sort((a, b) => (a.at < b.at ? 1 : -1));
+  const broken = (r) => { const c = stamped.get(r.id); return !!c && c.n !== c.of; };
+  return [...runs.values()].filter((r) => partial || !broken(r)).map((r) => ({ ...r, totals: payrollTotals(r.lines), ...(broken(r) ? { incomplete: true } : {}) })).sort((a, b) => (a.at < b.at ? 1 : -1));
 }
 
 /* --------- Helligdage: transportbånd (se domain.plannedFor) ---------

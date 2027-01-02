@@ -144,3 +144,16 @@ test('mangler kørslen, kan den hentes fra en backup: spærren forsvinder på al
 test('enheden med kopien kommer tilbage, før der er taget stilling: den rigtige kørsel vinder, og spærren forsvinder', async () => {
   const t = start(); const s = await devices(t.db); const one = await s.A.settle(); await tombstone(s); const f = await s.fresh(); await s.A.sync(); await f.sync(); assert.deepEqual(D.lostPayRuns(f.db), []); assert.deepEqual(f.runs().map(lines), [lines(one)]); assert.deepEqual(pend(f.db), []);
 });
+/* fund fra ChatGPT på #153 (8308366632): spærren gælder alle veje til løngrundlaget */
+const unstamp = async (s, id) => { const row = Object.values(s.srv.store.rows).find((r) => r.kind === 'visit' && r.id === id), data = clone(row.data); delete data.payroll; delete data.payrollHist; await s.srv.pushCas('o', [{ kind: 'visit', id, data, deleted: false, emps: row.emps, ver: row.updated_at }]); };
+test('kørslen mangler, og kun nogle stempler er bevaret: den kan ikke hentes som løngrundlag, men vises som ufuldstændig; de andre kørsler er uændrede, og efter recovery er beløbet det rigtige', async () => {
+  const t = start(2), s = await devices(t.db); const one = await s.A.settle(); reg(s.A.db, s.A.db.visits.find((v) => v.status === 'planlagt'), 200, 50); const two = await s.A.settle(); await s.A.sync(); await unstamp(s, t.vs[1].id);
+  const row = s.rows().find((r) => r.id === 'loen-000001'); await s.srv.pushCas('o', [{ kind: 'payrun', id: row.id, data: null, deleted: true, emps: [], ver: row.updated_at }]); const z = await s.fresh(); assert.equal(D.lostPayRuns(z.db).length, 1);
+  assert.deepEqual(z.runs().map((r) => [r.id, r.totals.e2.com]), [[two.id, 100]]); assert.deepEqual(S.payrollRuns(z.db, { partial: true }).map((r) => [r.id, !!r.incomplete]).sort(), [[one.id, true], [two.id, false]].sort()); await assert.rejects(z.settle(), /mangler/);
+  await s.A.sync(); await z.sync(); for (const d of [s.A, z, await s.fresh()]) { assert.deepEqual(Object.fromEntries(d.runs().map((r) => [r.id, r.totals.e2.com])), { [one.id]: 700, [two.id]: 100 }); assert.ok(S.payrollRuns(d.db, { partial: true }).every((r) => !r.incomplete)); assert.deepEqual(pend(d.db), []); }
+});
+test('lokal afregning er også spærret, når en kørsel mangler, og når lønnen ellers afregnes i den fælles database; data uden fælles kørsler kan stadig afregnes lokalt', async () => {
+  const t = start(1), s = await devices(t.db); await s.A.settle(); reg(s.A.db, s.A.db.visits.find((v) => v.status === 'planlagt'), 200, 50); const own = clone(s.A.db); assert.throws(() => S.settlePayroll(s.A.db, admin, TO), /fælles database/); assert.deepEqual(s.A.db, own, 'intet ændret');
+  await tombstone(s); const z = await s.fresh(), before = clone(z.db); assert.throws(() => S.settlePayroll(z.db, admin, TO), /nr\. 1 mangler/); assert.deepEqual(z.db, before, 'intet ændret');
+  const local = start(1); assert.equal(S.settlePayroll(local.db, admin, TO).totals.e2.com, 350); const cleared = start(1); cleared.db.payRuns = [D.voidPayRun({ id: 'loen-000001', seq: 1, run: 'x', at: T })]; assert.equal(S.settlePayroll(cleared.db, admin, TO).totals.e2.com, 350, 'testdata, der er ryddet');
+});
