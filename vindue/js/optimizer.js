@@ -88,6 +88,8 @@ export function buildProblem(db, opts = {}) {
   const visDays = new Map(); const hi = D.addDays(end, o.windowFwd);
   const locked = (v) => v.manual || D.handMoved(v); const offDay = (v) => conv && locked(v) && D.isClosedDay(v.plannedDate, closed); // låst besøg på lukkedag/weekend
   const rd = (v) => (locked(v) ? inv(v.plannedDate) : wkday(v.rhythmDate || v.plannedDate)); // rytmedagen (uden helligdagsflytning); låst besøg: se inv
+  // en gang, som udjævningen har skubbet fra før startdatoen til efter den: den ligger fast på sin dag (og røres ikke af applyRouteMoves). Forslaget gælder fra kundens næste gang
+  const carried = (v) => v.status === 'planlagt' && !locked(v) && v.plannedDate >= o.start && rd(v) < start; const on = (v) => (carried(v) ? inv(v.plannedDate) : rd(v));
   for (const v of db.visits) { if (!v.routeId || !(v.status === 'planlagt' || v.status === 'udsat')) continue; const d = rd(v); if (d < D.addDays(start, -o.windowBack) || d > hi) continue; if (!visDays.has(v.routeId)) visDays.set(v.routeId, new Set()); visDays.get(v.routeId).add(d); }
   // ruteflytning gælder en "rutedag" = rutens kunder med samme dag i rutens rytme (nøgle `${ruteId}@${dag i rytmen}`)
   const shifts = o.routeShifts || {}; const BASE = '2000-01-03';
@@ -97,7 +99,7 @@ export function buildProblem(db, opts = {}) {
   const routes = db.routes.filter((r) => r.intervalWeeks && (visDays.has(r.id) || (r.anchorDate && !r.anchorUnknown)));
   const runsOn = (r, d) => (visDays.has(r.id) ? visDays.get(r.id).has(d) : D.routeRuns(r, d));
   const nextRun = (r, from) => (visDays.has(r.id) ? [...visDays.get(r.id)].filter((d) => d >= from).sort()[0] || null : D.nextRouteDate(r, from));
-  const firstPlanned = (a) => db.visits.filter((x) => x.agreementId === a.id && x.status === 'planlagt' && !x.manual && x.plannedDate >= o.start).sort((x, y) => (x.plannedDate < y.plannedDate ? -1 : 1))[0];
+  const firstPlanned = (a) => db.visits.filter((x) => x.agreementId === a.id && x.status === 'planlagt' && !x.manual && x.plannedDate >= o.start && !carried(x)).sort((x, y) => (x.plannedDate < y.plannedDate ? -1 : 1))[0];
   const routeById = new Map(routes.map((r) => [r.id, r]));
   // flytbare: aktive faste aftaler på en ikke-udelukket rute, med koordinater
   const groups = new Map(); const skipped = [];
@@ -111,9 +113,9 @@ export function buildProblem(db, opts = {}) {
     const fp = firstPlanned(a); const k = a.addressId + '|' + (free ? '' : a.routeId) + '|' + (fp ? rd(fp) : nextRhythm(a, start)); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(a);
   }
   const movable = new Set([...groups.values()].flat().map((a) => a.id));
-  const live = (v) => (v.status === 'planlagt' || v.status === 'udsat') && !offDay(v) && rd(v) >= start && rd(v) <= end;
-  const isMovableVisit = (v) => movable.has(v.agreementId) && !locked(v) && v.status === 'planlagt';
-  const fixed = db.visits.filter((v) => live(v) && !isMovableVisit(v) && !ign.has(v.routeId)).map((v) => ({ date: rd(v), pt: ptOf(v.addressId), min: (v.durationMin ?? 15) + (o.stopMin || 0), visitId: v.id }));
+  const live = (v) => (v.status === 'planlagt' || v.status === 'udsat') && !offDay(v) && on(v) >= start && on(v) <= end;
+  const isMovableVisit = (v) => movable.has(v.agreementId) && !locked(v) && !carried(v) && v.status === 'planlagt';
+  const fixed = db.visits.filter((v) => live(v) && !isMovableVisit(v) && !ign.has(v.routeId)).map((v) => ({ date: on(v), pt: ptOf(v.addressId), min: (v.durationMin ?? 15) + (o.stopMin || 0), visitId: v.id }));
   const later = new Map(); for (const v of db.visits) if (isMovableVisit(v) && v.plannedDate >= o.start) { if (!later.has(v.agreementId)) later.set(v.agreementId, []); later.get(v.agreementId).push(rd(v)); }
   const items = [];
   for (const [key, ags] of groups) {

@@ -1070,7 +1070,8 @@ export function applyRouteMoves(db, user, moves, startIso, untilIso, routeAnchor
       // (hverdagsnormaliseret: en lørdagsrytme køres om mandagen – vinduet regnes fra den faktiske hverdag)
       const orig = a.optBase?.at === a.anchorDate ? a.optBase.orig : wkdayOf(a.anchorDate); a.optBase = { orig, at: anchor };
       if (r) a.routeId = r.id; a.anchorDate = anchor; a.idPrefix = `${a.id}~${anchor}`;
-      db.visits = db.visits.filter((v) => !(v.agreementId === a.id && v.status === 'planlagt' && !v.manual && v.plannedDate >= startIso));
+      // en gang fra før startdatoen, som udjævningen har skubbet hen over den, hører til den gamle plan og bliver (se carried i optimizer.js)
+      db.visits = db.visits.filter((v) => !(v.agreementId === a.id && v.status === 'planlagt' && !v.manual && v.plannedDate >= startIso && wkdayOf(v.rhythmDate || v.plannedDate) >= fromR));
       const nv = D.generateVisits(a, fromR, untilIso, db.visits.filter((v) => v.agreementId === a.id), db.closedDays); db.visits.push(...nv); visits += nv.length;
       if (r) for (const v of db.visits) if (v.agreementId === a.id && v.manual && v.status === 'planlagt' && v.plannedDate >= startIso) v.routeId = r.id;
     }
