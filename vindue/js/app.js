@@ -2077,7 +2077,7 @@ const pick = (v, w) => (ui.qPick ||= new Map()).get(v.id) ?? !w;
 const billRows = () => [...$view.querySelectorAll('.qv')];
 function billSum() {
   const b = document.getElementById('billBtn'); if (!b) return; const vs = billRows().filter((x) => x.checked).map((x) => db.visits.find((v) => v.id === x.value)).filter(Boolean); const n = new Set(vs.map((v) => S.payerOf(db, cust(v.customerId))?.id)).size;
-  b.disabled = !n; b.innerHTML = n ? `Fakturér ${n} ${n === 1 ? 'kunde' : 'kunder'} · ${kr(vs.reduce((s, v) => s + D.visitTotal(v), 0))}` : 'Vælg, hvad der skal faktureres';
+  b.disabled = !n || !!ui._billing; b.innerHTML = ui._billing ? esc(ui._billing) : n ? `Fakturér ${n} ${n === 1 ? 'kunde' : 'kunder'} · ${kr(vs.reduce((s, v) => s + D.visitTotal(v), 0))}` : 'Vælg, hvad der skal faktureres';
   const all = document.getElementById('all'); if (all) all.checked = billRows().every((x) => x.checked || x.dataset.wait);
 }
 /** Ret en linje, før fakturaen laves. */
@@ -2100,15 +2100,18 @@ function billEditDialog(id) {
 }
 /** Ét tryk: hent det nyeste, kontrollér, at det valgte er det, der blev vist, og lav fakturaerne. */
 async function billNow(b, api) {
-  const vs = billRows().filter((x) => x.checked).map((x) => x.value); if (!vs.length) return; const keys = new Map(vs.map((id) => [id, ui._billKeys?.get(id)])); const real = ecoReal(), drafts = onlyDrafts();
-  if (real && !drafts && !confirm(`${b.textContent.trim()}?\n\nFakturaerne bogføres${db.settings.economic.sendEmail === false ? '' : ' og sendes til kunderne'} med det samme. Det kan ikke fortrydes.`)) return;
-  b.disabled = true; b.textContent = 'Henter det nyeste …';
-  if (real && !(await freshSync())) { render(); return alert('Der er ikke forbindelse til databasen. Intet er faktureret – prøv igen, når der er net.'); }
-  if (ecoReal() !== real || onlyDrafts() !== drafts || vs.some((id) => S.billKey(db, db.visits.find((v) => v.id === id)) !== keys.get(id) || !invQueue().some((v) => v.id === id))) { render(); return alert('Noget på listen er ændret på en anden enhed. Intet er faktureret – se listen igennem, og tryk igen.'); }
-  const at = document.getElementById('billBtn') || b; at.disabled = true; const r = await S.billVisits(db, ui.user, vs, api(), { book: real, progress: (i, n) => { const x = document.getElementById('billBtn'); if (x) { x.disabled = true; x.textContent = `${drafts ? 'Laver kladde' : 'Fakturerer'} ${i} af ${n} …`; } } });
-  await save(); doSync(); render(); const n = (...st) => r.filter((l) => st.includes(l.status)).length; const ok = real && !drafts ? n('bogført') : n('kladde', 'bogført'); const bad = r.filter((l) => !(real && !drafts ? ['bogført'] : ['kladde', 'bogført']).includes(l.status) || l.error);
-  toast(real && !drafts ? `${ok} faktura(er) ${db.settings.economic.sendEmail === false ? 'bogført' : 'bogført og sendt'}` : `${ok} kladde(r) oprettet`);
-  if (bad.length) openDlg(`<h2>${bad.length} kræver, at du ser på dem</h2><ul>${bad.map((l) => `<li><b>${esc(cust(l.customerId)?.name)}</b>: ${esc(l.status === 'kobling' ? 'vælg, hvilken kunde i e-conomic det er' : l.error || 'ikke afsluttet – prøv igen')}</li>`).join('')}</ul><p class="small">${ok} andre er klaret. Tryk på knappen ud for fakturaen på listen herunder.</p>`, null, 'OK');
+  const vs = billRows().filter((x) => x.checked).map((x) => x.value); if (!vs.length || ui._billing) return; const real = ecoReal(); const ok = S.approval(db, { ids: vs, keys: ui._billKeys, real });
+  if (ok.book && !confirm(`${b.textContent.trim()}?\n\nFakturaerne bogføres${ok.mail ? ' og sendes til kunderne' : ''} med det samme. Det kan ikke fortrydes.`)) return;
+  ui._billing = 'Henter det nyeste …'; billSum(); let r;
+  try {
+    if (real && !(await freshSync())) return alert('Der er ikke forbindelse til databasen. Intet er faktureret – prøv igen, når der er net.');
+    if (ecoReal() !== real || (real && onlyDrafts() === ok.book) || S.stopReason(db, ok, vs) || !vs.every((id) => invQueue().some((v) => v.id === id))) return alert('Noget på listen eller i indstillingerne er ændret på en anden enhed. Intet er faktureret – se listen igennem, og tryk igen.');
+    r = await S.billVisits(db, ui.user, vs, api(), { approved: ok, progress: (i, n) => { ui._billing = `${!ok.book ? 'Laver kladde' : 'Fakturerer'} ${i} af ${n} …`; billSum(); } });
+  } finally { ui._billing = null; render(); }
+  await save(); doSync(); render(); const good = (l) => (ok.book ? ['bogført'] : ['kladde', 'bogført']).includes(l.status) && !l.error; const n = r.filter(good).length, bad = r.filter((l) => !good(l));
+  toast(ok.book ? `${n} faktura(er) ${ok.mail ? 'bogført og sendt' : 'bogført'}` : `${n} kladde(r) oprettet`);
+  const names = (xs) => xs.map((l) => `<li><b>${esc(cust(l.customerId)?.name)}</b>: ${esc(l.status === 'kobling' ? 'vælg, hvilken kunde i e-conomic det er' : l.error || 'ikke afsluttet – prøv igen')}</li>`).join('');
+  if (bad.length) openDlg(`<h2>${bad.length} kræver, at du ser på dem</h2><ul>${names(bad)}</ul><p class="small">De stoppede ligger stadig på listen, eller som kladde under Fakturaer. ${n ? `<b>Klaret (${n}):</b> ${r.filter(good).map((l) => esc(cust(l.customerId)?.name)).join(', ')}.` : 'Ingen andre er faktureret.'}</p>`, null, 'OK');
 }
 function faktura() {
   const waits = S.billWait(db); const q = invQueue().sort((a, b) => D.dkDate(b.completion.at).localeCompare(D.dkDate(a.completion.at)) || a.completion.at.localeCompare(b.completion.at)); ui._billKeys = new Map(q.map((v) => [v.id, S.billKey(db, v)]));
@@ -2550,7 +2553,7 @@ document.addEventListener('click', async (e) => {
       case 'queueDrop': return queueDropDialog([...$view.querySelectorAll('.qv:checked')].map((x) => x.value));
       case 'approve': return billNow(b, () => ecoApi());
       case 'billEdit': return billEditDialog(id);
-      case 'autoOff': S.stopAutoRunner(db.settings); S.audit(db, ui.user.id, 'economic.settings', 'autoDevice', { value: null }); await save(); doSync(); toast('Automatikken er slået fra'); break; // gemt og sendt med det samme
+      case 'autoOff': S.stopAutoRunner(db.settings); S.audit(db, ui.user.id, 'economic.settings', 'autoDevice', { value: null }); await save(); render(); if (await freshSync()) toast('Automatikken er slået fra'); else alert('Automatikken er slået fra på denne enhed, men de andre enheder har ikke fået besked endnu, fordi der ikke er forbindelse. Indtil da kan automatikken stadig lave fakturaer på den anden enhed. Appen sender det selv, når der er net.'); break;
       case 'retry': { b.disabled = true; const l = await S.retryInvoice(db, ui.user, id, ecoApi()); if (ecoReal() && !onlyDrafts() && l.status === 'kladde') await S.bookInvoice(db, ui.user, id, ecoApi()); break; }
       case 'ecoLink': try { await ecoLinkDialog(id); } catch (er) { toast('Fejl: ' + er.message); } return;
       case 'ecoPush': try { await ecoPushDialog(id); } catch (er) { toast('Fejl: ' + er.message); } return;

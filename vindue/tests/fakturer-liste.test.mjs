@@ -79,3 +79,28 @@ test('en udført opgave uden aftale fylder ikke i dagens tid eller kørsel; skal
   const p = task(false); assert.equal(D.offPlan(p), false); assert.notEqual(sum(), before); S.registerVisit(t.db, admin, p.id, { result: 'udfoert', opId: 'p' }); assert.equal(sum(), before);
   assert.equal(D.offPlan(t.v), false); assert.equal(D.offPlan({ ...v, routeId: 'r1' }), false, 'på en rute hører den til dagen'); S.undoRegistration(t.db, admin, v.id, { cancelTask: true }); assert.equal(D.offPlan(t.get(v.id)), true, 'aflyst fra køen');
 });
+/* det, der blev trykket ja til, må ikke ændre sig undervejs (synk fra en anden enhed, mens der ventes på e-conomic) */
+const ok = (t, ids) => S.approval(t.db, { ids, keys: new Map(ids.map((id) => [id, S.billKey(t.db, t.get(id))])), real: true });
+const during = (t, op, fn, nth = 1) => { const f = t.api[op].bind(t.api); let n = 0; t.api[op] = async (...a) => { const r = await f(...a); if (++n === nth) fn(); return r; }; };
+const booked = (t) => Object.values(t.rest.st.booked);
+test('almindelig kunde og månedskunde: ændres månedskundens pris, mens den første laves, stoppes kun den, og den nye pris faktureres ikke', async () => {
+  for (const op of ['createDraftInvoice', 'findBooked']) { const t = start({ autoBook: true }); const [o] = other(t); t.db.customers.find((c) => c.id === o.customerId).invoiceInterval = 'maaned'; const ids = [t.at(t.v), t.at(o)]; const a = ok(t, ids); during(t, op, () => (t.get(o.id).price = 900));
+    const r = await S.billVisits(t.db, admin, ids, t.api, { approved: a }); assert.deepEqual(r.map((l) => l.status), ['bogført', 'stoppet'], op); assert.match(r[1].error, /ændret/); assert.equal(booked(t).length, 1); assert.equal(t.drafts().length, 0); assert.deepEqual(S.billableQueue(t.db).map((v) => v.id).filter((id) => ids.includes(id)), [o.id]); }
+});
+test('ændres pris, modtager eller mailadresse lige før kladden sendes, sendes intet, og det kan faktureres bagefter – også med ændret ekstraarbejde', async () => {
+  for (const op of ['findBooked', 'createCustomer']) for (const f of [(t) => (t.get().price = 900), (t) => (t.c.email = 'ny@example.com'), (t) => (t.c.billing = { address: 'Nyvej 1', zipCity: '9870 Sindal' }), (t) => (t.get().extras = [{ ...X, text: 'Andet', rid: 'x2' }])]) { const t = start({ autoBook: true }); t.at(t.v, { extras: [X] }); const a = ok(t, [t.v.id]); during(t, op, () => f(t));
+    const [l] = await S.billVisits(t.db, admin, [t.v.id], t.api, { approved: a }); assert.equal(l.status, 'fejl', String(f)); assert.match(l.error, /Stoppet/); assert.equal(t.drafts().length + booked(t).length, 0); const [m] = await S.billVisits(t.db, admin, [t.v.id], t.api, { approved: ok(t, [t.v.id]) }); assert.equal(m.status, 'bogført', m.error); assert.equal(booked(t)[0].netAmount, D.visitTotal(t.get())); }
+});
+test('ændres noget efter kladden, men før bogføringen, bogføres der ikke: pris, mailvalg, regnskab eller "kun kladder"', async () => {
+  for (const f of [(t) => (t.get().price = 900), (t) => (t.db.settings.economic.sendEmail = true), (t) => (t.db.settings.economic.confirmedAgreement = '2'), (t) => (t.db.settings.economic.autoBook = false)]) { const t = start({ autoBook: true, sendEmail: false }); t.at(t.v); const a = ok(t, [t.v.id]); assert.deepEqual([a.book, a.mail], [true, false]); during(t, 'createDraftInvoice', () => f(t));
+    const [l] = await S.billVisits(t.db, admin, [t.v.id], t.api, { approved: a }); assert.equal(l.status, 'kladde', String(f)); if (t.db.settings.economic.autoBook) assert.match(l.error, /Stoppet|ændret undervejs/, String(f)); assert.equal(booked(t).length, 0); assert.equal(t.drafts().length, 1); }
+  { const t = start(); t.at(t.v); const a = ok(t, [t.v.id]); assert.equal(S.stopReason(t.db, a, [t.v.id]), null); t.db.settings.economic.confirmedAgreement = '2'; assert.match(S.stopReason(t.db, a, [t.v.id]), /forbindelsen/, 'et andet regnskab, også ved kladder'); }
+  // også i det allersidste opslag før selve bogføringen
+  const t = start({ autoBook: true, sendEmail: false }); t.at(t.v); const a = ok(t, [t.v.id]); during(t, 'findBooked', () => (t.db.settings.economic.sendEmail = true), 2); const [l] = await S.billVisits(t.db, admin, [t.v.id], t.api, { approved: a }); assert.equal(l.status, 'kladde'); assert.match(l.error, /mail/); assert.equal(booked(t).length, 0);
+});
+test('trykket gjaldt kladder: slås bogføring til undervejs, bliver det ved kladder', async () => {
+  const t = start(); const ids = [t.v, ...other(t, 2)].map((v) => t.at(v)); const a = ok(t, ids); assert.equal(a.book, false); during(t, 'createDraftInvoice', () => (t.db.settings.economic.autoBook = true)); const r = await S.billVisits(t.db, admin, ids, t.api, { book: true, approved: a }); assert.deepEqual(r.map((l) => l.status), ['kladde', 'kladde', 'kladde']); assert.equal(booked(t).length, 0);
+});
+test('er kladdens beløb rettet i e-conomic, bogføres den ikke ud fra et tryk på listen', async () => {
+  const t = start({ autoBook: true }); t.at(t.v); const a = ok(t, [t.v.id]); during(t, 'createDraftInvoice', () => { const d = t.drafts()[0]; d.netAmount += 100; d.grossAmount += 125; }); const [l] = await S.billVisits(t.db, admin, [t.v.id], t.api, { approved: a }); assert.equal(l.status, 'kladde'); assert.match(l.error, /andet end på listen/); assert.equal(booked(t).length, 0);
+});
