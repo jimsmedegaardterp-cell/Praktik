@@ -12,7 +12,7 @@ const setup = () => { const t = server(); t.task = (over = {}) => S.addTask(t.db
 test('udført opgave bliver til én kladde med opgavens tekst, dato og pris', async () => {
   const t = setup(); const v = t.task(); assert.equal(v.status, 'udfoert'); assert.deepEqual(S.billableQueue(t.db).map((x) => x.id), [v.id]);
   const [l] = await S.approveAndBook(t.db, admin, [v.id], t.api); assert.equal(l.status, 'kladde'); const [d] = Object.values(t.rest.st.drafts); assert.equal(d.lines.length, 1);
-  assert.match(d.lines[0].description, /^Rens af tagrender – .+ \(2026-11-03\)$/); assert.equal(d.netAmount, 450); assert.equal(d.grossAmount, 562.5); assert.equal(Object.keys(t.rest.st.booked).length, 0);
+  assert.equal(d.lines[0].description, 'Rens af tagrender'); assert.equal(d.date, '2026-11-03'); assert.equal(d.netAmount, 450); assert.equal(d.grossAmount, 562.5); assert.equal(Object.keys(t.rest.st.booked).length, 0);
 });
 
 test('planlagt opgave kommer i kalenderen én gang, kan flyttes og færdigmeldes, og gentages ikke', () => {

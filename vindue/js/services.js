@@ -527,17 +527,25 @@ async function checkDraftVat(db, link, free, economic) {
   if (is(free)) return { ...d, changed: !(Math.abs(net - link.total) <= 0.01 * n + 0.001) }; // changed: beløbet er ikke det, appen sendte
   throw new Error(`${free ? 'Kunden er momsfri' : 'Kunden er momspligtig (25 %)'}, men kladden er ${is(!free) ? (free ? 'med moms' : 'uden moms') : 'med en anden moms'}. Ret momszonen på kladden i e-conomic (eller på kunden her), og prøv igen`);
 }
-/** Et besøgs linjer på betalerens faktura – de samme i e-conomic og på A4-fakturaen. Et besøg, der ikke er udført endnu, står med sin planlagte dato. */
-function invoiceLines(db, v, payer) {
-  const street = db.addresses.find((x) => x.id === v.addressId)?.street ?? ''; const who = v.customerId !== payer.id ? db.customers.find((x) => x.id === v.customerId)?.name + ', ' : '';
-  return [{ description: `${invoiceTextFor(db, v)} – ${who}${street} (${(v.completion?.at || v.plannedDate).slice(0, 10)})`, quantity: 1, unitNetPrice: v.price },
-    ...(v.extras || []).filter((x) => x.text).map((x) => ({ description: `Ekstra: ${x.text} – ${street}`, quantity: 1, unitNetPrice: Number(x.price) || 0 }))];
+/** Besøgets dag (dansk kalenderdag); et besøg, der ikke er udført endnu, har sin planlagte dato. */
+const visitDay = (v) => D.dkDate(v.completion?.at || v.plannedDate);
+/**
+ * Et besøgs linjer på betalerens faktura – de samme i e-conomic og på A4-fakturaen. Som udgangspunkt kun opgavens tekst (Jims valg 2/1-2027).
+ * Det, der ikke kan ses andre steder på fakturaen, skrives på: navn og adresse, når arbejdet er udført et andet sted end fakturaens adresse, og datoen, når den ikke er fakturadatoen.
+ */
+function invoiceLines(db, v, payer, invoiceDate) {
+  const a = db.addresses.find((x) => x.id === v.addressId); const other = v.customerId !== payer.id; const { name, ...to } = billingAddress(db, payer);
+  const key = (x) => [x.address, x.zip, x.city].join('|').toLowerCase().replace(/[\s,.]+/g, ''); const where = a?.street && (other || key(to) !== key(splitAddr(a)))
+    ? ` – ${other ? db.customers.find((x) => x.id === v.customerId)?.name + ', ' : ''}${a.street}` : '';
+  const more = where + (visitDay(v) !== invoiceDate ? ` (${D.dkDateText(v.completion?.at || v.plannedDate)})` : '');
+  return [{ description: invoiceTextFor(db, v) + more, quantity: 1, unitNetPrice: v.price },
+    ...(v.extras || []).filter((x) => x.text).map((x) => ({ description: `Ekstra: ${x.text}${more}`, quantity: 1, unitNetPrice: Number(x.price) || 0 }))];
 }
 /** Indholdet af en A4-faktura for et besøg: samme modtager, linjer og beløb som i e-conomic. `delivery` = vaskeadressen, når fakturaen sendes et andet sted hen. */
 export function paperInvoice(db, v) {
   const c = db.customers.find((x) => x.id === v.customerId); const payer = payerOf(db, c);
   const { name, ...addr } = billingAddress(db, payer); const a = db.addresses.find((x) => x.id === v.addressId); const to = { name: name || payer.name, ...addr };
-  const lines = invoiceLines(db, v, payer); const net = D.round2(lines.reduce((s, l) => s + l.unitNetPrice, 0)); const gross = grossOf(db, c, net);
+  const lines = invoiceLines(db, v, payer, visitDay(v)); const net = D.round2(lines.reduce((s, l) => s + l.unitNetPrice, 0)); const gross = grossOf(db, c, net);
   const other = payer !== c || JSON.stringify(addr) !== JSON.stringify(splitAddr(a));
   return { payer, to, delivery: other && a?.street ? `${c.name}, ${a.street}` : null, lines, net, vat: D.round2(gross - net), gross, days: payer.paymentDays ?? 8 };
 }
@@ -568,7 +576,8 @@ async function pushDraft(db, user, link, economic) {
     const { name: billName, ...addr } = billingAddress(db, c); settleExtras(db);
     // ekstraopgaver fra en påmindelse reserveres sammen med besøgene, så to enheder ikke kan fakturere den samme på hvert sit besøg. Sættet ligger fast, så længe referencen er reserveret
     link.rids ||= [...new Set(link.visitIds.flatMap((id) => (db.visits.find((v) => v.id === id)?.extras || []).map((x) => x?.rid).filter(Boolean)))];
-    const lines = link.visitIds.flatMap((id) => invoiceLines(db, db.visits.find((x) => x.id === id), c));
+    const date = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at).filter(Boolean).map(D.dkDate).sort().pop() || D.dkDate(now()); // fakturadatoen = det seneste besøg
+    const lines = link.visitIds.flatMap((id) => invoiceLines(db, db.visits.find((x) => x.id === id), c, date));
     const total = D.round2(lines.reduce((s, l) => s + l.unitNetPrice * (l.quantity || 1), 0));
     link.billed = Object.fromEntries(link.visitIds.map((id) => [id, D.billedAs(db.visits.find((x) => x.id === id))]));
     // #111 HUL 3: findes fakturaen allerede (bogført eller som kladde, fx efter et tabt svar), bruges den – ingen ny kladde
@@ -579,9 +588,8 @@ async function pushDraft(db, user, link, economic) {
     Object.assign(link, { vatFree: D.isVatFree(c), vatZone: economic.zoneFor?.(c) ?? null }); // efter opslaget: en kladde, der allerede findes, beholder sin egen moms og zone
     if (link.heading == null) { const n = activeNote(db, c); link.heading = n?.text || ''; if (n && !n.every) n.claim = link.id; } // ligger fast på fakturaen: et genforsøg skal sende præcis det samme
     await ensureCustomer(db, user, c, economic, addr);
-    const dates = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at?.slice(0, 10)).filter(Boolean).sort();
     const create = () => economic.createDraftInvoice({ idempotencyKey: link.id, visitIds: [...link.visitIds, ...link.rids.map((x) => 'ekstra:' + x)], customerExternalId: c.economicNumber, lines,
-      reference: 'SV-' + link.id, recipient: { name: billName || c.name, ...addr }, date: dates[dates.length - 1] || now().slice(0, 10), customer: c, heading: link.heading || undefined });
+      reference: 'SV-' + link.id, recipient: { name: billName || c.name, ...addr }, date, customer: c, heading: link.heading || undefined });
     let res = await create(); if (!res) throw new Error('Intet svar fra serverfunktionen');
     if (res.state === 'conflict') { // besøgene er reserveret af en anden faktura: er det et fejlet/afløst link herfra, frigives det (serveren kontrollerer) – ellers ventes på synk
       let free = true;

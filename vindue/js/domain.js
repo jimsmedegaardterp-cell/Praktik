@@ -134,6 +134,8 @@ const BILLABLE = new Set(['udfoert', 'delvis']);
 const DK_DAY = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Copenhagen', year: 'numeric', month: '2-digit', day: '2-digit' });
 /** Dansk kalenderdag (åååå-mm-dd) for et tidspunkt, uanset enhedens tidszone og sommertid. */
 export const dkDate = (t) => DK_DAY.format(new Date(t));
+/** Dato, som den står på en faktura: 02.01.2027 (dansk kalenderdag). */
+export const dkDateText = (t) => dkDate(t).split('-').reverse().join('.');
 export const isBillable = (v) => BILLABLE.has(v.status);
 
 /**
