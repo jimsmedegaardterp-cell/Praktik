@@ -1720,6 +1720,7 @@ export const hardCapMin = (maxH) => Math.min(540, Math.round((Number(maxH) || 9)
  * flytningerne (grundlinje). En dag er et brud, hvis den er over grænsen OG forslaget gør den værre end i dag (ny dag over
  * grænsen, eller mere arbejde på en dag, der allerede er over). Dage, der allerede er over uden forslaget, er en særskilt
  * diagnose (fx fulde af manuelle besøg) – de blokerer ikke, så længe forslaget ikke lægger noget til.
+ * Det samme gælder en dag med ét eneste besøg: opgaven er for lang i sig selv (fx 10 t), så ingen anden dag er bedre, og den må gerne flyttes.
  */
 export function optApplyCheck(db, user, fm, { startIso, untilIso, todayIso, level, measure, capMin }) {
   const run = (moves) => { const sim = JSON.parse(JSON.stringify(db)); if (moves) applyRouteMoves(sim, user, moves, startIso, untilIso, fm.routeAnchors); replanHolidays(sim, todayIso, level);
@@ -1728,7 +1729,7 @@ export function optApplyCheck(db, user, fm, { startIso, untilIso, todayIso, leve
   const violations = []; const diag = [];
   for (const [d, x] of Object.entries(after)) {
     if (x.total <= capMin) continue; const b = base[d]?.total || 0;
-    if (b <= capMin || x.total > b) violations.push({ d, total: x.total, base: b }); else diag.push({ d, total: x.total });
+    if (x.n > 1 && (b <= capMin || x.total > b)) violations.push({ d, total: x.total, base: b }); else diag.push({ d, total: x.total });
   }
   return { violations: violations.sort((p, q) => (p.d < q.d ? -1 : 1)), diag: diag.sort((p, q) => (p.d < q.d ? -1 : 1)), after, base };
 }

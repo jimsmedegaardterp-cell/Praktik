@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-02 #173';
+export const VERSION = '2027-01-02 #174';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -2513,7 +2513,7 @@ document.addEventListener('click', async (e) => {
           S.audit(db, ui.user.id, 'routes.optimize.refused', '-', { days: chk.violations.length, max: Math.max(...chk.violations.map((x) => x.total)) });
           return alert(`Forslaget gennemføres ikke: den færdige kalender (efter helligdagsflytning og udjævning) får ${chk.violations.length} dag(e) over ${D.hm(capMin)} eller gør en allerede fuld dag værre: ${ex}${chk.violations.length > 6 ? ' …' : ''}.\n\n`
             + (full.length ? `Der er mere arbejde end plads inden for reglerne i ${full.map((bl) => `${fmt(bl.from)}–${fmt(bl.to)}`).join(', ')} (se kapacitetstabellen). Muligheder: længere vindue, flere arbejdsdage (færre lukkedage), færre kunder i perioden – eller en bevidst beslutning om overtid, som ikke kan træffes her.`
-              : 'Der burde være plads inden for reglerne. Beregn igen, gerne med længere tid.') + (chk.diag.length ? `\n\n(${chk.diag.length} dag(e) er allerede over grænsen i dag uden forslaget, fx fulde af manuelle besøg – de er ikke gjort værre.)` : ''));
+              : 'Der burde være plads inden for reglerne. Beregn igen, gerne med længere tid.') + (chk.diag.length ? `\n\n(${chk.diag.length} dag(e) er over grænsen, uden at forslaget er skyld i det: fulde i forvejen, eller én opgave, der alene er for lang.)` : ''));
         }
         const before = optPlanCopy(); // kopi lige før ændringen (kontrollen ovenfor ændrer intet)
         const r = S.applyRouteMoves(db, ui.user, fm.moves, o.start, until, fm.routeAnchors);
