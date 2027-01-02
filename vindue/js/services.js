@@ -530,7 +530,7 @@ async function checkDraftVat(db, link, free, economic) {
 /** Et besøgs linjer på betalerens faktura – de samme i e-conomic og på A4-fakturaen. Et besøg, der ikke er udført endnu, står med sin planlagte dato. */
 function invoiceLines(db, v, payer) {
   const street = db.addresses.find((x) => x.id === v.addressId)?.street ?? ''; const who = v.customerId !== payer.id ? db.customers.find((x) => x.id === v.customerId)?.name + ', ' : '';
-  return [{ description: `${invoiceTextFor(db, v)} – ${who}${street} (${(v.completion?.at || v.plannedDate).slice(0, 10)})`, quantity: 1, unitNetPrice: v.price },
+  return [{ description: `${invoiceTextFor(db, v)} – ${who}${street} (${D.dkDateText(v.completion?.at || v.plannedDate)})`, quantity: 1, unitNetPrice: v.price },
     ...(v.extras || []).filter((x) => x.text).map((x) => ({ description: `Ekstra: ${x.text} – ${street}`, quantity: 1, unitNetPrice: Number(x.price) || 0 }))];
 }
 /** Indholdet af en A4-faktura for et besøg: samme modtager, linjer og beløb som i e-conomic. `delivery` = vaskeadressen, når fakturaen sendes et andet sted hen. */
@@ -579,9 +579,9 @@ async function pushDraft(db, user, link, economic) {
     Object.assign(link, { vatFree: D.isVatFree(c), vatZone: economic.zoneFor?.(c) ?? null }); // efter opslaget: en kladde, der allerede findes, beholder sin egen moms og zone
     if (link.heading == null) { const n = activeNote(db, c); link.heading = n?.text || ''; if (n && !n.every) n.claim = link.id; } // ligger fast på fakturaen: et genforsøg skal sende præcis det samme
     await ensureCustomer(db, user, c, economic, addr);
-    const dates = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at?.slice(0, 10)).filter(Boolean).sort();
+    const dates = link.visitIds.map((id) => db.visits.find((x) => x.id === id)?.completion?.at).filter(Boolean).map(D.dkDate).sort();
     const create = () => economic.createDraftInvoice({ idempotencyKey: link.id, visitIds: [...link.visitIds, ...link.rids.map((x) => 'ekstra:' + x)], customerExternalId: c.economicNumber, lines,
-      reference: 'SV-' + link.id, recipient: { name: billName || c.name, ...addr }, date: dates[dates.length - 1] || now().slice(0, 10), customer: c, heading: link.heading || undefined });
+      reference: 'SV-' + link.id, recipient: { name: billName || c.name, ...addr }, date: dates[dates.length - 1] || D.dkDate(now()), customer: c, heading: link.heading || undefined });
     let res = await create(); if (!res) throw new Error('Intet svar fra serverfunktionen');
     if (res.state === 'conflict') { // besøgene er reserveret af en anden faktura: er det et fejlet/afløst link herfra, frigives det (serveren kontrollerer) – ellers ventes på synk
       let free = true;

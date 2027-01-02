@@ -12,7 +12,7 @@ const setup = () => { const t = server(); t.task = (over = {}) => S.addTask(t.db
 test('udført opgave bliver til én kladde med opgavens tekst, dato og pris', async () => {
   const t = setup(); const v = t.task(); assert.equal(v.status, 'udfoert'); assert.deepEqual(S.billableQueue(t.db).map((x) => x.id), [v.id]);
   const [l] = await S.approveAndBook(t.db, admin, [v.id], t.api); assert.equal(l.status, 'kladde'); const [d] = Object.values(t.rest.st.drafts); assert.equal(d.lines.length, 1);
-  assert.match(d.lines[0].description, /^Rens af tagrender – .+ \(2026-11-03\)$/); assert.equal(d.netAmount, 450); assert.equal(d.grossAmount, 562.5); assert.equal(Object.keys(t.rest.st.booked).length, 0);
+  assert.match(d.lines[0].description, /^Rens af tagrender – .+ \(03\.11\.2026\)$/); assert.equal(d.date, '2026-11-03'); assert.equal(d.netAmount, 450); assert.equal(d.grossAmount, 562.5); assert.equal(Object.keys(t.rest.st.booked).length, 0);
 });
 
 test('planlagt opgave kommer i kalenderen én gang, kan flyttes og færdigmeldes, og gentages ikke', () => {
@@ -89,4 +89,9 @@ test('lav nu: melder synk "ok", men opgaven ikke står på serveren (eller i en 
   const u = now_(); assert.match((await u.run({ sync: async () => { u.push(); for (const r of u.rows.values()) r.completion.opId = 'anden'; return true; } })).queued, /serveren/); assert.equal(u.posts(), 0);
   const w = now_({ economic: () => new EconomicApi(w.call, w.db.settings.economic) }); assert.match((await w.run()).queued, /serveren/); assert.equal(w.posts(), 0, 'uden adgang til serverens kopi');
   assert.equal((await t.run()).link.status, 'kladde', 'næste forsøg, når opgaven er på serveren');
+});
+
+test('dato på fakturalinjen og på fakturaen er den danske dag, også lige efter midnat', async () => {
+  for (const [at, text, date] of [['2027-01-01T23:30:00Z', '02.01.2027', '2027-01-02'], ['2026-06-30T22:30:00Z', '01.07.2026', '2026-07-01'], ['2026-06-30T21:30:00Z', '30.06.2026', '2026-06-30']]) { const t = setup(); S.registerVisit(t.db, admin, t.v.id, { result: 'udfoert', opId: 'd', at });
+    await S.approveAndBook(t.db, admin, [t.v.id], t.api); const [d] = Object.values(t.rest.st.drafts); assert.ok(d.lines[0].description.endsWith(`(${text})`), d.lines[0].description); assert.equal(d.date, date); }
 });
