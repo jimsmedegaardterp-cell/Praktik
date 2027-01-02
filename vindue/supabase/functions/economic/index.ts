@@ -45,11 +45,11 @@ const clean = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(
 const eanOf = (v: unknown) => { const t = String(v ?? '').replace(/\s+/g, ''); return /^\d{13}$/.test(t) ? t : undefined; };
 /** Kontaktfelter fra appen → e-conomic (kun det nødvendige; tomme felter udelades, så de ikke sletter noget). */
 const contactBody = (c: any) => clean({
-  name: str(c.name, 255) || 'Uden navn', address: str(c.address, 510), zip: str(c.zip, 30), city: str(c.city, 50),
+  name: str(c.name, 255), address: str(c.address, 510), zip: str(c.zip, 30), city: str(c.city, 50),
   email: str(c.email, 255), mobilePhone: str(c.mobilePhone, 50), telephoneAndFaxNumber: str(c.phone, 255), corporateIdentificationNumber: str(c.cvr, 40), ean: eanOf(c.ean),
 });
 /** Ny kunde: kontaktfelter + standardopsætningen. */
-const customerBody = (c: any, s: any) => ({ ...contactBody(c), country: 'Danmark', currency: 'DKK',
+const customerBody = (c: any, s: any) => ({ name: 'Uden navn', ...contactBody(c), country: 'Danmark', currency: 'DKK',
   customerGroup: { customerGroupNumber: num(s.customerGroup, 'kundegruppe') }, paymentTerms: { paymentTermsNumber: num(s.paymentTerms, 'betalingsbetingelse') },
   vatZone: { vatZoneNumber: num(s.vatZone, 'momszone') }, ...(s.layout ? { layout: { layoutNumber: num(s.layout, 'layout') } } : {}) });
 const normName = (v: unknown) => String(v ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -117,7 +117,16 @@ const OPS: Record<string, (p: any, ctx: Ctx) => Promise<unknown>> = {
   async findCustomer({ number, name }) { return lookupCustomer(number, name); },
   /** Opret en NY kunde. Er nummeret optaget, afviser e-conomic det – eksisterende kunder røres aldrig her. */
   async createCustomer({ customer, settings, number }) { return createCustomer(customer, settings, number); },
-  /** Ret kontaktfelterne på en eksisterende kunde – kun efter Jims udtrykkelige valg i appen. Kundegruppe, momszone, layout og betalingsbetingelse røres ikke. */
+  /** Ret KUN de felter, Jim har set og godkendt (`changes`), og kun hvis e-conomic stadig har de værdier, han så (`expect`). Alt andet på kortet beholdes, som det står nu.
+   *  Tilbage er kun tiden mellem denne læsning og PUT: REST-API'et har ingen versionskontrol, vi kender. */
+  async patchCustomer({ number, changes, expect }) {
+    const n = num(number, 'kundenummer'); const keys = Object.keys(changes || {}); const body = contactBody(changes || {});
+    if (!keys.length || Object.keys(body).length !== keys.length) throw new EcoError('Ugyldige ændringer'); // ukendte, tomme eller ugyldige felter
+    const cur = await eco(`/customers/${n}`); const now: any = pickCustomer(cur); const t = (v: unknown) => String(v ?? '').trim();
+    if (keys.some((k) => typeof expect?.[k] !== 'string' || t(now[k]) !== t(expect[k]))) throw new EcoError('Kunden er ændret i e-conomic, siden du åbnede vinduet. Intet er sendt – luk, og åbn igen', 409);
+    await eco(`/customers/${n}`, { method: 'PUT', body: { ...cur, ...body } }); return { customerNumber: n };
+  },
+  /** Ældre app-versioner: ret kontaktfelterne på en eksisterende kunde – kun efter Jims udtrykkelige valg i appen. Kundegruppe, momszone, layout og betalingsbetingelse røres ikke. */
   async updateCustomer({ customer, number }) {
     const n = num(number, 'kundenummer'); const cur = await eco(`/customers/${n}`);
     await eco(`/customers/${n}`, { method: 'PUT', body: { ...cur, ...contactBody(customer) } }); return { customerNumber: n };

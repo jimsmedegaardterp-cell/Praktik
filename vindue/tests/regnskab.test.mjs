@@ -9,7 +9,7 @@ const choose = (db) => { Object.assign(db.settings.economic, { layout: 21, payme
 
 test('server: alt andet end forbindelsestest og lister afvises uden det rigtige aftalenummer – også fra en app før #164', async () => {
   const rest = fakeRest(); const call = serve(rest); const p = { reference: 'SV-a', visitIds: ['v'], customerNumber: 1, number: 1, name: 'x', customer: { id: 'c', name: 'x' }, settings: cfg, lines: [{ description: 'x', quantity: 1, unitNetPrice: 1 }], draftNumber: 1, numbers: [1], reason: 'erstattet', idem: 'i', knowsFound: true };
-  for (const op of ['findCustomer', 'createCustomer', 'updateCustomer', 'upsertCustomer', 'createDraft', 'createInvoiceDraft', 'releaseReference', 'book', 'findBooked', 'findDraft', 'status', 'payment']) for (const [agreement, re] of [[undefined, /ikke bekræftet/], [null, /ikke bekræftet/], ['', /ikke bekræftet/], ['2', /aftale 1, men appen er sat op til aftale 2/]]) await assert.rejects(call(op, { ...p, agreement }), re, `${op} ${agreement}`);
+  for (const op of ['findCustomer', 'createCustomer', 'updateCustomer', 'patchCustomer', 'upsertCustomer', 'createDraft', 'createInvoiceDraft', 'releaseReference', 'book', 'findBooked', 'findDraft', 'status', 'payment']) for (const [agreement, re] of [[undefined, /ikke bekræftet/], [null, /ikke bekræftet/], ['', /ikke bekræftet/], ['2', /aftale 1, men appen er sat op til aftale 2/]]) await assert.rejects(call(op, { ...p, agreement }), re, `${op} ${agreement}`);
   assert.equal(rest.writes().length, 0); assert.equal(rest.lock.refs.size, 0, 'heller ingen reservation'); assert.equal((await call('ping', { agreement: undefined })).agreementNumber, 1);
 });
 

@@ -10,7 +10,7 @@ export const sameName = (a, b) => normName(a) === normName(b);
  * AccountingProvider
  *  findCustomer({ number, name }) -> { byNumber, sameName[] }   (læser kun)
  *  createCustomer(customer, { number }) -> { externalId }        (kun nye kunder)
- *  updateCustomer(customer)                                      (kun efter udtrykkeligt valg)
+ *  patchCustomer(number, { changes, expect })                    (kun viste felter, efter udtrykkeligt valg)
  *  createDraftInvoice({ idempotencyKey, customerExternalId, lines[] }) -> { draftNumber }
  *  bookInvoice(draftNumber) -> { invoiceNumber }
  *  getInvoiceStatus(invoiceNumber) -> { status: 'åben'|'betalt'|'forfalden', remainder }
@@ -36,7 +36,7 @@ export class MockEconomic {
     while (!number && this.s.customers[++this.s.seq.cust]); const n = number || this.s.seq.cust;
     this.s.customers[n] = { number: n, localId: c.id, name: c.name, email: c.email || '' }; return { externalId: n };
   }
-  async updateCustomer(c) { await this._net(); const x = this.s.customers[c.economicNumber]; if (!x) throw new Error('Mock: kunden findes ikke'); Object.assign(x, { name: c.name, email: c.email || x.email }); }
+  async patchCustomer(number, { changes }) { await this._net(); const x = this.s.customers[number]; if (!x) throw new Error('Mock: kunden findes ikke'); Object.assign(x, changes); }
   async createDraftInvoice({ idempotencyKey, customerExternalId, lines, customer }) {
     // Genforsøg med samme nøgle returnerer den eksisterende kladde (simulerer opslag på reference).
     if (this.s.byKey[idempotencyKey]) return { draftNumber: this.s.byKey[idempotencyKey], reused: true };
@@ -111,7 +111,10 @@ export class EconomicApi {
     const r = await this.customerCall('createCustomer', { number: number || null, customer: this.customerData(c, address), settings: { ...this.cfg, paymentTerms: this.termFor(c), vatZone: this.zoneFor(c) } });
     return { externalId: r.customerNumber };
   }
-  updateCustomer(c, { address } = {}) { return this.customerCall('updateCustomer', { number: c.economicNumber, customer: this.customerData(c, address) }); }
+/** Ret kun `changes`, og kun hvis e-conomic stadig har `expect`. Ældre serverfunktion → fejl: dens updateCustomer overskriver også felter, der ikke er vist. */
+  async patchCustomer(number, { changes, expect }) {
+    try { return await this.call('patchCustomer', { number, changes, expect }); } catch (e) { if (/Ukendt handling/.test(e.message)) throw new Error('Intet er sendt. Læg den nye serverfunktion "economic" i Supabase, før kunder kan rettes i e-conomic'); throw e; }
+  }
   /** Serveren reserverer besøgene først (#118 valg B). Svaret er en kladde, en allerede bogført faktura eller { state: busy | conflict | released | mismatch }. */
   async createDraftInvoice({ customerExternalId, lines, reference, recipient, date, heading, customer, visitIds }) {
     const body = { customerNumber: customerExternalId, lines: lines.map((l) => ({ ...l, productNumber: l.productNumber || this.cfg.product })), reference, recipient, date, heading, settings: { ...this.cfg, paymentTerms: this.termFor(customer), vatZone: this.zoneFor(customer) } };
