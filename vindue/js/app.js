@@ -766,6 +766,7 @@ function dataCheck() {
     ['Faktureres via anden konto – betaler ikke fundet', live.filter((c) => c.billingSkvizId && !c.billTo).map((c) => ({ c, txt: `SkvizBiz betaler-id ${c.billingSkvizId}` }))],
     ['Flere faste aftaler med samme opgave på samme adresse (dobbelt aftale?)', live.flatMap((c) => { const gs = agOf(c).filter((g) => g.intervalWeeks); const seen = new Map(); for (const g of gs) { const k = g.addressId + '|' + norm(g.service); seen.set(k, [...(seen.get(k) || []), g]); }
       return [...seen.values()].filter((x) => x.length > 1).map((x) => ({ c, txt: `${x[0].service}: ` + x.map((g) => `${kr(g.price)} · ${D.hm(g.durationMin ?? 15)} t · ${esc(route(g.routeId)?.name || 'ingen rute')}`).join('  /  ') })); })],
+    ['Adresser uden husnummer', live.flatMap((c) => db.addresses.filter((a) => a.customerId === c.id && !a.archived && !PL.hasHouseNo(a.street)).map((a) => ({ c, txt: a.street || '(tom)' })))],
     ['Kunder uden telefon og e-mail', live.filter((c) => !c.phone && !c.email).map((c) => ({ c, txt: '' }))],
     ['ℹ️ Flere kunder på samme adresse (kun til orientering)', dupes.map((cs) => ({ c: cs[0], txt: cs.map((x) => `${x.name}${x.customerNo ? ' #' + x.customerNo : ' (uden kundenr.)'}`).join('  ·  '), others: cs.slice(1) }))],
     ['ℹ️ Faste aftaler uden rute (planlægges på deres egen dato – kun til orientering)', live.flatMap((c) => agOf(c).filter((g) => g.intervalWeeks && !g.routeId).map((g) => ({ c, txt: `${g.service} · hver ${g.intervalWeeks}. uge · ${kr(g.price)}` })))],
@@ -824,7 +825,9 @@ function wireAddr(root) {
     const close = () => { list.hidden = true; items = []; hi = -1; };
     const show = () => { list.innerHTML = items.map((x, i) => `<button type="button" class="${i === hi ? 'hi' : ''}" data-i="${i}"><b>${esc(x.main)}</b> <span class="small mute">${esc(x.sub)}</span></button>`).join(''); list.hidden = !items.length; };
     const pick = async (i) => { const x = items[i]; if (!x) return; close(); inp.value = x.text; st.innerHTML = '<span class="mute">Henter …</span>';
-      try { const d = await PL.details(key, x.id, session); inp.value = d.street || x.text; lat.value = d.lat ?? ''; lng.value = d.lng ?? ''; st.innerHTML = d.lat != null ? '<span class="ok-t">✓ Adresse fundet hos Google</span>' : ''; }
+      try { const d = await PL.details(key, x.id, session);
+        if (!PL.hasHouseNo(d.street || x.text)) { inp.value = x.main + ' '; inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); st.innerHTML = '<span class="warn-t">Husnummer mangler – skriv det efter vejnavnet, og vælg fra listen</span>'; session = PL.newSession(); return; } // kun vejen: koordinaterne ville være midt på den
+        inp.value = d.street || x.text; lat.value = d.lat ?? ''; lng.value = d.lng ?? ''; st.innerHTML = d.lat != null ? '<span class="ok-t">✓ Adresse fundet hos Google</span>' : ''; }
       catch (e) { st.innerHTML = `<span class="warn-t">${esc(e.message)}</span>`; }
       session = PL.newSession(); };
     inp.addEventListener('input', () => { lat.value = ''; lng.value = ''; st.innerHTML = ''; clearTimeout(timer); const q = inp.value.trim(); if (q.length < 3) return close();
@@ -2297,6 +2300,8 @@ function openDlg(html, onSubmit, closeLabel = 'Annuller') {
   body.onsubmit = async (e) => {
     if (e.submitter?.value !== 'ok') return;
     e.preventDefault(); if (sending) return; sending = true;
+    const bare = [...body.querySelectorAll('input[data-addr]')].find((i) => i.offsetParent && i.value.trim() && i.value !== i.defaultValue && !PL.hasHouseNo(i.value));
+    if (bare && !confirm(`"${bare.value.trim()}" har intet husnummer. Gem alligevel?`)) { document.getElementById('dlgErr').textContent = 'Tilføj husnummeret til adressen'; bare.focus(); sending = false; return; }
     const f = Object.fromEntries(new FormData(body)); body.querySelectorAll('input[type=checkbox]').forEach((c) => (f[c.name] = c.checked));
     try { const r = await onSubmit(f); if (typeof r === 'string') { document.getElementById('dlgErr').textContent = r; return; } if (r === false) return; dlg.close(); render(); }
     catch (err) { document.getElementById('dlgErr').textContent = err.message; }

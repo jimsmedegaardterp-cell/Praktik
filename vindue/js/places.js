@@ -24,3 +24,8 @@ export async function details(key, placeId, session, { fetchFn = fetch } = {}) {
   const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(errText(j, r.status));
   return { street: clean(j.formattedAddress), lat: j.location?.latitude ?? null, lng: j.location?.longitude ?? null };
 }
+
+/** Har adressen et husnummer? Postnummer ("9870 Sindal") og tal i vejnavnet ("Christian 10. Vej") tæller ikke. */
+export function hasHouseNo(street) {
+  return String(street || '').replace(/(^|[\s,])\d{4}\s+\p{L}.*$/u, '').split(',').some((p) => /\p{L}.*\s\d+(?![\d.])/u.test(p));
+}
