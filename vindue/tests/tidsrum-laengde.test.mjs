@@ -37,14 +37,22 @@ test('begge slags køretider: længden er altid arbejde + kørsel + ventetid', (
   const m = new Map([['a', { a: {}, key: 'a', min: 30, win: { from: 600, to: null } }], ['b', { a: {}, key: 'b', min: 20, win: null }]]); const f = (id) => m.get(id);
   for (const legs of [[10, 15, 20], [40, 5, 60], [200, 1, 1]]) { const r = DP.arrivals(['a', 'b'], f, legs, { at: 450, stopMin: 5 }); assert.equal(r.end - 450, 60 + legs.reduce((s, x) => s + x, 0) + r.wait); assert.equal(r.wait, Math.max(0, 150 - legs[0])); }
 });
-test('optimering: en flytning, der giver en for lang dag eller et tidsrum, der ikke nås, blokeres ikke, men nævnes – og kun når forslaget har skabt den', () => {
-  const chk = (db, moves) => S.optApplyCheck(db, admin, { moves, routeAnchors: {} }, { startIso: '2027-03-01', untilIso: '2027-03-31', todayIso: '2027-03-01', level: null, measure: M, capMin: 540 });
-  const move = (db, i, to) => { const g = db.agreements[i]; return { agreementIds: [g.id], customerId: g.customerId, addressId: g.addressId, fromRoute: 'R', toRoute: 'R', fromDate: g.anchorDate, toDate: to, fromDates: [g.anchorDate], toDates: [to], shift: D.diffDays(g.anchorDate, to), anchors: { [g.id]: to } }; };
-  const db = mk([[30, '08:00', '08:15'], [30, '17:00', '17:15', '2027-03-10']]); const before = JSON.stringify(db); const c = chk(db, [move(db, 1, DAY)]);
-  assert.deepEqual(c.violations, []); assert.ok(c.windows.some((x) => x.d === DAY && x.total === 600 && x.wait === 540 && x.over === 60 && x.late === 0), JSON.stringify(c.windows)); assert.equal(JSON.stringify(db), before, 'kontrollen ændrer intet');
-  assert.ok(!chk(db, []).windows.length, 'ingen flytning: intet nyt'); const was = mk([[30, '08:00', '08:15'], [30, '17:00', '17:15']]); assert.deepEqual(chk(was, []).windows, [], 'var der i forvejen');
-  const two = mk([[120, '08:00', '08:10'], [120, '08:00', '08:10', '2027-03-10']]); const l = chk(two, [move(two, 1, DAY)]).windows.find((x) => x.d === DAY); assert.deepEqual([l.over, l.late], [0, 110]); const old = mk([[120, '08:00', '08:10'], [120, '08:00', '08:10']]); assert.ok(day(old).late > 0); assert.deepEqual(chk(old, []).windows, [], 'forsinkelsen var der i forvejen');
-  const long = mk([[600, '07:00', '', '2027-03-10']]); assert.deepEqual(chk(long, [move(long, 0, DAY)]).windows, [], 'for lang i sig selv: ikke tidsrummets skyld');
+const chk = (db, moves, o = {}) => S.optApplyCheck(db, admin, { moves, routeAnchors: {} }, { startIso: '2027-03-01', untilIso: '2027-03-31', todayIso: '2027-03-01', level: null, measure: M, capMin: 540, ...o });
+const move = (db, i, to) => { const g = db.agreements[i]; return { agreementIds: [g.id], customerId: g.customerId, addressId: g.addressId, fromRoute: 'R', toRoute: 'R', fromDate: g.anchorDate, toDate: to, fromDates: [g.anchorDate], toDates: [to], shift: D.diffDays(g.anchorDate, to), anchors: { [g.id]: to } }; };
+const W = '2027-03-10', on = (c, d = DAY) => c.violations.find((x) => x.d === d);
+test('Gennemfør: to dage på præcis 540 min, der samles til 570, afvises; bruddet siger hvorfor, og uden flytningen er der intet brud', () => {
+  const db = mk([[30, '16:00'], [30, '16:00', '', W]]); const before = JSON.stringify(db); assert.deepEqual([DAY, W].map((d) => S.dayTotals(db, d, d, M)[d].span), [540, 540]);
+  const v = on(chk(db, [move(db, 1, DAY)])); assert.deepEqual([v.total, v.base, v.wait, v.window, [...v.agreementIds].sort()], [570, 540, 510, true, ['g0', 'g1']]); assert.equal(JSON.stringify(db), before, 'kontrollen ændrer intet'); assert.deepEqual(chk(db, []).violations, []);
+  const at = (to) => { const x = mk([[30, to], [30, to, '', W]]); return chk(x, [move(x, 1, DAY)]).violations; }; assert.deepEqual(at('15:30'), [], '540'); assert.equal(at('15:31')[0].total, 541);
+  const lvl = { capMin: 540, start: PT, factor: 1, stopMin: 0, fromIso: null }; assert.equal(on(chk(db, [move(db, 1, DAY)], { level: lvl })).total, 570, 'også efter udjævning');
+});
+test('Gennemfør: en dag, der i forvejen er for lang på grund af ventetid, blokerer kun, hvis forslaget gør den længere; for meget arbejde er stadig et almindeligt brud', () => {
+  const db = mk([[30, '17:00'], [60, '', '', W], [30, '17:00', '', W]]); const c = chk(db, [move(db, 1, DAY)]); assert.equal(on(c), undefined, 'arbejdet fylder ventetiden ud'); assert.ok(c.diag.some((x) => x.d === DAY && x.total === 600)); assert.equal(on(chk(db, [move(db, 2, DAY)])).base, 600);
+  const full = mk([[400, '07:30'], [200, '', '', W]]), v = on(chk(full, [move(full, 1, DAY)])); assert.deepEqual([v.total, v.window], [600, undefined]);
+});
+test('Gennemfør: forsinkelser sammenlignes kunde for kunde, så en ny ikke skjules af en større gammel', () => {
+  const db = mk([[30, '', '07:00'], [30, '', '07:40', W]]); const c = chk(db, [move(db, 1, DAY)]); assert.deepEqual(c.violations, []); assert.deepEqual(c.windows.find((x) => x.d === DAY).lates, [{ customerId: 'c1', late: 20 }]); assert.deepEqual(chk(db, []).windows, [], 'var der i forvejen');
+  const same = mk([[30, '', '07:00'], [30, '', '', W]]); assert.deepEqual(chk(same, [move(same, 0, '2027-03-11')]).windows, [], 'lige så sent på en anden dag er ikke værre');
 });
 test('"saml dage" lægger ikke en kort dag ind, hvor ventetiden gør dagen for lang', () => {
   const opts = { fromIso: '2027-03-01', toIso: '2027-03-31', minDay: 360, capMin: 540, back: 4 }; const mkd = (to) => mk([[300, '', '09:00'], [30, to, '', '2027-03-10']]);
