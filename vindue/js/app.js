@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-02 #168';
+export const VERSION = '2027-01-02 #169';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -34,7 +34,7 @@ const ecoReal = () => !!(db.settings.economic?.enabled && cloud?.economic && mem
 /** Forfaldne fakturaer – ikke dem, hvor kunden har betalt kontant, og Jim blot mangler at registrere det. */
 const overdueLinks = () => { const t = todayIso(); const cash = new Set(S.cashToRegister(db).map((l) => l.id)); return liveLinks().filter((l) => l.status === 'bogført' && l.payment !== 'betalt' && l.dueDate && l.dueDate < t && !cash.has(l.id)); };
 /** Knapper, der kalder e-conomic. Spærret, så længe der ligger data fra en tidligere opsætning (S.economicLeftovers). */
-const ECO_ACTS = new Set(['approve', 'retry', 'book', 'syncPay', 'draftGone', 'creditRelease', 'ecoLink', 'ecoPush', 'undoReg']);
+const ECO_ACTS = new Set(['approve', 'retry', 'book', 'syncPay', 'draftGone', 'creditRelease', 'ecoLink', 'ecoPush', 'undoReg', 'queueDrop']);
 const onlyDrafts = () => S.draftsOnly(db, ecoApi());
 const ecoApi = () => (ecoReal() ? new EconomicApi((op, p) => cloud.economic(op, p), db.settings.economic, cloud.invoiceLock ? { call: (fn, a) => cloud.invoiceLock(member.orgId, fn, a), visit: (id) => cloud.visitRow(member.orgId, id) } : null) : eco);
 function setDb(nd) { db = nd; db.customerNotes ||= []; db.mock ||= { economic: {}, sms: {} }; eco = new MockEconomic(db.mock.economic); sms = new MockSms(db.mock.sms); }
@@ -1287,18 +1287,38 @@ async function freshSync() {
 }
 function undoDialog(id) {
   const v = db.visits.find((x) => x.id === id); const why = D.undoBlock(v, db.invoiceLinks); if (why) return alert(why);
-  const at = v.completion.at; const neverSent = !syncInfo.at || Date.parse(at) > syncInfo.at; const c = cust(v.customerId);
+  const key = S.regKey(v); const c = cust(v.customerId);
   openDlg(`<h2>↩ Fortryd "${esc(doneLabel(v))}" – ${esc(c.name)}</h2><p>${fmt(v.plannedDate)} · ${esc(v.service)} · ${kr(D.visitTotal(v))}</p>
     <p class="small">Besøget bliver planlagt igen og kan registreres på ny.${(v.extras || []).length ? ' Ekstraopgaverne beholdes på besøget.' : ''}${v.payroll ? ' Lønnen er afregnet, så beløbet trækkes fra ved næste afregning.' : ''}${v.completion.cashPaid ? ' <b>Den registrerede kontantbetaling slettes.</b>' : ''}</p>
     <label><span>Hvorfor? (valgfrit)</span><input name="reason" placeholder="Fx forkert tryk"></label>`, async (f) => {
-    const fresh = await freshSync(); if (!fresh && !(neverSent && syncInfo.at)) return 'Kræver net: appen skal først tjekke, om besøget er faktureret på en anden enhed.';
-    const now = db.visits.find((x) => x.id === id); if (now?.completion?.at !== at) return 'Besøget er ændret på en anden enhed imens. Luk, og se det igen.';
-    const reason = f.reason.trim() || 'Forkert tryk', api = fresh && ecoReal() ? ecoApi() : null;
-    // rigtig fakturering: reservér besøget på serveren, så ingen anden enhed kan fakturere det. Uden net: registreringen er aldrig sendt, så ingen anden kender den
-    if (api?.lock) await S.undoReserved(db, ui.user, id, { reason, economic: api, send: async () => { await save(); return freshSync(); } });
-    else { S.undoRegistration(db, ui.user, id, { reason }); save(); doSync(); }
-    toast(`${c.name}: registreringen er fortrudt`);
+    const r = await undoNow(id, key, f.reason.trim() || 'Forkert tryk', { offline: true }); if (r.why) return r.why;
+    toast(`${c.name}: registreringen er fortrudt`); if (r.unsure) alert(r.unsure);
   }); document.querySelector('#dlgBody button[value=ok]').textContent = 'Fortryd registrering';
+}
+const UNSURE = 'Det er gjort på denne enhed, men ikke bekræftet af serveren endnu. Det sendes, når der er net. Når en anden enhed at fakturere det inden da, vises det under Fakturering.';
+/** Fortryd den registrering, der blev vist (key = S.regKey, da dialogen blev åbnet). → { why } = intet er ændret, { unsure } = gjort her, men ikke bekræftet af serveren, {} = gjort */
+async function undoNow(id, key, reason, { offline = false, cancelTask = false } = {}) {
+  const at = db.visits.find((x) => x.id === id)?.completion?.at; const local = offline && !!at && S.neverLeft({ at, online: navigator.onLine, syncedAt: syncInfo.at, triedAt: syncInfo.tried }); // før forsøget på synk
+  const fresh = !local && await freshSync(); if (!fresh && !local) return { why: 'Kræver net: appen skal først tjekke, om besøget er faktureret på en anden enhed.' };
+  if (S.regKey(db.visits.find((x) => x.id === id)) !== key) return { why: 'Besøget eller lønnen er ændret på en anden enhed imens. Luk, og se det igen.' };
+  const api = fresh && ecoReal() ? ecoApi() : null; let sent = true;
+  // rigtig fakturering: reservér besøget på serveren, så ingen anden enhed kan fakturere det. Uden net: registreringen er aldrig sendt, så ingen anden kender den
+  if (api?.lock) await S.undoReserved(db, ui.user, id, { reason, economic: api, cancelTask, send: async () => { await save(); return (sent = await freshSync()); } });
+  else { S.undoRegistration(db, ui.user, id, { reason, cancelTask }); save(); doSync(); }
+  return sent ? {} : { unsure: UNSURE };
+}
+/** "Fjern valgte" i fakturakøen: registreringen fortrydes. Enkelte opgaver aflyses i samme trin; faste besøg bliver planlagt igen. */
+function queueDropDialog(ids) {
+  const vs = ids.map((id) => db.visits.find((v) => v.id === id)).filter((v) => v?.completion); if (!vs.length) return toast('Vælg først det, der skal fjernes');
+  const keys = new Map(vs.map((v) => [v.id, S.regKey(v)])); const one = vs.filter((v) => v.oneOff), fixed = vs.filter((v) => !v.oneOff); const name = (v) => cust(v.customerId)?.name || 'Ukendt kunde';
+  const li = (xs) => `<ul class="small">${xs.map((v) => `<li><b>${esc(name(v))}</b> · ${fmt(v.completion.at.slice(0, 10))} · ${esc(v.service)} · ${kr(D.visitTotal(v))}${v.payroll ? ' · lønnen er afregnet og trækkes fra næste gang' : ''}${v.completion.cashPaid ? ' · <b>den registrerede kontantbetaling slettes</b>' : ''}</li>`).join('')}</ul>`;
+  openDlg(`<h2>Fjern ${vs.length} fra fakturakøen</h2>${one.length ? `<p><b>Aflyses</b> (enkelte opgaver) – faktureres ikke, og står som aflyst på kunden:</p>${li(one)}` : ''}${fixed.length ? `<p><b>Færdigmeldingen fortrydes</b> – besøget bliver planlagt igen og skal registreres på ny eller aflyses:</p>${li(fixed)}` : ''}`, async () => {
+    const bad = [], unsure = []; let n = 0;
+    for (const v of vs) { try { const r = await undoNow(v.id, keys.get(v.id), 'Fjernet fra fakturakøen', { cancelTask: true }); // frisk synk og lås pr. linje: nettet kan forsvinde undervejs
+        if (r.why) bad.push(`${name(v)}: ${r.why}`); else if (r.unsure) unsure.push(name(v)); else n++; } catch (e) { bad.push(`${name(v)}: ${e.message}`); } }
+    await save(); doSync(); toast(`${n} fjernet fra køen`);
+    const msg = [bad.length && `${bad.length} blev ikke fjernet:\n\n${bad.join('\n')}`, unsure.length && `${unsure.length} er ikke bekræftet endnu: ${unsure.join(', ')}.\n${UNSURE}`].filter(Boolean); if (msg.length) alert(msg.join('\n\n'));
+  }); const ok = document.querySelector('#dlgBody button[value=ok]'); ok.textContent = `Fjern ${vs.length}`; ok.className = 'bad';
 }
 /** Slet en kunde: først det, der står i vejen (ufaktureret arbejde, åbne fakturaer), ellers en samlet bekræftelse. */
 function deleteCustomerDialog(id) {
@@ -2053,8 +2073,8 @@ function faktura() {
   const links = [...liveLinks()].reverse();
   const drafts = onlyDrafts(); const manual = D.releasedVisits(db.invoiceLinks); const dirty = ecoReal() ? db.customers.filter((c) => c.economicDirty && !c.deleted) : [];
   $view.innerHTML = ecoTabs() + undoneCard() + strandedCard() + overdueCard() + cashCard() + `<div class="card"><div class="row"><h2 class="sp">Faktureringskø (${q.length})</h2><label class="small"><input type="checkbox" id="perC" ${db.settings.perCustomerInvoice ? 'checked' : ''}> Samlefaktura pr. kunde</label></div>
-    ${q.length ? `<table><tr><th><input type="checkbox" id="all" checked></th><th>Udført</th><th>Kunde</th><th class="hide-m">Ydelse</th><th>Af</th><th>Pris</th></tr>${q.map((v) => `<tr><td><input type="checkbox" class="qv" value="${v.id}" ${waits(v) ? 'data-wait="1"' : 'checked'}></td><td>${fmt(v.completion.at.slice(0, 10))}</td><td>${esc(cust(v.customerId).name)}${cust(v.customerId).billTo ? `<div class="small mute">💳 faktureres via ${esc(cust(cust(v.customerId).billTo)?.name)}</div>` : ''}${waitText(waits(v))}</td><td class="hide-m small">${esc(v.service)}${v.status === 'delvis' ? ' (delvis)' : ''}${v.completion.priceChanged ? ' <span class="pill warn">pris ændret</span>' : ''}${manual.has(v.id) ? ' <span class="pill warn" title="Krediteret eller slettet kladde – faktureres ikke automatisk">kun i hånden</span>' : ''}${v.completion.note ? `<br>💬 ${esc(v.completion.note)}` : ''}</td><td>${esc(emp(v.completion.by)?.name ?? v.completion.by)}<div class="small mute">${esc(PAY[cust(v.customerId).paymentMethod] ?? '')}${v.completion.cashPaid ? ` <span class="pill ok">${v.completion.payMethod === 'mobilepay' ? 'MobilePay' : 'kontant'} modtaget</span>` : ''}</div></td><td>${kr(D.visitTotal(v))}</td></tr>`).join('')}</table>
-    <div class="row" style="margin-top:10px"><button class="${ecoReal() ? '' : 'pri'}" data-act="approve">${ecoReal() ? (drafts ? 'Opret kladder for valgte' : 'Fakturér valgte nu') : 'Godkend valgte → opret kladder (øve-udgave)'}</button>${ecoReal() ? '' : `<label class="small"><input type="checkbox" id="fail" ${eco.failNext ? 'checked' : ''}> Simulér timeout ved næste kald</label>`}</div>
+    ${q.length ? `<table><tr><th><input type="checkbox" id="all" checked></th><th>Udført</th><th>Kunde</th><th class="hide-m">Ydelse</th><th>Af</th><th>Pris</th></tr>${q.map((v) => `<tr><td><input type="checkbox" class="qv" value="${v.id}" ${waits(v) ? 'data-wait="1"' : 'checked'}></td><td>${fmt(v.completion.at.slice(0, 10))}</td><td>${esc(cust(v.customerId).name)}${cust(v.customerId).billTo ? `<div class="small mute">💳 faktureres via ${esc(cust(cust(v.customerId).billTo)?.name)}</div>` : ''}${waitText(waits(v))}</td><td class="hide-m small">${esc(v.service)}${v.status === 'delvis' ? ' (delvis)' : ''}${v.completion.priceChanged ? ' <span class="pill warn">pris ændret</span>' : ''}${manual.has(v.id) ? ' <span class="pill warn" title="Har været på en faktura, der er slettet eller krediteret. Automatikken rører den ikke – du vælger selv">faktureres ikke automatisk</span>' : ''}${v.completion.note ? `<br>💬 ${esc(v.completion.note)}` : ''}</td><td>${esc(emp(v.completion.by)?.name ?? v.completion.by)}<div class="small mute">${esc(PAY[cust(v.customerId).paymentMethod] ?? '')}${v.completion.cashPaid ? ` <span class="pill ok">${v.completion.payMethod === 'mobilepay' ? 'MobilePay' : 'kontant'} modtaget</span>` : ''}</div></td><td>${kr(D.visitTotal(v))}</td></tr>`).join('')}</table>
+    <div class="row" style="margin-top:10px"><button class="${ecoReal() ? '' : 'pri'}" data-act="approve">${ecoReal() ? (drafts ? 'Opret kladder for valgte' : 'Fakturér valgte nu') : 'Godkend valgte → opret kladder (øve-udgave)'}</button><button class="bad" data-act="queueDrop">🗑 Fjern valgte …</button>${ecoReal() ? '' : `<label class="small"><input type="checkbox" id="fail" ${eco.failNext ? 'checked' : ''}> Simulér timeout ved næste kald</label>`}</div>
     ${ecoReal() ? `<p class="small"><b>Automatisk:</b> færdigmeldte besøg ${drafts ? 'bliver til kladder' : 'faktureres'} af sig selv efter 5 minutter (så fejl kan nå at rettes). Kunder med "samlet pr. måned" faktureres den 1. i næste måned, og ⏳ venter på betalerens egen adresse. Det sker, mens appen er åben på ${autoRunnerHtml()}.</p><p class="small mute">${drafts ? '<b>Kun kladder:</b> du kontrollerer og bogfører selv i e-conomic. Appen opdager det og henter betalingsstatus.' : `Fakturaerne bogføres og ${db.settings.economic.sendEmail === false ? '<b>sendes ikke</b> (slået fra under Admin)' : 'sendes pr. mail til kunder med e-mail og "Email"-faktura'}.`} Kontant registrerer du selv i e-conomic (listen ovenfor); bank og MobilePay afstemmes i e-conomic.</p>` : '<p class="small mute">⚠️ e-conomic er ikke forbundet – dette er en øve-udgave uden rigtige fakturaer. Opsætning: Admin → e-conomic.</p>'}` : '<p class="mute">Intet klar til fakturering. Registrér et besøg som udført i 📱 Dagsrute.</p>' + (ecoReal() ? `<p class="small"><b>Automatisk fakturering</b> kører på ${autoRunnerHtml()}.</p>` : '')}</div>
   <div class="card"><div class="row"><h2 class="sp">Fakturaer${ecoReal() ? '' : ' (øve-udgave)'}</h2><button data-act="syncPay">Hent betalingsstatus</button></div>
     ${dirty.length ? `<p class="small">✏️ ${dirty.length} kunder afviger fra e-conomic (sendes ikke af sig selv): ${dirty.slice(0, 10).map((c) => `<a href="#" data-cust="${c.id}">${esc(c.name)}</a>`).join(', ')}${dirty.length > 10 ? ' …' : ''}</p>` : ''}
@@ -2475,6 +2495,7 @@ document.addEventListener('click', async (e) => {
       case 'strMove': case 'strDrop': { const mv = act === 'strMove'; const x = S.strandedWork(db).find((s) => s.visit.id === id); if (!x) return render();
         if (!confirm(mv ? `Overfør registreringen til ${x.label}? Den kan derefter faktureres.` : `Slet registreringen hos ${x.label}? Den bliver ikke faktureret.`)) return;
         S.resolveStranded(db, ui.user, id, mv ? 'overfoer' : 'slet'); toast(mv ? 'Overført' : 'Slettet'); break; }
+      case 'queueDrop': return queueDropDialog([...$view.querySelectorAll('.qv:checked')].map((x) => x.value));
       case 'approve': { const ids = [...$view.querySelectorAll('.qv:checked')].map((x) => x.value); if (!ids.length) return; b.disabled = true; b.textContent = 'Opretter…'; const real = ecoReal(); const drafts = onlyDrafts(); if (real && !confirm(drafts ? `Opret kladder for ${ids.length} besøg i e-conomic? De bogføres ikke.` : `Fakturér ${ids.length} besøg i e-conomic? Fakturaerne bogføres${db.settings.economic.sendEmail === false ? '' : ' og sendes til kunderne'} med det samme.`)) { b.disabled = false; return render(); }
         const r = await S.approveAndBook(db, ui.user, ids, ecoApi(), { book: real });
         const n = (st) => r.filter((l) => l.status === st).length; toast((n('kobling') ? `${n('kobling')} mangler valg af kunde · ` : '') + (real && !drafts ? `${n('bogført')} faktura(er) bogført${n('kladde') ? ', ' + n('kladde') + ' kladde(r) mangler bogføring' : ''}${n('fejl') ? ', ' + n('fejl') + ' fejl' : ''}` : `${n('kladde')} kladde(r) oprettet${n('fejl') ? ', ' + n('fejl') + ' fejl' : ''}`)); break; }
@@ -2828,7 +2849,7 @@ function scheduleSync() { clearTimeout(syncTimer); syncTimer = setTimeout(() => 
 async function doSync(force) {
   if (!syncer || gate || syncInfo.status === 'syncing') return;
   if (!navigator.onLine && !force) return renderNet();
-  syncInfo.status = 'syncing'; renderNet();
+  syncInfo.status = 'syncing'; syncInfo.tried = Date.now(); renderNet();
   try { stampAudit(); const r = await syncer.sync(db); syncInfo.status = 'ok'; syncInfo.at = Date.now(); syncInfo.error = null;
     // konflikter (løst automatisk) → auditloggen (synkes med op) + besked; kommer med i næste synk
     const nc = syncer.newConflicts.splice(0); if (nc.length) { toast(`${nc.length} synk-konflikt(er) løst automatisk – se Admin → Brugere og adgang`); scheduleSync(); } // allerede i auditloggen (onConflict)
@@ -2836,7 +2857,7 @@ async function doSync(force) {
     await persist(); await KV.set(syncer._key, syncer.s);
     if (r.pulled) { S.planAhead(db, D.addDays(todayIso(), 120)); softRender(); } else renderNet();
     autoEconomic(); notifyFlags(); uploadPushPlan();
-  } catch (e) { syncInfo.status = 'error'; syncInfo.error = e.message; renderNet(); if (force) toast('Synkronisering fejlede: ' + e.message);
+  } catch (e) { syncInfo.status = 'error'; syncInfo.tried = Date.now(); syncInfo.error = e.message; renderNet(); if (force) toast('Synkronisering fejlede: ' + e.message);
     // gem straks (også ved fejl): konflikter fra denne synk ligger i auditloggen i db, og kvitterede skrivninger i synktilstanden
     try { await persist(); await KV.set(syncer._key, syncer.s); } catch {}
     const nc = syncer.newConflicts.splice(0); if (nc.length) toast(`${nc.length} synk-konflikt(er) løst automatisk – se Admin → Brugere og adgang`); }

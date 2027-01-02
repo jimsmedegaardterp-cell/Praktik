@@ -189,6 +189,8 @@ export function undoVisit(visit, { by, at, reason = '', hold = null }) {
   return { draft, visit: { ...rest, status: 'planlagt', price: c.originalPrice ?? visit.price, completion: null,
     history: [...visit.history, { at, by, action: 'fortrudt', undone: visit.status, op: c.opId ?? null, opAt: c.at, price: visitTotal(visit), note: reason, ...(hold ? { hold } : {}) }] } };
 }
+/** Alle lønkørsler, besøget har været med i, ældste først (stemplerne er det eneste sted, de findes). */
+export const payStamps = (v) => [...(v?.payrollHist || []), ...(v?.payroll ? [v.payroll] : [])];
 /** Er netop registreringen på b fortrudt på a? (en ny registrering har et nyt tidspunkt og er ikke ramt) */
 export const undoes = (a, b) => !!a && !!b?.completion && (a.history || []).some((h) => h.action === 'fortrudt' && h.opAt === b.completion.at && h.op === (b.completion.opId ?? null));
 /** Det, en registrering faktureres som: [beløb ekskl. moms, dato]. Gemmes på fakturalinket, så man kan se, hvilken registrering fakturaen gælder. */

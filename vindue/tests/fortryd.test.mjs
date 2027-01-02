@@ -188,3 +188,8 @@ test('Fortrudt og registreret igen: kun found = false OG det ventede beløb bevi
     const [l] = await t.bill(t.a, t.A); assert.equal(l.status, 'kladde', l.error); assert.deepEqual(warn(t.a), clear ? [] : [t.v.id], JSON.stringify({ found, amount })); await S.bookInvoice(t.a, admin, l.id, t.A); assert.equal(l.status, clear ? 'bogført' : 'kladde', l.error);
   }
 });
+
+test('fortryd uden net og lås: kun når registreringen beviseligt aldrig har forladt enheden', () => {
+  const t = Date.parse('2027-01-04T10:00:00Z'); const ask = (o) => S.neverLeft({ at: new Date(t).toISOString(), online: false, syncedAt: t - 1000, triedAt: t - 1000, ...o }); assert.equal(ask(), true);
+  assert.equal(ask({ online: true }), false, 'med net: altid synk og lås'); assert.equal(ask({ syncedAt: null }), false, 'aldrig synket: ukendt'); assert.equal(ask({ syncedAt: t + 1 }), false, 'synket siden – også efter at dialogen blev åbnet'); assert.equal(ask({ triedAt: t + 1 }), false, 'et forsøg, hvor svaret gik tabt, kan være nået frem');
+});
