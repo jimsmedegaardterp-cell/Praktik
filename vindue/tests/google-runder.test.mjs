@@ -1,6 +1,8 @@
 import test from 'node:test'; import assert from 'node:assert/strict';
 import * as O from '../js/optimizer.js'; import * as D from '../js/domain.js'; import * as DP from '../js/dayplan.js'; import { gen } from '../bench/gen.mjs';
 const ST = { lat: 57.4705, lng: 10.2005 }, START = '2027-01-06';
+/** Søgningen stopper efter tid. Her tæller uret søgeskridt i stedet for millisekunder (et skridt ≈ 0,06 ms), så resultatet er det samme på en langsom maskine. */
+const TICK = 0.06;
 /** Lille opdigtet datasæt og en efterlignet Google, der er 1 min. pr. ben og 20 % langsommere end skønnet. */
 function setup() {
   D.setHolidayShift(START); const db = gen({ mode: 'random', scale: 0.35, durMul: 0.8, season: 0 }); const A = new Map(db.addresses.map((a) => [a.id, a])), V = new Map(db.visits.map((v) => [v.id, v]));
@@ -8,7 +10,7 @@ function setup() {
   const real = (a, b) => { const k = DP.km(a, b); return k ? 1 + (k * 1.3) / 50 * 60 * 1.2 : 0; };
   const measure = async (stops) => { const ps = [...new Map(stops.map((x) => A.get(x.addressId || V.get(x.visitId).addressId)).map((p) => [O.ptKey(p), p])).values()]; const n = ps.length, P = [...ps, ST], c = (i, j) => real(P[i], P[j]);
     const all = [n, ...DP.improveTour(DP.optimize(n, c, n), c, n), n]; const legs = []; let min = 0; for (let i = 1; i < all.length; i++) { const m = c(all[i - 1], all[i]); min += m; legs.push([O.legKey(O.ptKey(P[all[i - 1]]), O.ptKey(P[all[i]])), m]); } return { min, legs, id: ps.map(O.ptKey).sort().join() }; };
-  return { db, opts, measure, solve: async (x) => O.optimizeAll(db, { ...opts, ...x }) };
+  return { db, opts, measure, solve: async (x) => { let n = 0; return O.optimizeAll(db, { ...opts, ...x }, { now: () => (n += TICK) }); } };
 }
 const overs = (r, g) => Object.entries(r.after.perDate).filter(([d, x]) => d <= r.P.end && x.work + g[d] > r.P.opts.maxDay + 0.5).length;
 

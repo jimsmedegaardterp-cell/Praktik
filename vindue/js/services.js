@@ -1638,11 +1638,16 @@ export function levelDays(db, todayIso, { capMin = 540, start = null, isOther = 
     const put = (vs, x) => { work += x.w; drive += x.c; if (x.a.lat != null) tour.splice(x.at, 0, x.a); seen.add(vs[0].addressId); };
     const fx = fixedBy.get(d) || [];
     for (const v of fx) put([v], stop([v]));
-    let i = 0;
+    // dagens egen plan må være et kvarter over (ellers skubbes en hel uge for småting), men en dag, der får besøg skubbet over på sig, må ikke komme over grænsen
+    const limit = backlog.length ? capMin : capMin + tol;
+    // den billigste indsættelse undervejs kan give en længere tur end dagens bedste rækkefølge: kan hele dagen nås i den (samme mål som dayTotals), skubbes intet
+    const real = () => { const vs = [...fx, ...queue], ids = [...new Set(vs.map((v) => v.addressId))]; const pts = localOptimal(ids.map((id) => ({ id, a: addr.get(id) || {} })), (x) => x.a, start).map((id) => addr.get(id) || {}).filter((a) => a.lat != null);
+      let t = vs.reduce((n, v) => n + D.visitMin(v), 0) + ids.length * stopMin, p = start; for (const a of pts) { if (p?.lat != null) t += leg(p, a); p = a; } return p?.lat != null && start?.lat != null && pts.length ? t + leg(p, start) : t; };
+    let i = 0, whole = null;
     for (; i < groups.length; i++) {
       const gs = groups[i]; const x = stop(gs); const tot = work + x.w + drive + x.c;
       const forced = gs.some((v) => openBetween(base(v), d, closed) >= maxSlide); // ingen kunde skubbes mere end maxSlide dage
-      if (tot > capMin + tol && !forced && (i > 0 || fx.length)) break; // et kvarter over er i orden (ellers skubbes en hel uge for småting); en tom dag tager altid mindst ét stop
+      if (tot > limit && !forced && (i > 0 || fx.length) && !(whole ??= real() <= limit)) break; // en tom dag tager altid mindst ét stop
       for (const v of gs) out.set(v, d); put(gs, x);
     }
     backlog = groups.slice(i).flat();
