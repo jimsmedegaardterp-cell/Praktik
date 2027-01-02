@@ -13,8 +13,9 @@ test('places: forslag og detaljer (Places API New)', async () => {
   assert.equal(body.sessionToken, 'S1'); assert.deepEqual(body.includedRegionCodes, ['dk']); assert.equal(body.locationBias.circle.radius, 50000);
   assert.equal(calls[0].opt.headers['X-Goog-Api-Key'], 'K');
   const d = await PL.details('K', 'P1', 'S1', { fetchFn });
-  assert.deepEqual(d, { street: 'Doravej 5, 9881 Bindslev', lat: 57.55, lng: 10.2 });
-  assert.match(calls[1].url, /places\/P1\?.*sessionToken=S1/); assert.equal(calls[1].opt.headers['X-Goog-FieldMask'], 'formattedAddress,location');
+  assert.deepEqual(d, { houseNo: null, street: 'Doravej 5, 9881 Bindslev', lat: 57.55, lng: 10.2 });
+  assert.match(calls[1].url, /places\/P1\?.*sessionToken=S1/); assert.equal(calls[1].opt.headers['X-Goog-FieldMask'], 'formattedAddress,location,addressComponents');
+  for (const [types, no] of [[['route', 'street_number'], true], [['route', 'postal_code'], false]]) assert.equal((await PL.details('K', 'P', 'S', { fetchFn: async () => ({ ok: true, json: async () => ({ formattedAddress: 'x', addressComponents: types.map((t) => ({ types: [t] })) }) }) })).houseNo, no);
 });
 
 test('places: tydelig fejl når Places API ikke er slået til', async () => {
