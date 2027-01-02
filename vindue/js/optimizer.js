@@ -86,7 +86,7 @@ export function buildProblem(db, opts = {}) {
   const ptOf = (addressId) => { const a = addrById.get(addressId); if (a?.lat == null) return -1; if (!ptIdx.has(addressId)) { ptIdx.set(addressId, pts.length); pts.push({ lat: a.lat, lng: a.lng }); } return ptIdx.get(addressId); };
   // Rutens dage = de dage ruten faktisk har planlagte besøg i kalenderen (rutens egen dato/rytme kun hvis den ingen besøg har)
   const visDays = new Map(); const hi = D.addDays(end, o.windowFwd);
-  const locked = (v) => v.manual || D.handMoved(v); const offDay = (v) => conv && locked(v) && D.isClosedDay(v.plannedDate, closed); // låst besøg på lukkedag/weekend
+  const locked = (v) => v.manual || D.handMoved(v) || D.heldVisit(v, closed); const offDay = (v) => conv && locked(v) && D.isClosedDay(v.plannedDate, closed); // låst besøg på lukkedag/weekend
   const rd = (v) => (locked(v) ? inv(v.plannedDate) : wkday(v.rhythmDate || v.plannedDate)); // rytmedagen (uden helligdagsflytning); låst besøg: se inv
   // kunder med bestemte ugedage: gangen ligger på den motordag, der svarer til den dato, kalenderen giver den (D.plannedOn)
   const wish = new Map(); for (const c of db.customers || []) { const d = D.wishDays(c); if (d) wish.set(c.id, d); }
@@ -110,7 +110,7 @@ export function buildProblem(db, opts = {}) {
   // flytbare: aktive faste aftaler på en ikke-udelukket rute, med koordinater
   const groups = new Map(); const skipped = [];
   // en aftale med et kommende besøg, der er flyttet i hånden, flyttes ikke: Gennemfør genskaber hele serien og ville slette Jims valg
-  const pinnedAg = new Set(db.visits.filter((v) => (v.status === 'planlagt' || v.status === 'udsat') && v.plannedDate >= o.start && !v.manual && D.handMoved(v)).map((v) => v.agreementId));
+  const pinnedAg = new Set(db.visits.filter((v) => (v.status === 'planlagt' || v.status === 'udsat') && v.plannedDate >= o.start && !v.manual && (D.handMoved(v) || D.heldVisit(v, closed))).map((v) => v.agreementId));
   for (const a of db.agreements) {
     const why = !a.active ? 'aftalen er ikke aktiv' : !a.intervalWeeks ? 'ikke fast interval' : !a.routeId && !free ? 'ikke på en fast rute' : ign.has(a.routeId) ? 'ruten udføres af en anden og tæller ikke med' : excl.has(a.routeId) ? 'ruten er sat til "flyttes ikke"'
       : !free && !routeById.has(a.routeId) ? 'ruten mangler dato/interval' : pinnedAg.has(a.id) ? 'har et besøg, der er flyttet i hånden – det bevares, så kunden flyttes ikke' : null;

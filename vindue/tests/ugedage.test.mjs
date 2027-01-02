@@ -92,3 +92,24 @@ test('ugekunde, hvis dag allerede er forbi: første gang køres på sin almindel
   D.setHolidayShift(T); const a = { id: 'g0', customerId: 'c0', active: true, anchorDate: '2027-02-03', intervalWeeks: 1, price: 100 }, e = S.emptyDb(); e.customers.push({ id: 'c0', wish: { days: [0] } }); uniq(S.visitsOf(e, a, '2027-02-03', '2027-02-28').map((v) => v.plannedDate), 4, 'ny aftale');
   const m = mk([{ d: '2027-02-03', weeks: 1, days: [0] }]); const P = O.problemFor(m, { mode: 'free', start: '2027-02-02', startPoint: PT, maxDay: 540, factor: 1 }); for (const occ of [P.items[0].cur, ...P.items[0].cands.map((c) => c.occ)]) uniq(occ.map((x) => x.date), occ.length, 'motor'); assert.ok(P.items[0].cur.every((x) => x.min === 30), 'to gange er ikke slået sammen');
 });
+/* fund fra ChatGPT på #154 (8308746124): besøg i dag og næste arbejdsdag bliver, når ønsket ændres eller fjernes */
+test('ønsket fjernes eller skiftes dagen før besøget: samme besøg, samme dato, også ved næste visninger og dage, med og uden udjævning', () => {
+  for (const lv of [null, level()]) for (const days of [[], [1], [3, 4], [0, 2]]) { const why = JSON.stringify([!!lv, days]); const db = mk([{ d: '2027-02-02', days: [0] }, { d: '2027-02-09', min: 535 }, { d: '2027-02-08', min: 200 }]); S.replanHolidays(db, '2027-01-29', lv);
+    const v = of(db, 0)[0]; v.plannedDate = '2027-02-08'; const later = dates(db, 0).slice(1); S.setWishDays(db, 'c0', days, '2027-02-05', lv); assert.equal(of(db, 0)[0].id, v.id); assert.equal(v.plannedDate, '2027-02-08', why);
+    for (const today of ['2027-02-05', '2027-02-06', '2027-02-07', '2027-02-08', '2027-02-09']) { const x = clone(db); S.replanHolidays(x, today, lv); const snap = JSON.stringify(x); S.replanHolidays(x, today, lv); assert.equal(JSON.stringify(x), snap, why + ' stabil'); assert.equal(x.visits.find((y) => y.id === v.id).plannedDate, '2027-02-08', why + today); S.replanHolidays(db, today, lv); }
+    assert.equal(dates(db, 0).length, later.length + 1); assert.ok(dates(db, 0).slice(1).every((d) => !days.length || days.includes(wd(d))), 'de senere følger det nye ønske'); assert.equal(new Set(dates(db, 0)).size, later.length + 1);
+    const P = O.problemFor(db, { mode: 'free', start: '2027-02-08', startPoint: PT, maxDay: 540, factor: 1 }); assert.ok(P.fixed.some((x) => x.visitId === v.id && x.date === '2027-02-08'), 'optimeringen regner det på dagen'); assert.ok(!P.items.some((x) => x.agreementIds.includes('g0'))); }
+});
+test('et fastholdt besøg på en dag, der bliver lukket, flyttes som alle andre', () => {
+  const db = mk([{ d: '2027-02-02', days: [0] }]); const v = of(db, 0)[0]; v.plannedDate = '2027-02-08'; S.setWishDays(db, 'c0', [], '2027-02-05'); assert.equal(v.plannedDate, '2027-02-08'); db.closedDays = ['2027-02-08']; S.replanHolidays(db, '2027-02-05'); assert.notEqual(v.plannedDate, '2027-02-08'); assert.equal(v.held, undefined);
+});
+test('mange skift af ugedage dag for dag: intet besøg i dag eller næste arbejdsdag flyttes, intet lander i fortiden, og aldrig to gange samme dag', () => {
+  let s = 7; const r = (n) => (s = (s * 16807) % 2147483647) % n; for (const lv of [null, level()]) for (let k = 0; k < 20; k++) { const db = mk(Array.from({ length: 6 }, () => ({ d: D.addDays(MON, r(5)), weeks: [1, 2, 4][r(3)], min: 60 + r(300), ...(r(2) ? { days: [r(5)] } : {}) })), { until: '2027-04-30' }); S.replanHolidays(db, '2027-01-29', lv);
+    for (let day = '2027-02-01'; day < '2027-02-27'; day = D.nextWorkday(D.addDays(day, 1))) { for (const v of db.visits) if (v.plannedDate < day) v.status = 'udfoert'; S.replanHolidays(db, day, lv); const from = S.levelFrom(day); const near = db.visits.filter((v) => v.status === 'planlagt' && v.plannedDate < from).map((v) => [v.id, v.plannedDate]);
+      const days = [[], [r(5)], [r(5), r(5)]][r(3)]; S.setWishDays(db, 'c' + r(6), [...new Set(days)], day, lv); S.replanHolidays(db, day, lv); for (const [id, d] of near) assert.equal(db.visits.find((v) => v.id === id).plannedDate, d, `${k} ${day}`);
+      assert.ok(db.visits.every((v) => v.status !== 'planlagt' || v.plannedDate >= day), `fortid ${k} ${day}`); const ks = db.visits.map((v) => v.agreementId + v.plannedDate); const dup = ks.filter((x, i) => ks.indexOf(x) !== i); assert.deepEqual(dup, [], `${!!lv} ${k} ${day}`); } }
+});
+test('optimering fra den dag, et fastholdt besøg ligger på, mens rytmedagen kommer senere: besøget tæller på sin rigtige dag og slettes ikke', () => {
+  const db = mk([{ d: '2027-02-09', days: [0] }]); const v = of(db, 0)[0]; S.replanHolidays(db, '2027-01-29'); S.replanHolidays(db, '2027-02-05'); assert.equal(v.plannedDate, '2027-02-08'); S.setWishDays(db, 'c0', [], '2027-02-05');
+  const P = O.problemFor(db, { mode: 'free', start: '2027-02-08', startPoint: PT, maxDay: 540, factor: 1 }); assert.deepEqual(P.fixed.filter((x) => x.visitId === v.id).map((x) => x.date), ['2027-02-08']); assert.deepEqual(P.items, []);
+});

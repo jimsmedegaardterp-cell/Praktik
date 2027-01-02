@@ -18,7 +18,7 @@ import * as KV from './store.js';
 import * as O from './optimizer.js';
 import { restoreBackup } from './restore.js';
 
-export const VERSION = '2027-01-02 #186';
+export const VERSION = '2027-01-02 #189';
 const KEY = 'vindue-demo-v3'; // v3: ruter med egen rytme
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 let db = await load();
@@ -356,7 +356,7 @@ function customerForm(c, preset = null) {
     Object.assign(c, { customerNo: f.customerNo.trim(), group: f.group, name: f.name.trim(), phone: f.phone.trim(), landline: f.landline.trim(), email: f.email.trim(), cvr: f.cvr.trim(), contact: f.contact.trim(),
       invoiceType: f.invoiceType, invoiceInterval: f.invoiceInterval, paymentDays: Math.max(0, +f.paymentDays || 0), paymentTerms: `Netto ${Math.max(0, +f.paymentDays || 0)} dage`, paymentMethod: f.paymentMethod, vatLiable: !!f.vatLiable,
       callBefore: f.callBefore === '1', smsBefore: f.smsBefore === '1', smsAfter: f.smsAfter === '1', marketingConsent: !!f.marketingConsent, rememberNext: f.rememberNext.trim(), notes: f.notes });
-    c.billing = billing; const was = JSON.stringify(D.wishDays(c)), wd = [0, 1, 2, 3, 4].filter((d) => f['wd' + d]); const { days: _d, ...wish } = c.wish || {}; if (wd.length && wd.length < 5) wish.days = wd; if (Object.keys(wish).length) c.wish = wish; else delete c.wish;
+    c.billing = billing; const was = JSON.stringify(D.wishDays(c)), wd = [0, 1, 2, 3, 4].filter((d) => f['wd' + d]); if (isNew && wd.length && wd.length < 5) c.wish = { days: wd };
     if (c.economicSynced && contact() !== before) c.economicDirty = true; // sendes kun til e-conomic, når Jim vælger det på kundekortet (#111 fare 11)
     if (isNew) {
       c.id = S.uid('c'); db.customers.push(c);
@@ -366,7 +366,7 @@ function customerForm(c, preset = null) {
       if (preset?.routeId && f.routeId === preset.routeId) { const r = route(preset.routeId); const o = (r.order || []).filter((x) => x !== a.id); const i = preset.afterAddressId ? o.indexOf(preset.afterAddressId) + 1 : 0; o.splice(i, 0, a.id); r.order = o; }
       ui.customer = c.id; ui.tab = 'kunder';
     }
-    if (!isNew && JSON.stringify(D.wishDays(c)) !== was) { const sn = S.dateSnap(db); S.replanHolidays(db, todayIso(), levelOpts()); const ds = S.changedDates(db, sn); toast((ds.length ? 'Kundens ugedage er gemt, og kommende besøg er flyttet' : 'Kundens ugedage er gemt') + overCapNote(ds)); }
+    if (!isNew && JSON.stringify(D.wishDays({ wish: { days: wd } })) !== was) { const sn = S.dateSnap(db); S.setWishDays(db, c.id, wd, todayIso(), levelOpts()); const ds = S.changedDates(db, sn); toast((ds.length ? 'Kundens ugedage er gemt, og kommende besøg er flyttet' : 'Kundens ugedage er gemt') + overCapNote(ds)); }
     S.audit(db, ui.user.id, isNew ? 'customer.create' : 'customer.edit', c.id);
   });
   const bm = document.querySelector('#dlgBody [name=billMode]'); if (bm) bm.onchange = () => { document.getElementById('billBox').hidden = !bm.value; if (bm.value) document.querySelector('#dlgBody [name=billStreet]').focus(); };

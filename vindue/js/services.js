@@ -1638,6 +1638,7 @@ export function replanHolidays(db, todayIso, level = null) {
   const free = new Set(db.routes.filter(freeRoute).map((r) => r.id)); const L = landing(db);
   for (const v of db.visits) {
     if (!movableVisit(v) || v.plannedDate < todayIso || free.has(v.routeId)) continue; // fri rute: datoerne sættes frit
+    if (D.heldVisit(v, closed)) continue; delete v.held;
     const days = L.days(v); if (days && v.plannedDate < from && !D.isClosedDay(v.plannedDate, closed)) continue; // ugedage flytter intet i dag og næste arbejdsdag (SMS er sendt)
     const b = L.base(v);
     if (!level && v.lvl && v.plannedDate >= from) delete v.lvl; // udjævning slået fra
@@ -1647,6 +1648,18 @@ export function replanHolidays(db, todayIso, level = null) {
   }
   if (level) n += levelDays(db, todayIso, level);
   return n;
+}
+/**
+ * Ret kundens ugedage (tom = alle dage), og læg de kommende besøg på plads. Besøg i dag og næste arbejdsdag bliver, hvor de er – også når ønsket fjernes, for uden
+ * ønsket peger rytmen på en anden dag, måske en, der er forbi, og kunden har fået SMS. Låsen står på besøget, så den også gælder ved næste visning og på andre enheder.
+ */
+export function setWishDays(db, customerId, days, todayIso, level = null) {
+  const c = db.customers.find((x) => x.id === customerId); const { days: _d, ...wish } = c.wish || {}; if (days?.length && days.length < 5) wish.days = days;
+  const closed = db.closedDays || [], from = levelFrom(todayIso, closed); const mine = db.visits.filter((v) => v.customerId === customerId && movableVisit(v) && v.plannedDate >= todayIso && !D.isClosedDay(v.plannedDate, closed));
+  for (const v of mine) if (v.plannedDate < from) v.held = v.plannedDate;
+  if (Object.keys(wish).length) c.wish = wish; else delete c.wish;
+  const L = landing(db); for (const v of mine) if (!L.days(v) && L.base(v) < from) v.held = v.plannedDate; // rytmedagen er forbi eller for tæt på: besøget bliver, hvor ønsket havde lagt det
+  return replanHolidays(db, todayIso, level);
 }
 const levelSig = new WeakMap();
 /**
@@ -1659,7 +1672,7 @@ export function levelDays(db, todayIso, { capMin = 540, start = null, isOther = 
   const closed = db.closedDays || []; let from = levelFrom(todayIso, closed); if (fromIso && fromIso > from) from = D.nextWorkday(fromIso, closed); // først fra en valgt dato
   const free = new Set(db.routes.filter(freeRoute).map((r) => r.id));
   const live = db.visits.filter((v) => v.plannedDate >= from && v.status !== 'aflyst' && v.status !== 'forgaeves' && !isOther(v) && !D.offPlan(v) && !free.has(v.routeId));
-  const L = landing(db); const mov = live.filter(movableVisit); const fixed = live.filter((v) => !movableVisit(v));
+  const L = landing(db); const canMove = (v) => movableVisit(v) && !D.heldVisit(v, closed); const mov = live.filter(canMove); const fixed = live.filter((v) => !canMove(v));
   // samme input → samme resultat; spring beregningen over, når intet er ændret (kører ved hver visning)
   const sigOf = () => [from, capMin, factor, stopMin, start?.lat, start?.lng, closed.join(), db.routes.map((r) => r.id + ':' + (r.order || []).join(',')).join(';'),
     mov.map((v) => `${v.id}@${v.rhythmDate}>${v.plannedDate}:${v.durationMin}:${v.addressId}:${v.routeId}:${L.days(v) || ''}`).join(), fixed.map((v) => `${v.id}@${v.plannedDate}:${v.durationMin}:${v.addressId}`).join()].join('|');
