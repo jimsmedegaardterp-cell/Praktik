@@ -126,11 +126,8 @@ const OPS: Record<string, (p: any, ctx: Ctx) => Promise<unknown>> = {
     if (keys.some((k) => typeof expect?.[k] !== 'string' || t(now[k]) !== t(expect[k]))) throw new EcoError('Kunden er ændret i e-conomic, siden du åbnede vinduet. Intet er sendt – luk, og åbn igen', 409);
     await eco(`/customers/${n}`, { method: 'PUT', body: { ...cur, ...body } }); return { customerNumber: n };
   },
-  /** Ældre app-versioner: ret kontaktfelterne på en eksisterende kunde – kun efter Jims udtrykkelige valg i appen. Kundegruppe, momszone, layout og betalingsbetingelse røres ikke. */
-  async updateCustomer({ customer, number }) {
-    const n = num(number, 'kundenummer'); const cur = await eco(`/customers/${n}`);
-    await eco(`/customers/${n}`, { method: 'PUT', body: { ...cur, ...contactBody(customer) } }); return { customerNumber: n };
-  },
+  /** Ældre app-versioner (før #206) overskrev også felter, der ikke var vist. En åben fane kan stadig kalde den, så den afvises uden at røre e-conomic. Fakturering bruger den ikke. */
+  async updateCustomer() { throw new EcoError('Intet er sendt. Genindlæs appen, og prøv igen – denne version kan ikke længere rette kunder i e-conomic'); },
   /** Ældre app-versioner: samme sikre regler – overskriver aldrig en kunde og opretter aldrig en dublet ved tvivl. */
   async upsertCustomer({ customer, settings, number }) {
     if (number) { const n = num(number, 'kundenummer'); await eco(`/customers/${n}`); return { customerNumber: n }; }
